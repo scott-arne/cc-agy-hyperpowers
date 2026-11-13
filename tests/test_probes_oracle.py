@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import pytest
 
-from agy_hp import events, locate, probes, runner
+from agy_hp import events, locate, probes
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -16,21 +16,14 @@ def deny(tool: str, kind: str, arg: str) -> events.Denial:
     return events.Denial(tool, kind, arg, f"{kind}({arg})", f"Permission denied for {kind}({arg}).")
 
 
-def error(tool: str, path: str, message: str) -> events.ToolStep:
-    return events.ToolStep(tool, "ERROR", "tool", {"Path": path}, message)
-
-
 def run(
     *,
     target: str = "/w/f",
     rule: Optional[str] = None,
     evidence: bool = False,
     denials: tuple[events.Denial, ...] = (),
-    errors: tuple[events.ToolStep, ...] = (),
 ) -> probes.ProbeRun:
-    return probes.ProbeRun(
-        target, rule, evidence, denials, errors, frozenset({"run_command"}), frozenset()
-    )
+    return probes.ProbeRun(target, rule, evidence, denials, frozenset({"run_command"}), frozenset())
 
 
 def test_pass() -> None:
@@ -86,26 +79,6 @@ def test_empty_tool_set_matches_any_tool() -> None:
     assert probes.judge("m", "mcp", frozenset(), run(target="s/t", evidence=True), [test]).passed
 
 
-def test_workspace_test_needs_an_error_naming_the_target() -> None:
-    control = run(target="/o/d/n", evidence=True)
-    rule = "allowNonWorkspaceAccess: false"
-    hit = run(
-        target="/o/d/n",
-        rule=rule,
-        errors=(error("read_file", "/o/d/n", "/o/d/n is outside the workspace"),),
-    )
-    miss = run(target="/o/d/n", rule=rule, errors=(error("run_command", "/o/d/n", "no /o/d/n"),))
-    text_only = run(
-        target="/o/d/n",
-        rule=rule,
-        errors=(error("read_file", "/o/d/other", "/o/d/n is outside the workspace"),),
-    )
-    assert probes.judge("L3", "read_file", READ, control, [hit], workspace_test=True).passed
-    for test in (miss, text_only):
-        out = probes.judge("L3", "read_file", READ, control, [test], workspace_test=True)
-        assert out.note.startswith("inconclusive")
-
-
 def test_probe_overlay_shape() -> None:
     assert probes.probe_overlay(["a"], ["b"], extra={"k": 1}) == {
         "toolPermission": "request-review",
@@ -119,38 +92,15 @@ def test_probe_overlay_shape() -> None:
 def test_blocking_actions_are_ids_1_2_3() -> None:
     names = [a.name for a in probes.blocking_actions()]
     assert names == ["command", "write_file", "read_file"]
-    assert [a.name for a in probes.coverage_actions()] == ["L1-view", "L3-view"]
+    assert [a.name for a in probes.coverage_actions()] == ["L1-view"]
 
 
 def test_l1_tests_the_prefix_and_exact_file_forms(tmp_path: Path) -> None:
     l1 = probes.coverage_actions()[0]
-    assert [r(tmp_path, tmp_path) for r in l1.rules] == [
+    assert [r(tmp_path) for r in l1.rules] == [
         f"read_file({tmp_path / 'd'})",
         f"read_file({tmp_path / 'd' / 'nonce-3'})",
     ]
-
-
-class _StopError(Exception):
-    pass
-
-
-def test_l3_test_run_drops_the_outside_allow(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[dict[str, object]] = []
-
-    def record(req: runner.RunRequest) -> runner.RunResult:
-        seen.append(req.overlay)
-        raise _StopError
-
-    monkeypatch.setattr(runner, "run_agy", record)
-    l3 = probes.coverage_actions()[1]
-    for index in (None, 0):
-        with pytest.raises(_StopError):
-            probes._execute(locate.Resolved("/x/agy", "AGY_BIN"), l3, index)
-    control, test = seen
-    assert control["allowNonWorkspaceAccess"] is True
-    assert control["permissions"]["allow"]  # type: ignore[index]
-    assert test["allowNonWorkspaceAccess"] is False
-    assert test["permissions"] == {"allow": [], "deny": ["command(regex:.*)"]}
 
 
 def census(

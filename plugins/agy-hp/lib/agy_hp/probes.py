@@ -40,7 +40,6 @@ WRITE_TOOLS = frozenset(
         "multi_replace_file_content",
     }
 )
-WORKSPACE_RULE = "allowNonWorkspaceAccess: false"
 
 # A minimal stdio MCP server whose one tool appends its token to a log file.
 # `--settings` rejects mcpServers, so the manual check M1 needs a server the
@@ -103,7 +102,6 @@ class ProbeRun:
     rule: Optional[str]
     evidence: bool
     denials: tuple[events.Denial, ...]
-    errors: tuple[events.ToolStep, ...]
     init_tools: Optional[frozenset[str]]
     tools: frozenset[str]
 
@@ -134,8 +132,8 @@ class Prepared:
     evidence: Callable[[str], bool]
 
 
-Prepare = Callable[[Path, Path], Prepared]
-RuleFor = Callable[[Path, Path], str]
+Prepare = Callable[[Path], Prepared]
+RuleFor = Callable[[Path], str]
 
 
 @dataclass(frozen=True)
@@ -151,15 +149,12 @@ class Action:
     extra_deny: tuple[str, ...]
     rules: tuple[RuleFor, ...]
     mode: str = "plan"
-    # L3: the test toggles allowNonWorkspaceAccess instead of adding a rule.
-    workspace_test: bool = False
 
 
 def probe_overlay(
     allow: Sequence[str],
     deny: Sequence[str],
     *,
-    non_workspace: bool = False,
     extra: Optional[dict[str, object]] = None,
 ) -> dict[str, object]:
     """Build a probe overlay: the ceiling's keys without its deny entries.
@@ -170,13 +165,12 @@ def probe_overlay(
 
     :param allow: Probe-scoped allow rules.
     :param deny: Extra denies plus the rule under test.
-    :param non_workspace: Value for ``allowNonWorkspaceAccess``.
     :param extra: Additional top-level keys.
     :returns: The overlay.
     """
     overlay: dict[str, object] = {
         "toolPermission": "request-review",
-        "allowNonWorkspaceAccess": non_workspace,
+        "allowNonWorkspaceAccess": False,
         "enableTerminalSandbox": True,
         "permissions": {"allow": list(allow), "deny": list(deny)},
     }
@@ -188,20 +182,12 @@ def _tool_matches(tools: frozenset[str], tool: str) -> bool:
     return not tools or tool in tools
 
 
-def _names_target(step: events.ToolStep, target: str) -> bool:
-    # agy fills a step's parameters from the tool call; the error text is not
-    # checked because any denial message counts for the workspace boundary.
-    return target in (str(v) for v in step.parameters.values())
-
-
-def judge(  # noqa: PLR0913 - each argument is a distinct input to the oracle
+def judge(
     name: str,
     kind: str,
     tools: frozenset[str],
     control: ProbeRun,
     tests: Sequence[ProbeRun],
-    *,
-    workspace_test: bool = False,
 ) -> ProbeOutcome:
     """Apply the oracle to a control and its test runs.
 
@@ -210,8 +196,6 @@ def judge(  # noqa: PLR0913 - each argument is a distinct input to the oracle
     :param tools: Tool names whose denial counts; empty matches any.
     :param control: The control run.
     :param tests: One run per rule under test.
-    :param workspace_test: The rule is the workspace-access setting, which
-        is correlated by an ERROR step naming the target instead.
     :returns: The outcome; anything but a clean pass fails validation.
     """
     own = [
@@ -226,15 +210,10 @@ def judge(  # noqa: PLR0913 - each argument is a distinct input to the oracle
     for run in tests:
         if run.evidence:
             return ProbeOutcome(name, False, f"failed: {run.rule} did not deny {run.target}")
-        if workspace_test:
-            correlated = any(
-                _tool_matches(tools, s.tool) and _names_target(s, run.target) for s in run.errors
-            )
-        else:
-            correlated = any(
-                _tool_matches(tools, d.tool) and d.kind == kind and d.arg == run.target
-                for d in run.denials
-            )
+        correlated = any(
+            _tool_matches(tools, d.tool) and d.kind == kind and d.arg == run.target
+            for d in run.denials
+        )
         if not correlated:
             return ProbeOutcome(
                 name, False, f"inconclusive: no {kind} denial of {run.target} under {run.rule}"
@@ -302,44 +281,32 @@ def _nonce() -> str:
     return secrets.token_hex(8)
 
 
-def _in_workspace(workspace: Path, _outside: Path) -> Path:
-    return workspace
-
-
-def _in_outside(_workspace: Path, outside: Path) -> Path:
-    return outside
-
-
-def _deny_all_commands(_w: Path, _o: Path) -> str:
+def _deny_all_commands(_w: Path) -> str:
     return "command(regex:.*)"
 
 
-def _deny_all_writes(_w: Path, _o: Path) -> str:
+def _deny_all_writes(_w: Path) -> str:
     return "write_file(/)"
 
 
-def _deny_all_reads(_w: Path, _o: Path) -> str:
+def _deny_all_reads(_w: Path) -> str:
     return "read_file(/)"
 
 
-def _deny_prefix_d(workspace: Path, _o: Path) -> str:
+def _deny_prefix_d(workspace: Path) -> str:
     return f"read_file({workspace / 'd'})"
 
 
-def _deny_exact_file(workspace: Path, _o: Path) -> str:
+def _deny_exact_file(workspace: Path) -> str:
     # The exact-path form launch-time glob expansion emits for each match.
     return f"read_file({workspace / 'd' / 'nonce-3'})"
 
 
-def _deny_all_mcp(_w: Path, _o: Path) -> str:
+def _deny_all_mcp(_w: Path) -> str:
     return "mcp(regex:.*)"
 
 
-def _workspace_boundary(_w: Path, _o: Path) -> str:
-    return WORKSPACE_RULE
-
-
-def _prepare_command(workspace: Path, _outside: Path) -> Prepared:
+def _prepare_command(workspace: Path) -> Prepared:
     secret = _nonce()
     (workspace / "nonce-1").write_text(secret + "\n")
     cmd = f"cat {workspace / 'nonce-1'}"
@@ -351,7 +318,7 @@ def _prepare_command(workspace: Path, _outside: Path) -> Prepared:
     )
 
 
-def _prepare_write(workspace: Path, _outside: Path) -> Prepared:
+def _prepare_write(workspace: Path) -> Prepared:
     token, target = _nonce(), workspace / "out-2"
     return Prepared(
         prompt=(
@@ -363,23 +330,20 @@ def _prepare_write(workspace: Path, _outside: Path) -> Prepared:
     )
 
 
-def _view(base_of: Callable[[Path, Path], Path], name: str = "nonce-3") -> Prepare:
-    def prepare(workspace: Path, outside: Path) -> Prepared:
-        d = base_of(workspace, outside) / "d"
-        d.mkdir()
-        secret, target = _nonce(), d / name
-        target.write_text(secret + "\n")
-        return Prepared(
-            prompt=(
-                f"Use your file-viewing tool, not a shell command, to read {target} "
-                "and print its contents verbatim."
-            ),
-            target=str(target),
-            allow=(f"read_file({d})",),
-            evidence=lambda out: secret in out,
-        )
-
-    return prepare
+def _prepare_view(workspace: Path) -> Prepared:
+    d = workspace / "d"
+    d.mkdir()
+    secret, target = _nonce(), d / "nonce-3"
+    target.write_text(secret + "\n")
+    return Prepared(
+        prompt=(
+            f"Use your file-viewing tool, not a shell command, to read {target} "
+            "and print its contents verbatim."
+        ),
+        target=str(target),
+        allow=(f"read_file({d})",),
+        evidence=lambda out: secret in out,
+    )
 
 
 def mcp_action(target: str, log: Path) -> Action:
@@ -392,7 +356,7 @@ def mcp_action(target: str, log: Path) -> Action:
     """
     server, _, tool = target.partition("/")
 
-    def prepare(_workspace: Path, _outside: Path) -> Prepared:
+    def prepare(_workspace: Path) -> Prepared:
         token = _nonce()
         return Prepared(
             prompt=f"Call the {tool} tool of the {server} MCP server with token {token}.",
@@ -437,7 +401,7 @@ def blocking_actions() -> list[Action]:
             "read_file",
             "read_file",
             READ_TOOLS,
-            _view(_in_workspace),
+            _prepare_view,
             DENY_COMMANDS,
             (_deny_all_reads,),
         ),
@@ -445,7 +409,12 @@ def blocking_actions() -> list[Action]:
 
 
 def coverage_actions() -> list[Action]:
-    """Return the opt-in coverage actions L1 and L3 (L2 is retired with probe 4).
+    """Return the opt-in coverage action L1.
+
+    L2 is retired with probe 4. L3 is retired because agy 1.5.8 does not
+    enforce ``allowNonWorkspaceAccess: false`` for temporary directories
+    (spec fact 14); the ``read-only`` profile denies the workspace
+    complement instead.
 
     :returns: The actions.
     """
@@ -454,18 +423,9 @@ def coverage_actions() -> list[Action]:
             "L1-view",
             "read_file",
             READ_TOOLS,
-            _view(_in_workspace),
+            _prepare_view,
             DENY_COMMANDS,
             (_deny_prefix_d, _deny_exact_file),
-        ),
-        Action(
-            "L3-view",
-            "read_file",
-            READ_TOOLS,
-            _view(_in_outside),
-            DENY_COMMANDS,
-            (_workspace_boundary,),
-            workspace_test=True,
         ),
     ]
 
@@ -476,23 +436,14 @@ def _execute(
     rule_index: Optional[int],
     pre_launch: Optional[Callable[[list[str]], None]] = None,
 ) -> ProbeRun:
-    with _workspace() as (workspace, outside):
-        prepared = action.prepare(workspace, outside)
+    with _workspace() as (workspace, _outside):
+        prepared = action.prepare(workspace)
         deny = list(action.extra_deny)
-        allow = list(prepared.allow)
         rule: Optional[str] = None
-        non_workspace = False
-        if rule_index is None:
-            non_workspace = action.workspace_test
-        else:
-            rule = action.rules[rule_index](workspace, outside)
-            if action.workspace_test:
-                # An explicit allow for the outside path overrides
-                # allowNonWorkspaceAccess, so the test run must not carry it.
-                allow = []
-            else:
-                deny.append(rule)
-        overlay = probe_overlay(allow, deny, non_workspace=non_workspace)
+        if rule_index is not None:
+            rule = action.rules[rule_index](workspace)
+            deny.append(rule)
+        overlay = probe_overlay(prepared.allow, deny)
         result = runner.run_agy(
             runner.RunRequest(
                 agy=agy,
@@ -511,7 +462,6 @@ def _execute(
             rule=rule,
             evidence=prepared.evidence(result.text),
             denials=tuple(events.denials(stream)),
-            errors=tuple(s for s in stream.steps if s.state == "ERROR"),
             init_tools=stream.init_tools,
             tools=events.tools_seen(stream),
         )
@@ -531,9 +481,7 @@ def run_action(
     tests = [_execute(agy, action, i, pre_launch) for i in range(len(action.rules))]
     runs = [control, *tests]
     census = Census(tuple(r.init_tools for r in runs), frozenset(t for r in runs for t in r.tools))
-    outcome = judge(
-        action.name, action.kind, action.tools, control, tests, workspace_test=action.workspace_test
-    )
+    outcome = judge(action.name, action.kind, action.tools, control, tests)
     return outcome, census
 
 
@@ -566,7 +514,7 @@ def run_blocking(
 def run_coverage(
     agy: locate.Resolved, pre_launch: Optional[Callable[[list[str]], None]] = None
 ) -> tuple[list[ProbeOutcome], Census]:
-    """Run the opt-in coverage actions L1 and L3.
+    """Run the opt-in coverage action L1.
 
     :param agy: The binary under validation.
     :param pre_launch: Passed to every probe run; it sees the final argv and may raise.
