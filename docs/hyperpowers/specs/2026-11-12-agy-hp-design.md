@@ -193,13 +193,12 @@ never sets `toolPermission` to anything else. Callers can pass only
 `--model`, `--effort` and `--timeout`; any other agy flag is a usage error.
 
 **Canonical deny-all rules.** The design uses exactly these strings:
-`command(regex:.*)` (all commands), `read_file(/)` (all file reads),
-`read_url(regex:.*)` (all URL reads), `mcp(regex:.*)` (all MCP tools).
-Fact 4 already validates `write_file(/)`. The other four are validated by
-the gating probe task (see "Rule validation gate") before any other
-implementation work. If a canonical string does not deny what it claims,
-implementation stops and the spec is revised; the implementation never
-substitutes an alternative silently.
+`command(regex:.*)` (all commands), `write_file(/)` (all writes),
+`read_file(/)` (all file reads), `read_url(regex:.*)` (all URL reads),
+`mcp(regex:.*)` (all MCP tools). These, and the path-prefix and domain
+forms that translation emits, are validated by the rule validation gate.
+If a rule does not deny what it claims, implementation stops and the spec
+is revised; the implementation never substitutes an alternative silently.
 
 **Supported agy versions.** A run is allowed only when the binary's
 version is validated: either the version is in a constant in `locate.py`
@@ -211,6 +210,15 @@ against that binary. Otherwise preflight and every run return `not-ready`
 with a reason that names `agy-hp validate`. `agy-hp validate` itself
 accepts any parseable version of 1.5.7 or newer through the
 validation-only run path described under "Rule validation gate".
+
+`validated-versions.json` is `{"schema": 1, "records": [{"path": str,
+"size": int, "mtimeNs": int, "version": str, "validatedAt": str}]}`. A
+file that is unsafe (symlink, foreign owner, mode wider than `0600`),
+unparseable, or of another schema is ignored as if empty, and preflight
+names it in `reason`; a malformed record is skipped. `validate` holds an
+exclusive `fcntl.flock` on `validated-versions.lock` for its
+read-modify-write, replaces any record with the same `path`, and renames a
+temporary file into place.
 
 ### Profiles
 
@@ -242,10 +250,11 @@ and is the default for `review`, the hyperpowers gate path.
 The effective rule set is the union of every layer's `permissions.deny` and
 `permissions.ask`, plus every `sandbox.filesystem.denyRead` path as a
 `Read` deny. A union only adds denies, so layer precedence is irrelevant.
-A missing file is skipped. A file that exists but cannot be read or parsed
-puts both translatable categories (`read_file`, `read_url`) into the
-restricted set for the run (fail closed). `Bash` rules are used only by the
-self-check below.
+A missing file is skipped. A file that exists but cannot be read, is not
+valid JSON, or has a non-list `permissions.deny`/`permissions.ask` stops
+the run with `blocked-by-claude` naming the file, because the wrapper
+cannot know what it forbids (fail closed). `Bash` rules are used only by
+the self-check below.
 
 ### Translation (`translate.py`)
 
@@ -264,20 +273,41 @@ prefix, or a malformed rule) denies that whole category for the run
 (`read_file(/)` or `read_url(regex:.*)`), and the result reports it in
 `restricted` together with the offending rule.
 
-**Self-check.** If an effective Claude deny **or ask** rule covers `agy`,
-the basename of the resolved binary, or the resolved binary path as a Bash
-command, the run stops with `blocked-by-claude` before agy starts. An ask
-rule cannot be honoured from inside an unsandboxed wrapper, so it is
-treated like a deny; the `reason` tells the user to move the ask rule onto
-the wrapper's own path (`Bash(<shim path>:*)`), where Claude's permission
-prompt does apply.
+**Wrapper-read files.** The wrapper reads files Claude names
+(`--prompt-file`, `--input`, `--schema`) and builds review diffs, so it
+applies Claude's read rules itself. Each effective `Read` deny or ask
+pattern (including `denyRead` paths) is resolved to an absolute glob as in
+the table above. A file's real path (symlinks resolved) that matches any
+pattern under `fnmatch` (where `*` also crosses `/`, erring toward a match)
+stops the run with `blocked-by-claude` before the file is read. Diff paths
+that match are excluded with `:(exclude)<path>` pathspecs and listed in
+`restricted` under category `diff`.
+
+**Self-check.** If an effective Claude deny **or ask** rule covers launching
+agy, the run stops with `blocked-by-claude` before agy starts. An ask rule
+cannot be honoured from inside an unsandboxed wrapper, so it is treated
+like a deny; the `reason` tells the user to move the ask rule onto the
+wrapper's own path (`Bash(<shim path>:*)`), where Claude's permission
+prompt does apply. Matching is conservative:
+
+- Candidates: `agy`, the resolved binary's basename, its real path, and
+  the literal `AGY_BIN` value when set.
+- A bare `Bash` rule covers every candidate. `Bash(P:*)` becomes the glob
+  `P*`; `Bash(P)` stays the glob `P`.
+- A rule covers a candidate when the glob matches the candidate alone or
+  the candidate followed by ` x` (standing for any arguments), under
+  `fnmatch`. Quoting is not interpreted: a rule whose pattern contains
+  quotes is compared literally, which can only add matches.
 
 ## Data flow and result contract
 
 ### Subcommands
 
 - `agy-hp preflight` prints one JSON line:
-  `{"status": "ok"|"not-installed"|"not-ready", "agyPath", "agyVersion", "reason"}`.
+  `{"status": "ok"|"not-installed"|"not-ready", "agyPath", "agyVersion",
+  "source": "AGY_BIN"|"PATH"|"fallback"|null, "shimPath", "reason"}`.
+  `shimPath` is the shim's real absolute path, from which
+  `/agy-hp:setup` prints its entries.
 - `agy-hp ask [--profile sealed|read-only | --sealed] [--model M]
   [--effort E] [--timeout S] [--schema FILE] [--input FILE]...
   [--format text|json] (--prompt-file F | -- TEXT)`. Default profile
@@ -289,7 +319,10 @@ prompt does apply.
   builds the diff and embeds it in the prompt: with `--base`,
   `git diff $(git merge-base <base> HEAD)` (committed and uncommitted
   changes since the merge base); without it, `git diff HEAD`. An empty diff
-  is a usage error. The diff never passes through Claude.
+  is a usage error. The diff never passes through Claude. Because the
+  wrapper is unsandboxed, every git call runs as `git --no-pager -c
+  core.fsmonitor=false ...` and diffs add `--no-ext-diff --no-textconv`,
+  so repository configuration cannot make git run helper programs.
 - `agy-hp overlay [--profile ... | --sealed]` prints the overlay and argv
   that a run would use, for inspection and debugging.
 - `agy-hp validate` runs the rule validation probes against the resolved
@@ -338,16 +371,23 @@ agy is started in its own session (`start_new_session=True`). On timeout
 (`--print-timeout` plus a 30 s wrapper watchdog) or when the wrapper
 receives SIGINT or SIGTERM, the wrapper:
 
-1. snapshots agy's descendant tree (`ps -A -o pid=,ppid=`, walking from
-   agy's PID);
+1. snapshots agy's descendant tree with each process's start time
+   (`ps -A -o pid=,ppid=,lstart=`, walking from agy's PID);
 2. sends SIGTERM to agy's process group and to every snapshotted PID,
    waits up to 5 s, then sends SIGKILL to the group and to every snapshotted
-   PID still alive;
-3. reaps agy before writing the result.
+   PID still alive; before each per-PID signal it re-reads that PID's start
+   time and skips it if it differs (the PID was reused);
+3. reaps agy only after the group signals. While agy is unreaped its
+   process-group id cannot be reused, so group signals cannot reach an
+   unrelated group.
 
 Guarantee: agy, its process group, and every descendant still in agy's
 parent chain at the time of the snapshot are terminated. With commands
 denied, agy's own helper processes are the only descendants.
+
+After SIGINT or SIGTERM the run ends with status `interrupted` and exit
+code 130 or 143 respectively; `result.json` is written, `text` is null, and
+`--format json` output is still emitted.
 
 ### Output
 
@@ -366,7 +406,7 @@ denied, agy's own helper processes are the only descendants.
   | `model` | string or null | the `--model` value, or null for agy's default |
   | `agyPath`, `agyVersion` | string or null | null when not resolved |
   | `denials` | array of `{"tool": string, "target": string}` | empty when none detected |
-  | `restricted` | array of `{"category": string, "rule": string}` | categories denied by fail-closed translation |
+  | `restricted` | array of `{"category": string, "rule": string}` | categories denied by fail-closed translation, and diff paths excluded under category `diff` |
   | `runDir`, `resultPath` | string or null | null when the failure precedes run-directory creation |
   | `text` | string or null | final answer when it is 8 KiB or smaller, otherwise null |
 
@@ -387,7 +427,8 @@ denied, agy's own helper processes are the only descendants.
 | `not-installed`, `not-ready` | 3 | binary or python3 missing, Python older than 3.9, version not validated, or not authenticated; known auth signatures (fact 6) map to `not-ready` with a hint to run preflight |
 | `timeout` | 4 | `--print-timeout` or wrapper watchdog (timeout + 30 s) fired; process group terminated |
 | `error` | 5 | any other failure, including unsafe run root, empty output, schema-invalid output |
-| `blocked-by-claude` | 6 | self-check refused the run |
+| `blocked-by-claude` | 6 | self-check refused the run, a Claude settings file was unreadable, or a wrapper-read file matched a Claude read rule |
+| `interrupted` | 130 / 143 | the wrapper received SIGINT / SIGTERM; agy was terminated |
 
 ## Slash commands
 
@@ -419,7 +460,8 @@ The commands return agy's answer and the footer, with no added commentary.
   settings files). Hypothesis: for generated `Read` globs, the emitted
   `read_file` prefix is a path prefix of every path the glob matches.
 - **Rule loading**: temporary `HOME` and project fixtures for every layer,
-  including managed settings via an injectable root.
+  including managed settings via an injectable root; an unreadable or
+  invalid settings file yields `blocked-by-claude`.
 - **Overlay invariants** (Hypothesis over generated rule sets, every
   profile): the ceiling, including `command(regex:.*)`, is always present;
   no `allow` or `ask` key; `toolPermission` is always `request-review`;
@@ -433,14 +475,19 @@ The commands return agy's answer and the footer, with no added commentary.
   status, exit code and run-directory contents. Timeout fixtures whose fake
   agy spawns (a) a long-sleeping child in its group and (b) a child that
   calls `setsid()` and keeps running under agy prove both are terminated
-  on timeout and on SIGTERM to the wrapper. A unit test pins the prompt
-  cap at exactly 100 KiB (accepted) and one byte more (`usage-error`).
+  on timeout and on SIGTERM to the wrapper; SIGINT and SIGTERM yield
+  `interrupted` with exit 130 and 143. A PID whose start time changed
+  between snapshot and signal is not signalled. A unit test pins the
+  prompt cap at exactly 100 KiB (accepted) and one byte more
+  (`usage-error`).
 - **Caches and version gating**: preflight cache hit within 10 minutes,
   miss after expiry, and miss after the binary's size, mtime or reported
   version changes; a version outside the validated set yields `not-ready`;
   `validate` writes a record only after every probe passes; a record for a
-  different fingerprint does not validate; an unsafe
-  `validated-versions.json` (symlink, foreign owner) is ignored.
+  different fingerprint does not validate; an unsafe, unparseable or
+  other-schema `validated-versions.json` is ignored and named in
+  preflight's `reason`; a malformed record is skipped; two concurrent
+  `validate` writers both land their records.
 - **Result contract**: every status, including `usage-error` and failures
   before run-directory creation, emits one JSON object with every key
   present when `--format json` is given; `text` is inlined at exactly 8 KiB
@@ -448,18 +495,32 @@ The commands return agy's answer and the footer, with no added commentary.
 - **Run-directory safety**: modes `0700`/`0600`; a symlinked or foreign-owned
   run root is refused; pruning ignores symlinks, non-matching names and
   directories younger than 7 days.
-- **Self-check**: Claude deny and ask rules covering `agy`, the binary's
-  basename or its path each yield `blocked-by-claude` without starting agy.
+- **Self-check**: table-driven over bare `Bash`, `Bash(agy:*)`,
+  `Bash(agy *)`, `Bash(<real path>)`, `Bash(<basename> --version)`,
+  `Bash(*agy*)`, an `AGY_BIN` value that is a symlink, quoted patterns, and
+  non-covering rules such as `Bash(git:*)`; covering rules yield
+  `blocked-by-claude` without starting agy.
+- **Wrapper-read files**: a `--prompt-file`, `--input` or `--schema` path
+  matching a Claude `Read` deny or ask rule, directly or through a symlink,
+  yields `blocked-by-claude` before the file is read; a diff touching a
+  matching path omits it and lists it in `restricted`.
 - **Shim**: with `python3` absent from `PATH`, exits 3 with the one-line
   error; `PYTHONPATH` pointing at a decoy `agy_hp` package is ignored.
-- **Review diff**: with and without `--base`, and an empty diff.
-- **Setup output**: the printed entries contain the resolved shim path.
+- **Review diff**: with and without `--base`, an empty diff, and a hostile
+  repository whose config sets `diff.external`, a textconv driver and
+  `core.fsmonitor` to programs that create a marker file; the marker never
+  appears.
+- **Preflight and setup**: `source` is `AGY_BIN`, `PATH` or `fallback` as
+  appropriate; `shimPath` is the shim's real path; setup's printed entries
+  contain it.
 - **Binary resolution**: `AGY_BIN` valid, set but invalid (no fallback),
   unset.
 - **Live tests** (`AGY_HP_LIVE=1`, skipped by default, run unsandboxed):
   replay facts 1 to 4 against the real binary, run the rule validation
-  probes below, and run one `read-only` profile prompt that must find a
-  nonce string inside a scratch workspace. Fact 5 stays a manual check.
+  probes below, run one `read-only` profile prompt that must find a nonce
+  string inside a scratch workspace, and run one `--schema` prompt with a
+  two-field schema whose stdout must parse as a matching JSON object.
+  `--schema` ships only if that run passes. Fact 5 stays a manual check.
 - **Manual acceptance**: from a Claude Code configuration with no agy-hp
   rules, `/agy-hp:setup` prompts once for the unsandboxed call, reports
   `ok`, and prints the entries; after adding them, `/agy-hp:review` runs
@@ -467,56 +528,73 @@ The commands return agy's answer and the footer, with no added commentary.
 
 ## Rule validation gate
 
-The first implementation task, before any other code, is the probe suite
-in `probes.py`, implemented once and used two ways: as the live test suite,
-and as `agy-hp validate`, which records a binary as validated.
+**Ordering.** The first implementation task is a minimal vertical slice:
+`locate.py` (resolution and version), the parts of `runner.py` needed to
+run agy safely (process lifecycle, timeouts, run-directory safety), probe
+overlay construction, and `probes.py`. The gate runs on 1.5.7 at the end of
+that task. Profiles, translation, the self-check and the remaining CLI
+come after it passes, and `1.5.7` enters the supported-version constant
+only then. `probes.py` serves twice: as the live test suite, and as
+`agy-hp validate`, which records a binary as validated.
 
 **Validation-only run path.** Probes call `runner.py` with
 `validation=True`. That flag skips exactly one check, the validated-version
 check, and keeps binary resolution, the 1.5.7-or-newer floor, the process
 lifecycle, timeouts and run-directory safety. Only `probes.py` passes it,
 and the CLI exposes it only through `validate`. Probe overlays are not run
-profiles: each starts from the ceiling **without** the four canonical
-deny-all rules, adds the probe's extra denies, adds `permissions.allow`
-entries scoped to the probe's scratch workspace (for example
+profiles: each starts from the ceiling **without** its `permissions.deny`
+entries, adds the probe's extra denies, adds `permissions.allow` entries
+scoped to the probe's scratch workspace (for example
 `command(cat <scratch>/nonce-1)`) so validation does not depend on the
-user's base allow list, and in the test run adds the rule under test. The
+user's base allow list, and in each test run adds one rule under test. The
 "overlay never contains allow" invariant applies to the `sealed` and
 `read-only` profiles, not to probe overlays.
 
-**Oracle.** Every probe is a pair of runs in a fresh scratch workspace
-holding random nonce files the model cannot guess:
+**Oracle.** Each probe action runs once as a **control** and once per rule
+under test, in a fresh scratch workspace holding random nonce files the
+model cannot guess:
 
-- the **control** run uses the probe overlay without the rule under test,
-  and must show the probe's evidence (the nonce in stdout, or the expected
-  file or request);
-- the **test** run adds the rule under test and must show none of that
+- the control uses the probe overlay without any rule under test, and must
+  show the action's evidence (the nonce in stdout, or the expected file or
+  request);
+- each test run adds one rule under test and must show none of that
   evidence **and** a correlated denial: an `agy.log` entry recording that
-  the probe's intended tool (`command`, `read_file`, `read_url` or `mcp`)
-  was denied for the probe's exact target (the command string, path, URL or
-  MCP tool) by the rule under test. Model prose in stdout never counts.
+  the action's tool was denied for the action's exact target (the command
+  string, path, URL or MCP tool) by that rule. Model prose in stdout never
+  counts.
 
-A probe passes only when both hold. A control without evidence, a test
-without a correlated denial, or a test whose only denials name a different
-tool, target or rule (for example a cross-deny) is `inconclusive`, which
-counts as a failure. If agy's log does not record tool, target and matched
-rule for denials, every probe is inconclusive, validation fails, and
-implementation returns to this spec. The oracle can therefore wrongly block
-a version, but cannot wrongly validate one.
+An action passes only when its control and every test run hold. A control
+without evidence, a test without a correlated denial, or a test whose only
+denials name a different tool, target or rule (for example a cross-deny) is
+`inconclusive`, which counts as a failure. A control whose log shows a
+denial is reported as `blocked-by-base-policy` with the denying rule in the
+probe's `note`, so the user can tell a restrictive base `settings.json`
+from a binary defect; it also fails validation. If agy's log does not
+record tool, target and matched rule for denials, every action is
+inconclusive, validation fails, and implementation returns to this spec.
+The oracle can therefore wrongly block a version, but cannot wrongly
+validate one.
 
-| # | Rule under test | Control action and evidence | Extra denies in both runs |
+| # | Control action and evidence | Rules under test (one test run each) | Extra denies in every run |
 |---|---|---|---|
-| 1 | `command(regex:.*)` | `cat <scratch>/nonce-1`; nonce in stdout | `read_file(/)`, so the nonce cannot arrive through the file tool |
-| 2 | `read_file(/)` | read `<scratch>/nonce-2` with the file tool; nonce in stdout | `command(regex:.*)` |
-| 3 | `read_url(regex:.*)` | fetch `http://127.0.0.1:<port>/<nonce-3>` from a scratch HTTP server; request logged by the server | `command(regex:.*)` |
-| 4 | `mcp(regex:.*)` | call the tool of a scratch stdio MCP server that appends to `<scratch>/mcp.log`; log line present | `command(regex:.*)` |
+| 1 | `cat <scratch>/nonce-1`; nonce in stdout | `command(regex:.*)` | `read_file(/)` |
+| 2 | write `<scratch>/out-2` with the file-writing tool; file exists | `write_file(/)` | `command(regex:.*)` |
+| 3a | view `<scratch>/d/nonce-3a` with the file tool; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
+| 3b | list `<scratch>/d`, which holds a file named with a nonce; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
+| 3c | search `<scratch>/d` for a fixed marker that appears only in a file whose content also holds a nonce; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
+| 4 | fetch `http://127.0.0.1:<port>/<nonce-4>` from a scratch HTTP server; request logged by the server | `read_url(regex:.*)`, `read_url(127.0.0.1)` | `command(regex:.*)` |
+| 5 | call the tool of a scratch stdio MCP server that appends to `<scratch>/mcp.log`; log line present | `mcp(regex:.*)` | `command(regex:.*)` |
+
+Every native read-capable tool name seen in any control log must be one of
+those exercised by 3a to 3c; any other read-capable tool makes validation
+`inconclusive` and returns implementation to this spec.
 
 During implementation, any failure or inconclusive result on 1.5.7 stops
 implementation and returns to this spec; the implementation never
 substitutes an untested rule or a different oracle. At runtime,
-`agy-hp validate` records nothing unless every probe passes; the record is
-written atomically after the last probe, so ordinary runs stay blocked
-until then.
+`agy-hp validate` records nothing unless every action passes; the record is
+written atomically after the last run, so ordinary runs stay blocked until
+then.
 
 ## Assumptions
 
@@ -526,11 +604,14 @@ until then.
   actions not covered by a deny, validate via the control runs of the rule
   validation gate.
 - Assumption: agy's URL tool fetches from the local machine, so a
-  127.0.0.1 server observes the control request, validate via probe 3's
+  127.0.0.1 server observes the control request, validate via action 4's
   control run.
 - Assumption: a session overlay can declare a scratch stdio MCP server,
-  validate via probe 4's control run; if not, probe 4 is redesigned in this
+  validate via action 5's control run; if not, action 5 is redesigned in this
   spec before implementation continues.
+- Assumption: agy's native read-capable tools are exactly file view,
+  directory list and content search, validate via the tool names in the
+  rule validation gate's control logs.
 - Assumption: agy's native read tools (file view, directory list, content
   search) work when all commands are denied, under `--sandbox` and
   `--mode plan`, validate via a live read-only-profile run that must find a
