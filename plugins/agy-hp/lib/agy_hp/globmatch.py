@@ -1,0 +1,57 @@
+"""Match Claude Read globs against absolute paths.
+
+One semantics serves launch-time expansion, the wrapper-read checks and
+review-diff exclusions, so a path the expansion denies to agy is also a
+path the wrapper refuses to read. Globs and paths are normalized absolute
+paths compared segment by segment: a ``**`` segment matches zero or more
+whole segments, ``*`` and ``?`` never cross ``/``, and ``[...]`` is an
+``fnmatch`` character class. Unlike shell globbing, ``*`` also matches a
+leading dot, which can only add matches.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+
+
+def _segments(path: str) -> list[str]:
+    return [s for s in path.split("/") if s]
+
+
+def _reachable(glob: str, path: str) -> list[bool]:
+    # reach[j] is True when the glob matches the first j segments of path;
+    # a dynamic program keeps repeated `**` segments linear, not exponential.
+    parts = _segments(path)
+    reach = [True] + [False] * len(parts)
+    for segment in _segments(glob):
+        if segment == "**":
+            for j in range(1, len(parts) + 1):
+                reach[j] = reach[j] or reach[j - 1]
+        else:
+            reach = [False] + [
+                reach[j] and fnmatch.fnmatchcase(parts[j], segment) for j in range(len(parts))
+            ]
+    return reach
+
+
+def match(glob: str, path: str) -> bool:
+    """Return whether ``glob`` matches ``path`` itself.
+
+    :param glob: An absolute glob without brace sets.
+    :param path: A normalized absolute path.
+    :returns: ``True`` on a match.
+    """
+    return _reachable(glob, path)[-1]
+
+
+def covers(glob: str, path: str) -> bool:
+    """Return whether ``glob`` matches ``path`` or any of its ancestors.
+
+    A glob naming a directory covers its whole subtree, matching how agy's
+    ``read_file(<dir>)`` deny and Claude's directory rules behave.
+
+    :param glob: An absolute glob without brace sets.
+    :param path: A normalized absolute path.
+    :returns: ``True`` when the path or an ancestor matches.
+    """
+    return any(_reachable(glob, path))
