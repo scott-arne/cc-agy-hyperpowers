@@ -18,6 +18,23 @@ def test_ensure_private_dir_creates_0700(tmp_path: Path) -> None:
     assert (d.stat().st_mode & 0o777) == 0o700
 
 
+def test_ensure_private_dir_accepts_existing_0700(tmp_path: Path) -> None:
+    d = tmp_path / "private"
+    d.mkdir(mode=0o700)
+    d.chmod(0o700)
+    assert fsafe.ensure_private_dir(d) == d
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o777, 0o710, 0o770, 0o707])
+def test_ensure_private_dir_rejects_open_existing_dir(tmp_path: Path, mode: int) -> None:
+    d = tmp_path / "open"
+    d.mkdir()
+    d.chmod(mode)
+    with pytest.raises(fsafe.UnsafePathError):
+        fsafe.ensure_private_dir(d)
+    assert (d.stat().st_mode & 0o777) == mode
+
+
 def test_ensure_private_dir_rejects_symlink(tmp_path: Path) -> None:
     real = tmp_path / "real"
     real.mkdir()

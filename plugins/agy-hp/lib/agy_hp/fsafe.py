@@ -33,7 +33,7 @@ def ensure_private_dir(path: Path) -> Path:
     :param path: Directory to create or check.
     :returns: ``path``.
     :raises UnsafePathError: If ``path`` is a symlink, not a directory, or
-        owned by another user.
+        owned by another user, or grants any group or other permission.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(FileExistsError):
@@ -44,6 +44,11 @@ def ensure_private_dir(path: Path) -> Path:
         raise UnsafePathError(msg)
     if st.st_uid != os.getuid():
         msg = f"{path} is not owned by the current user"
+        raise UnsafePathError(msg)
+    # Refuse rather than chmod: a pre-existing open directory may already
+    # have exposed its contents, and the spec says unsafe roots are refused.
+    if st.st_mode & 0o077:
+        msg = f"{path} is accessible to group or others"
         raise UnsafePathError(msg)
     return path
 
