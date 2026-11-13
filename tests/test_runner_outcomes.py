@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import TYPE_CHECKING, Optional
+
+import pytest
+
+from agy_hp import events, fsafe, locate, runner
+from conftest import AUTO_DENY_MESSAGE, DENY_MESSAGE, ev_init, ev_result, ev_step
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+OK = (ev_init(), ev_result("answer"))
+
+
+def _result(  # noqa: PLR0913 - keyword-only knobs keep call sites readable
+    tmp_path: Path,
+    *,
+    rc: Optional[int] = 0,
+    lines: Sequence[str] = OK,
+    stderr: str = "",
+    log: str = "",
+    timed_out: bool = False,
+    sig: Optional[int] = None,
+    elapsed: float = 1.0,
+) -> runner.RunResult:
+    stream = events.parse_stream("\n".join(lines))
+    return runner.RunResult(
+        run_dir=tmp_path,
+        version="1.5.8",
+        argv=["agy"],
+        outcome=runner.ProcessOutcome(rc, timed_out, sig, elapsed),
+        stream=stream,
+        text=stream.result_text or "",
+        stderr=stderr,
+        log_text=log,
+    )
+
+
+def test_ok(tmp_path: Path) -> None:
+    c = runner.classify(_result(tmp_path), schema=False, timeout_s=600)
+    assert (c.status, c.text, c.denials, c.tools_used) == ("ok", "answer", [], [])
+
+
+def test_deny_rule_error_step_is_denied(tmp_path: Path) -> None:
+    message = DENY_MESSAGE.format(kind="read_file", arg="/w/.env")
+    lines = (
+        ev_init(),
+        ev_step(1, "read_file", "ERROR", {"Path": "/w/.env"}, message),
+        ev_result("partial"),
+    )
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.text) == ("denied", "partial")
+    assert c.denials == [{"tool": "read_file", "target": "read_file(/w/.env)"}]
+
+
+def test_auto_denied(tmp_path: Path) -> None:
+    message = AUTO_DENY_MESSAGE.format(kind="command")
+    lines = (
+        ev_init(),
+        ev_step(1, "run_command", "ERROR", {"CommandLine": "touch x"}, message),
+        ev_result("partial"),
+    )
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert c.status == "denied"
+    assert c.denials == [{"tool": "run_command", "target": "touch x"}]
+
+
+def test_non_permission_tool_error_is_not_a_denial(tmp_path: Path) -> None:
+    error = 'invalid task ID format: "none"'
+    lines = (
+        ev_init(),
+        ev_step(1, "manage_task", "ERROR", {"TaskId": "none"}, error),
+        ev_result("answer"),
+    )
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.denials) == ("ok", [])
+
+
+def test_done_steps_fill_tools_used(tmp_path: Path) -> None:
+    lines = (
+        ev_init(),
+        ev_step(1, "search_web", "ACTIVE", {"query": "q"}),
+        ev_step(1, "search_web", "DONE", {"query": "q"}),
+        ev_step(2, "read_file", "DONE", {"Path": "/w/f"}),
+        ev_step(3, "read_file", "DONE", {"Path": "/w/g"}),
+        ev_step(4, "run_command", "ACTIVE", {"CommandLine": "ls"}),
+        ev_result("answer"),
+    )
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.tools_used) == ("ok", ["read_file", "search_web"])
+
+
+def test_tools_used_survives_failures(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_step(1, "search_web", "DONE", {"query": "q"}))
+    r = _result(tmp_path, rc=None, timed_out=True, lines=lines)
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert (c.status, c.tools_used) == ("timeout", ["search_web"])
+
+
+def test_auth_failure_is_not_ready(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=1, lines=(), stderr="Error: authentication required. Run 'agy'.")
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert c.status == "not-ready"
+    assert "agy-hp preflight" in str(c.reason)
+
+
+def test_model_error_signature_is_not_ready(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=3, lines=(), stderr="error: plan model not specified")
+    assert runner.classify(r, schema=False, timeout_s=600).status == "not-ready"
+
+
+def test_other_failure_is_error(tmp_path: Path) -> None:
+    c = runner.classify(
+        _result(tmp_path, rc=7, lines=(), stderr="boom"), schema=False, timeout_s=600
+    )
+    assert c.status == "error"
+    assert "boom" in str(c.reason)
+
+
+def test_print_timeout_is_timeout(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_result("", status="ERROR"))
+    r = _result(tmp_path, rc=3, lines=lines, elapsed=600.5)
+    assert runner.classify(r, schema=False, timeout_s=600).status == "timeout"
+
+
+def test_watchdog_timeout(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=None, timed_out=True)
+    assert runner.classify(r, schema=False, timeout_s=600).status == "timeout"
+
+
+@pytest.mark.parametrize("sig", [2, 15])
+def test_interrupted(tmp_path: Path, sig: int) -> None:
+    c = runner.classify(_result(tmp_path, rc=None, sig=sig), schema=False, timeout_s=600)
+    assert (c.status, c.signal_received, c.text) == ("interrupted", sig, None)
+
+
+def test_no_result_event_is_error(tmp_path: Path) -> None:
+    c = runner.classify(_result(tmp_path, lines=(ev_init(),)), schema=False, timeout_s=600)
+    assert c.status == "error"
+    assert "no result event" in str(c.reason)
+
+
+def test_empty_answer_is_error(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_result("  \n"))
+    assert (
+        runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600).status
+        == "error"
+    )
+
+
+def test_noise_lines_are_ignored(tmp_path: Path) -> None:
+    lines = ("Loaded cached credentials.", ev_init(), "[]", ev_result("answer"), "{not json")
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.text) == ("ok", "answer")
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"), [('{"a": 1}', "ok"), ("[1]", "error"), ("nope", "error")]
+)
+def test_schema_output_must_be_object(tmp_path: Path, answer: str, status: str) -> None:
+    lines = (ev_init(), ev_result(answer))
+    assert (
+        runner.classify(_result(tmp_path, lines=lines), schema=True, timeout_s=600).status == status
+    )
+
+
+def test_prompt_cap_boundary() -> None:
+    assert runner.prompt_size_error("a" * runner.PROMPT_CAP_BYTES) is None
+    assert runner.prompt_size_error("a" * (runner.PROMPT_CAP_BYTES + 1)) is not None
+    assert runner.PROMPT_CAP_BYTES == 100 * 1024
+
+
+def test_run_agy_refuses_oversized_prompt(fake_agy: Path, tmp_path: Path) -> None:
+    req = runner.RunRequest(
+        agy=locate.Resolved(str(fake_agy), "AGY_BIN"),
+        overlay={},
+        prompt="a" * (runner.PROMPT_CAP_BYTES + 1),
+        workdir=tmp_path,
+    )
+    with pytest.raises(runner.RunRefused) as info:
+        runner.run_agy(req)
+    assert info.value.status == "usage-error"
+    assert not runner.runs_root().exists()
+
+
+def test_write_result_json_is_private(tmp_path: Path) -> None:
+    runner.write_result_json(tmp_path, {"status": "ok"})
+    path = tmp_path / "result.json"
+    assert json.loads(path.read_text()) == {"status": "ok"}
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+def _aged(path: Path, days: float) -> None:
+    t = time.time() - days * 86400
+    os.utime(path, (t, t), follow_symlinks=False)
+
+
+def test_prune_only_old_matching_real_dirs(tmp_path: Path) -> None:
+    old = runner.create_run_dir()
+    young = runner.create_run_dir()
+    _aged(old, 8)
+    root = runner.runs_root()
+    odd = root / "not-a-run"
+    odd.mkdir()
+    _aged(odd, 30)
+    target = tmp_path / "target"
+    target.mkdir()
+    link = root / "20200101T000000Z-deadbeef"
+    link.symlink_to(target)
+    _aged(link, 30)
+    assert runner.prune_runs() == 1
+    assert not old.exists()
+    assert young.exists()
+    assert odd.exists()
+    assert link.is_symlink()
+    assert target.exists()
+
+
+def test_prune_without_run_root_is_noop() -> None:
+    assert runner.prune_runs() == 0
+
+
+def test_prune_skips_foreign_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_dir = runner.create_run_dir()
+    _aged(run_dir, 8)
+    real_uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+    assert runner.prune_runs() == 0
+    assert run_dir.exists()
+    assert fsafe.cache_root().exists()
+
+
+def test_prune_ignores_name_with_trailing_newline() -> None:
+    root = fsafe.ensure_private_dir(runner.runs_root())
+    odd = root / "20200101T000000Z-deadbeef\n"
+    odd.mkdir()
+    _aged(odd, 30)
+    assert runner.prune_runs() == 0
+    assert odd.exists()

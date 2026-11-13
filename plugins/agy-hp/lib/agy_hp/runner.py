@@ -7,7 +7,9 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -23,6 +25,17 @@ if TYPE_CHECKING:
 WATCHDOG_GRACE_S = 30
 TERM_GRACE_S = 5.0
 RUN_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
+PROMPT_CAP_BYTES = 100 * 1024
+PRUNE_AGE_S = 7 * 86400
+# agy reports authentication failures as model errors (spec fact 6).
+AUTH_SIGNATURES: tuple[str, ...] = (
+    "authentication required",
+    "not logged in",
+    "permission_denied",
+    "plan model not specified",
+    "is not recognized as a known model",
+    "timed out waiting for available models",
+)
 
 # Indirections so tests can observe signals without patching os globally.
 _kill = os.kill
@@ -177,9 +190,13 @@ def run_agy(req: RunRequest) -> RunResult:
     :param req: The run request.
     :returns: The run result.
     :raises locate.LocateError: If the version cannot be read.
-    :raises RunRefused: If the version is below the floor or not validated.
+    :raises RunRefused: If the prompt is oversized, or the version is below
+        the floor or not validated.
     :raises fsafe.UnsafePathError: If the cache or run root is unsafe.
     """
+    oversize = prompt_size_error(req.prompt)
+    if oversize is not None:
+        raise RunRefused("usage-error", oversize)  # noqa: EM101
     version = locate.read_version(req.agy.path)
     if not locate.meets_floor(version):
         msg = f"agy {version} is older than {locate.MIN_VERSION_TEXT}; run `agy update`"
@@ -368,3 +385,129 @@ def terminate_tree(proc: subprocess.Popen[bytes]) -> None:
         if _alive(pid, started):
             _signal_pid(pid, started, signal.SIGKILL)
     proc.wait()
+
+
+@dataclass(frozen=True)
+class Classified:
+    """A run mapped onto the result contract."""
+
+    status: str
+    reason: Optional[str]
+    text: Optional[str]
+    denials: list[dict[str, str]]
+    signal_received: Optional[int]
+    tools_used: list[str]
+
+
+def prompt_size_error(prompt: str) -> Optional[str]:
+    """Return a reason if ``prompt`` exceeds the 100 KiB argv cap.
+
+    The cap stays below Linux's 128 KiB single-argument limit.
+
+    :param prompt: The prompt.
+    :returns: ``None`` when it fits.
+    """
+    size = len(prompt.encode("utf-8"))
+    if size <= PROMPT_CAP_BYTES:
+        return None
+    return f"prompt is {size} bytes; the limit is {PROMPT_CAP_BYTES} bytes (100 KiB)"
+
+
+def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
+    result: RunResult, *, schema: bool, timeout_s: int
+) -> Classified:
+    """Map a finished run onto a contract status.
+
+    Denial detection is informational: ``ok`` means no denial was detected,
+    not that none happened. Safety comes from the overlay. ``tools_used`` is
+    filled on every path after agy ran, so a caller sees a residual tool
+    (spec "Residual risk") even when the run failed.
+
+    :param result: The run result.
+    :param schema: Whether ``--schema`` was given.
+    :param timeout_s: The run's ``--print-timeout`` in seconds.
+    :returns: The classification.
+    """
+    outcome = result.outcome
+    used = events.tools_used(result.stream)
+    if outcome.signal_received is not None:
+        reason = f"the wrapper received signal {outcome.signal_received}; agy was terminated"
+        return Classified("interrupted", reason, None, [], outcome.signal_received, used)
+    if outcome.timed_out:
+        reason = f"the wrapper watchdog fired after {timeout_s + WATCHDOG_GRACE_S} s"
+        return Classified("timeout", reason, None, [], None, used)
+    if outcome.returncode != 0:
+        if outcome.elapsed_s >= timeout_s:
+            reason = f"agy's {timeout_s} s print timeout elapsed"
+            return Classified("timeout", reason, None, [], None, used)
+        combined = f"{result.text}\n{result.stderr}\n{result.log_text}".lower()
+        if any(sig in combined for sig in AUTH_SIGNATURES):
+            reason = "agy reported an authentication or model problem; run `agy-hp preflight`"
+            return Classified("not-ready", reason, None, [], None, used)
+        first = next((ln.strip() for ln in result.stderr.splitlines() if ln.strip()), "")
+        return Classified(
+            "error", f"agy exited {outcome.returncode}: {first}", None, [], None, used
+        )
+    if result.stream.result_text is None:
+        return Classified("error", "agy produced no result event", None, [], None, used)
+    text = result.text
+    if not text.strip():
+        return Classified("error", "agy returned an empty answer", None, [], None, used)
+    if schema:
+        try:
+            parsed: object = json.loads(text)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            reason = "agy's output is not a JSON object (schema-invalid)"
+            return Classified("error", reason, None, [], None, used)
+    denials = [{"tool": d.tool, "target": d.target} for d in events.denials(result.stream)]
+    if denials:
+        reason = "a tool was denied; the answer may be incomplete"
+        return Classified("denied", reason, text, denials, None, used)
+    return Classified("ok", None, text, [], None, used)
+
+
+def write_result_json(run_dir: Path, payload: dict[str, object]) -> None:
+    """Write ``result.json`` atomically and privately.
+
+    :param run_dir: The run directory.
+    :param payload: The JSON result object.
+    """
+    fsafe.atomic_write(run_dir / "result.json", (json.dumps(payload, indent=2) + "\n").encode())
+
+
+def prune_runs(now: Optional[float] = None) -> int:
+    """Remove run directories older than seven days.
+
+    Only real, user-owned, run-pattern directories directly under a real,
+    user-owned run root are removed, and only when ``shutil.rmtree`` resists
+    symlink attacks on this platform.
+
+    :param now: Current time; defaults to ``time.time()``.
+    :returns: Number of directories removed.
+    """
+    if not shutil.rmtree.avoids_symlink_attacks:
+        return 0
+    root = runs_root()
+    try:
+        root_stat = os.lstat(root)
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid():
+        return 0
+    current = time.time() if now is None else now
+    removed = 0
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not RUN_NAME_RE.fullmatch(entry.name):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and current - st.st_mtime > PRUNE_AGE_S
+            ):
+                shutil.rmtree(entry.path)
+                removed += 1
+    return removed
