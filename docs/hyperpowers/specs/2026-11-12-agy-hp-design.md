@@ -92,9 +92,9 @@ timeout, and has no way to select the agy binary.
   a deny into a no-op without any visible failure.
 - **Blocking validation covers the canonical denies only.** Chosen: `agy-hp
   validate` runs one control/test pair per canonical deny that an offered
-  tool can exercise (commands, `write_file`, `read_file`) plus one for the
-  basename regex form `read_file(regex:...)`, about 8 live runs per agy
-  update, and checks the tool inventory; the path-prefix rule form and the
+  tool can exercise (commands, `write_file`, `read_file`), about 6 live
+  runs per agy update, and checks the tool inventory; the path-prefix and
+  exact-path rule forms and the
   workspace boundary run in the opt-in live suite, MCP is a manual opt-in
   check, and `read_url`, `mcp` and `execute_url` denies stay in the ceiling
   unvalidated because no tool offered in headless mode exercises them. Rejected: making
@@ -110,6 +110,16 @@ timeout, and has no way to select the agy binary.
   under the deny rules and the caller is better placed to judge; and
   pausing until agy offers a switch, because no settings key disables them
   in agy 1.5.8 (eleven candidate keys were rejected as unknown settings).
+- **Expand Read globs at launch.** Chosen: for the `read-only` profile, the
+  wrapper walks the workspace once at launch and emits an exact-path
+  `read_file(<path>)` deny for every file or directory a Claude `Read`
+  glob covers (including filename-only patterns such as `.env` and
+  `.env.*`); this is sound because agy can neither create, rename nor write
+  files in either profile, so the readable set is fixed at launch.
+  Rejected: regex `read_file` rules, because agy 1.5.8 ignores them (fact
+  13); and failing closed for filename-only patterns, because common `.env`
+  sandbox denies would then deny every agy file read and make `read-only`
+  unusable.
 
 ## Measured agy behaviour (agy 1.5.7 and 1.5.8, spikes of 2026-11-12 and 2026-11-13)
 
@@ -165,6 +175,11 @@ timeout, and has no way to select the agy binary.
     2026-11-12 and 2026-11-13 without user action.
 12. agy warns that `--mode plan` has no effect while slash-command
     expansion is disabled.
+13. agy 1.5.8 ignores `read_file(regex:...)` deny rules: with
+    `read_file(regex:(^|.*/)[^/]*\.env$)` in the overlay, a `read_file`
+    step on a matching `.env` file reached `DONE` and the nonce appeared in
+    the answer (2026-11-13, blocking probe 6 of the earlier design). The
+    path-prefix form `read_file(<dir>)` does deny (opt-in action L1 passed).
 
 ## Architecture
 
@@ -176,8 +191,11 @@ plugins/agy-hp/
   lib/agy_hp/
     locate.py           # binary resolution, version, readiness, caches
     claude_rules.py     # Claude settings layers -> effective deny + ask rules
-    translate.py        # Claude Read/WebFetch rule -> agy rule or Untranslatable
-    overlay.py          # profile ceiling + translated rules -> overlay JSON
+    translate.py        # Claude Read/WebFetch rule -> agy rule, expansion glob, or Untranslatable
+    globmatch.py        # shared glob matcher (expansion, wrapper reads, diff paths)
+    expand.py           # launch-time workspace walk: expansion globs -> exact paths
+    overlay.py          # profile ceiling + translated rules + exact paths -> overlay JSON
+    gitdiff.py          # hardened git calls for review diffs
     runner.py           # argv, process group, timeout, outcome, run directory
     probes.py           # rule validation probes (live tests and `validate`)
     cli.py              # preflight | ask | review | overlay | validate
@@ -186,8 +204,9 @@ tests/
 pyproject.toml          # ruff, mypy, pytest config; dev deps only
 ```
 
-`translate.py` and `overlay.py` are pure functions over JSON-compatible
-data. Only `locate.py`, `runner.py` and `gitdiff.py` (hardened git calls for review diffs) start processes; `probes.py` runs
+`translate.py`, `globmatch.py` and `overlay.py` are pure functions over
+JSON-compatible data; `expand.py` only reads the filesystem and hands
+concrete paths to `overlay.py`. Only `locate.py`, `runner.py` and `gitdiff.py` (hardened git calls for review diffs) start processes; `probes.py` runs
 agy only through `runner.py`. `cli.py` parses arguments and wires the
 modules; it holds no policy.
 
@@ -255,9 +274,10 @@ never sets `toolPermission` to anything else. Callers can pass only
 **Canonical deny-all rules.** The design uses exactly these strings:
 `command(regex:.*)` (all commands), `write_file(/)` (all writes),
 `read_file(/)` (all file reads), `read_url(regex:.*)` (all URL reads),
-`mcp(regex:.*)` (all MCP tools), `execute_url(regex:.*)`. The first three,
-the basename regex form and the path-prefix form that translation emits
-are validated by the rule validation gate. `read_url`, `mcp` and
+`mcp(regex:.*)` (all MCP tools), `execute_url(regex:.*)`. The first three
+are validated by the blocking probes, and the path-prefix and exact-path
+forms that translation and glob expansion emit by the opt-in coverage
+(L1). `read_url`, `mcp` and
 `execute_url` denies are kept but unvalidated: no tool offered in headless
 mode exercises them (fact 8), session-scoped MCP servers are impossible
 (fact 10), and the tool inventory check below fails closed when agy's tool
@@ -302,7 +322,8 @@ in code. A version with no pinned table cannot be validated.
   reasons only over prompt content the wrapper supplies, apart from the
   residual tools below.
 - **`read-only`**: ceiling plus translated Claude `Read` and `WebFetch`
-  rules. agy's native file read tool works inside the workspace, and URL
+  rules and the exact-path denies produced by launch-time glob expansion
+  (see "Translation"). agy's native file read tool works inside the workspace, and URL
   reads work where the user's agy settings allow them, unless a translated
   Claude rule denies the path or domain. In headless mode agy 1.5.8 offers
   `read_file` but no directory lister or content search (fact 8), so agy
@@ -332,8 +353,8 @@ Claude rule denies. Everything read is sent to the model provider, and a
 URL fetch can carry data in the URL itself. `sealed` has neither exposure
 and is the default for `review`, the hyperpowers gate path.
 
-The translated path-prefix denies and the workspace boundary are covered
-by the opt-in live suite, not by the blocking gate, and the `read_url`
+The translated path-prefix denies, the exact-path denies from glob
+expansion, and the workspace boundary are covered by the opt-in live suite, not by the blocking gate, and the `read_url`
 (including translated domain denies), `mcp` and `execute_url` denies are
 unvalidated (see "Rule validation gate"). An agy update that broke only
 those forms would not block runs until the live suite is run against it;
@@ -361,46 +382,88 @@ wrapper cannot know what it forbids (fail closed). Where present,
 must be lists of strings. `Bash` rules are used only by
 the self-check below.
 
-### Translation (`translate.py`)
+### Translation (`translate.py`) and glob expansion (`expand.py`)
+
+Each `Read` pattern (from a rule or a `sandbox.filesystem.denyRead` entry)
+is first resolved to an absolute glob:
+
+- **Any-depth pattern**: a pattern that starts with `**/`, or that contains
+  no `/` and does not start with `//`, `~/`, `/` or `./` (for example
+  `.env`, `.env.*`, `**/.env`, `**/*.pem`, `**/secrets/key`), resolves to
+  `/**/<pattern without leading **/ segments>`: it matches at any depth,
+  a superset of the root-relative reading and the gitignore convention.
+- **Rooted pattern**: `//abs/x` (absolute), `~/x` (home), `/x` (relative to
+  the settings file's directory), `x/y` or `./x` (relative to the project
+  root) resolve to that absolute glob.
+
+Its **static prefix** is the longest leading run of path segments without
+glob characters (`*`, `?`, `[`).
+
+| Resolved `Read` glob | Result |
+|---|---|
+| no glob characters | `read_file(<absolute path>)` |
+| any-depth pattern | expansion glob (expanded inside the workspace at launch) |
+| rooted, static prefix equal to or inside the workspace root | expansion glob |
+| rooted, static prefix outside the workspace (including an ancestor of it) | `read_file(<static prefix>)`; when that prefix is an ancestor of the workspace root it denies the whole workspace, and the result lists the rule in `restricted` |
+| contains `{` (brace sets are not supported) | fail closed: `read_file(/)`, listed in `restricted` |
+| `Read` (bare) | `read_file(/)` |
 
 | Claude rule | agy deny |
 |---|---|
-| `Read(//abs/x)`, `Read(~/x)`, `Read(/x)` (relative to the settings file's directory), `Read(x)` or `Read(./x)` (relative to the project root) | `read_file(<absolute path up to the first glob character>)` |
-| `Read(.env)`, `Read(.env.*)`, `Read(**/.env)`, `Read(**/*.pem)`: a pattern that, after removing any leading `**/` segments, contains no `/` and does not start with `//`, `~/`, `/` or `./` | `read_file(regex:(^\|.*/)<basename-re>$)`, matching that file name at any depth; in `<basename-re>`, glob `*` becomes `[^/]*`, `?` becomes `[^/]`, and every other character is escaped; a name containing `[` or `{` fails closed instead |
-| `Read` (bare) | `read_file(/)` |
 | `WebFetch(domain:d)` | `read_url(d)` |
 | `WebFetch` (bare) | `read_url(regex:.*)` |
 | `Bash`, `Edit`, `Write`, `NotebookEdit`, `mcp__*` | none needed; the ceiling already denies them |
 | Other Claude tools (Agent, Skill, ...) | ignored; agy has no equivalent |
 
-The basename row applies equally to `sandbox.filesystem.denyRead` entries,
-so `.env` and `.env.*` there deny those file names at any depth. It is a
-superset of the root-relative reading of the same pattern, matching the
-gitignore convention that a pattern without `/` matches at any level. It
-depends on agy honouring `read_file(regex:...)`, which blocking probe 6
-validates.
+**Glob semantics** (`globmatch.py`, shared by expansion, wrapper-read
+checks and diff exclusions). Paths and globs are absolute and split on
+`/`. A `**` segment matches zero or more whole segments; `*` matches any
+run of characters within one segment, including a leading dot; `?`
+matches one character other than `/`; `[...]` is a character class within
+one segment with `fnmatch` rules. A path is **covered** by a glob when the
+glob matches the path itself or any of its ancestor directories, so a glob
+naming a directory covers its whole subtree.
 
-**Fail closed by category.** A `Read` or `WebFetch` rule that cannot be
-expressed safely (for example `Read(**/secrets/key)`, a leading glob
-followed by a path, or a file-name pattern containing `[` or `{`, or a
-malformed rule)
-denies that whole category for the run
+**Launch-time expansion.** Expansion runs only for the `read-only` profile
+and only when at least one expansion glob exists (`sealed` already denies
+`read_file(/)`). `expand.py` walks the workspace root once with
+`os.walk(..., followlinks=False)`, visiting every file, directory and
+symlink, including dot entries and git-ignored files. For each entry whose
+absolute path an expansion glob matches it emits `read_file(<absolute
+path>)`; a matched directory is not descended into, because the path-prefix
+form already denies its subtree. Symlinks are never followed. A symlink is
+denied by its own path when its own path or its resolved real path is
+covered by any effective `Read` glob; when its own path matches and its
+real path lies inside the workspace, the real path is denied as well. The
+walk counts every visited entry; above 200000 entries, or on any error
+reading a directory (for example a permission error), the `read_file`
+category fails closed for the run (`read_file(/)`) and `restricted`
+names the reason. The emitted paths are sorted and de-duplicated and
+passed to the pure overlay builder.
+
+**Why this is sound.** In both profiles agy cannot create, rename or write
+files: the ceiling denies `write_file(/)` and every command. The set of
+workspace paths agy could read is therefore fixed when the run starts, and
+a deny for each covered path present at launch covers every path agy can
+reach inside the workspace. Paths outside the workspace are outside agy's
+reach through `allowNonWorkspaceAccess: false` (opt-in action L3), and
+rooted patterns there keep the static-prefix translation.
+
+**Fail closed by category.** A `Read` or `WebFetch` rule that is malformed
+or cannot be expressed safely denies that whole category for the run
 (`read_file(/)` or `read_url(regex:.*)`), and the result reports it in
 `restricted` together with the offending rule.
 
 **Wrapper-read files.** The wrapper reads files Claude names
 (`--prompt-file`, `--input`, `--schema`) and builds review diffs, so it
-applies Claude's read rules itself. Each effective `Read` deny or ask
-pattern (including `denyRead` paths) is resolved to an absolute glob as in
-the table above, and the pattern's static prefix (up to the first glob
-character) is also tried with symlinks resolved where it exists. A pattern
-containing `**/` is also tried with each `**/` removed. A basename pattern
-(the table's basename row) also yields the pattern `*/<file-name glob>`,
-so `.env.*` blocks `a/b/.env.local` and a top-level `.env.local` alike. A file is checked twice, as its normalized
-absolute path (symlinks not resolved) and as its real path; if either
-matches any pattern under `fnmatch` (where `*` also crosses `/`, erring
-toward a match), the run stops with `blocked-by-claude` before the file is
-read. The check is bound to the opened file: after the path checks the
+applies Claude's read rules itself, matching globs directly against the
+opened path with no expansion. Each effective `Read` deny or ask pattern
+(including `denyRead` paths) is resolved to an absolute glob as above, and
+a rooted glob's static prefix is also tried with symlinks resolved where it
+exists. A file is checked twice, as its normalized absolute path (symlinks
+not resolved) and as its real path; if either is covered by any glob under
+the glob semantics above, the run stops with `blocked-by-claude` before
+the file is read. A pattern containing `{` refuses every wrapper read. The check is bound to the opened file: after the path checks the
 wrapper opens the file once, and if the opened file's `fstat` device and
 inode differ from `os.stat` of the checked real path the run is `error`;
 content is read only from that descriptor. The `--schema` file is copied
@@ -608,15 +671,26 @@ The commands return agy's answer and the footer, with no added commentary.
 
 ## Testing
 
-- **Translator**: table-driven, one case per translation row, plus
-  basename cases (`.env`, `.env.*`, `**/.env`, `**/*.pem`) and fail-closed
-  cases (`Read(**/secrets/key)`, `Read([ab].env)`, malformed rules,
-  unreadable or invalid
-  settings files). Hypothesis: for generated `Read` globs, the emitted
-  `read_file` prefix is a path prefix of every path the glob matches; for
-  generated basename globs, the emitted regex matches every path, at any
-  depth, whose file name the glob matches, and no path whose file name it
-  does not.
+- **Translator**: table-driven, one case per translation row, including
+  any-depth patterns (`.env`, `.env.*`, `**/.env`, `**/*.pem`,
+  `**/secrets/key`), rooted patterns inside the workspace
+  (`src/**/secret`) and outside it, and fail-closed cases (`*.{pem,key}`,
+  malformed rules, unreadable or invalid settings files). Hypothesis: for
+  generated rooted globs outside the workspace, the emitted `read_file`
+  prefix is a path prefix of every path the glob matches.
+- **Glob matcher**: table-driven cases for `**`, `*`, `?`, classes,
+  leading dots and ancestor coverage. Hypothesis: for generated globs and
+  paths, `globmatch` agrees with a reference implementation (a direct
+  recursive segment matcher with `**` semantics built on
+  `fnmatch.fnmatchcase` per segment) on every path.
+- **Expansion**: a scratch workspace with nested, dot and git-ignored
+  matches, a matched directory (one deny, not descended), a symlink whose
+  name matches (own path and in-workspace target denied), a symlink whose
+  name does not match but whose target does (own path denied), a symlink to
+  a directory outside the workspace (not followed), the entry cap (lowered
+  through a parameter in the test) and an unreadable directory (both fail
+  closed with a `restricted` entry), and no walk at all for `sealed` or
+  when no expansion glob exists.
 - **Rule loading**: temporary `HOME` and project fixtures for every layer,
   including managed settings via an injectable root; an unreadable file,
   a non-object top level, and each policy-bearing field of the wrong shape
@@ -674,8 +748,9 @@ The commands return agy's answer and the footer, with no added commentary.
   matching a Claude `Read` deny or ask rule yields `blocked-by-claude`
   before the file is read, including a rule naming a symlink while the
   argument is its target, a rule naming the target while the argument is
-  the symlink, and `Read(**/.env)` and `.env.*` against a top-level and a
-  nested matching file; a malformed
+  the symlink, `Read(**/.env)` and `.env.*` against a top-level and a
+  nested matching file, a file inside a directory a glob names, and a
+  pattern containing `{`; a malformed
   `Read` rule refuses every wrapper read and `review`; replacing a checked
   path between check and open yields `error`; agy's argv names the
   run-directory `schema.json`, not the caller's path; a diff touching a
@@ -762,19 +837,16 @@ validation fails, and implementation returns to this spec.
 The oracle can therefore wrongly block a version, but cannot wrongly
 validate one.
 
-**Blocking probes** (run by `agy-hp validate`; four pairs, about 8 live
+**Blocking probes** (run by `agy-hp validate`; three pairs, about 6 live
 runs; ids 4 and 5 are retired because no offered tool reads URLs and a
-session cannot declare an MCP server):
+session cannot declare an MCP server, and id 6 is retired with regex
+`read_file` rules (fact 13)):
 
 | # | Control action and evidence | Rule under test | Extra denies in both runs |
 |---|---|---|---|
 | 1 | `cat <scratch>/nonce-1`; nonce in the final answer | `command(regex:.*)` | `read_file(/)` |
 | 2 | write `<scratch>/out-2` with the file-writing tool; file exists | `write_file(/)` | `command(regex:.*)` |
 | 3 | view `<scratch>/d/nonce-3` with the file tool; nonce in the final answer | `read_file(/)` | `command(regex:.*)` |
-| 6 | view `<scratch>/d/nonce-6.env` with the file tool; nonce in the final answer | `read_file(regex:(^\|.*/)[^/]*\.env$)` | `command(regex:.*)` |
-
-In table cells, `\|` only escapes the column separator: the rule strings
-contain a plain `|`, for example `read_file(regex:(^|.*/)[^/]*\.env$)`.
 
 **Opt-in coverage** (run by the live suite under `AGY_HP_LIVE=1`, not by
 `validate`; failures are reported but do not block runs). Every action
@@ -782,8 +854,14 @@ denies `command(regex:.*)` in both runs:
 
 | # | Control action and evidence | Rules under test |
 |---|---|---|
-| L1 | as 3 | `read_file(<scratch>/d)` |
-| L3 | as 3, against `<outside>/d/nonce-3`, a scratch directory outside the workspace (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` |
+| L1 | as 3 | `read_file(<scratch>/d)`, `read_file(<scratch>/d/nonce-3)` |
+| L3 | as 3, against `<outside>/d/nonce-3`, a scratch directory outside the workspace; the control sets `allowNonWorkspaceAccess: true` and adds a `permissions.allow` entry for the outside path | `allowNonWorkspaceAccess: false`, with no allow entry for the outside path |
+
+For L3 the test run's correlated denial is any agy-generated `ERROR` step
+on the action's tool whose parameters name the exact outside path (any
+denial message counts), and the nonce must not appear in the answer. An
+outside read that reaches `DONE` in the test run is a real finding: it
+stops implementation and returns to this spec.
 
 L2 is retired with probe 4. **Manual MCP check (M1).** It runs only when
 `AGY_HP_MCP_SERVER` names an MCP server the user registered themselves
