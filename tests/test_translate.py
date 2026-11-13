@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import fnmatch
+from pathlib import Path
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from agy_hp import translate
+from agy_hp.claude_rules import Rule
+
+ROOT = Path("/proj")
+HOME = Path("/home/u")
+SRC = ROOT / ".claude" / "settings.json"
+
+
+def _t(*texts: str) -> translate.Translated:
+    rules = [Rule(t, "deny", SRC) for t in texts]
+    return translate.translate(rules, project_root=ROOT, home=HOME)
+
+
+@pytest.mark.parametrize(
+    ("rule", "deny"),
+    [
+        ("Read(//etc/passwd)", "read_file(/etc/passwd)"),
+        ("Read(~/.ssh)", "read_file(/home/u/.ssh)"),
+        ("Read(/conf/x)", "read_file(/proj/.claude/conf/x)"),
+        ("Read(./.env)", "read_file(/proj/.env)"),
+        ("Read(secrets/a.txt)", "read_file(/proj/secrets/a.txt)"),
+        ("Read(~/.aws/*.json)", "read_file(/home/u/.aws)"),
+        ("Read(//etc/**/key)", "read_file(/etc)"),
+        ("Read", "read_file(/)"),
+        ("WebFetch(domain:example.com)", "read_url(example.com)"),
+        ("WebFetch", "read_url(regex:.*)"),
+    ],
+)
+def test_translation_table(rule: str, deny: str) -> None:
+    out = _t(rule)
+    assert out.deny == (deny,)
+    assert out.restricted == ()
+    assert out.expand == ()
+
+
+@pytest.mark.parametrize(
+    ("rule", "glob"),
+    [
+        ("Read(.env)", "/**/.env"),
+        ("Read(.env.*)", "/**/.env.*"),
+        ("Read(**/.env)", "/**/.env"),
+        ("Read(**/**/.env)", "/**/.env"),
+        ("Read(**/*.pem)", "/**/*.pem"),
+        ("Read(**/secrets/key)", "/**/secrets/key"),
+        ("Read([ab].env)", "/**/[ab].env"),
+        ("Read(./build/**)", "/proj/build/**"),
+        ("Read(src/**/secret)", "/proj/src/**/secret"),
+        ("Read(/sub/*.txt)", "/proj/.claude/sub/*.txt"),
+        ("Read(./*)", "/proj/*"),
+    ],
+)
+def test_globs_inside_the_workspace_are_expanded(rule: str, glob: str) -> None:
+    out = _t(rule)
+    assert out.expand == (glob,)
+    assert out.deny == ()
+    assert out.restricted == ()
+
+
+def test_prefix_covering_the_workspace_is_restricted() -> None:
+    rule = "Read(//pro*/x)"
+    out = _t(rule)
+    assert out.deny == ("read_file(/)",)
+    assert out.restricted == (("read_file", rule),)
+    assert out.expand == ()
+
+
+@pytest.mark.parametrize(
+    "rule", ["Bash", "Bash(git push:*)", "Edit(./x)", "Write", "NotebookEdit", "mcp__s__t", "Agent"]
+)
+def test_ignored_rules(rule: str) -> None:
+    assert _t(rule) == translate.Translated((), ())
+
+
+@pytest.mark.parametrize(
+    ("rule", "category", "deny"),
+    [
+        ("Read(**)", "read_file", "read_file(/)"),
+        ("Read(**/)", "read_file", "read_file(/)"),
+        ("Read(..)", "read_file", "read_file(/)"),
+        ("Read(*.{pem,key})", "read_file", "read_file(/)"),
+        ("Read(./a/{b,c})", "read_file", "read_file(/)"),
+        ("Read(", "read_file", "read_file(/)"),
+        ("Read()", "read_file", "read_file(/)"),
+        ("WebFetch(domain:*.example.com)", "read_url", "read_url(regex:.*)"),
+        ("WebFetch(https://x)", "read_url", "read_url(regex:.*)"),
+        ("WebFetch(", "read_url", "read_url(regex:.*)"),
+    ],
+)
+def test_fail_closed_by_category(rule: str, category: str, deny: str) -> None:
+    out = _t(rule, "Read(./ok)")
+    assert deny in out.deny
+    assert (category, rule) in out.restricted
+
+
+def test_duplicates_collapse() -> None:
+    assert _t("Read(./a)", "Read(./a)").deny == ("read_file(/proj/a)",)
+    assert _t("Read(.env)", "Read(**/.env)").expand == ("/**/.env",)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        (".env", True),
+        ("**/x/y", True),
+        ("*.pem", True),
+        ("**", True),
+        ("~", False),
+        ("./x", False),
+        ("x/y", False),
+        ("/x", False),
+        ("//x", False),
+        ("~/x", False),
+    ],
+)
+def test_is_any_depth(spec: str, expected: bool) -> None:
+    assert translate.is_any_depth(spec) is expected
+
+
+@pytest.mark.parametrize(
+    ("glob", "prefix"),
+    [("/a/b/c", "/a/b/c"), ("/a/b*/c", "/a"), ("/a/b/*", "/a/b"), ("/*", "/"), ("/a/[x]y", "/a")],
+)
+def test_static_prefix(glob: str, prefix: str) -> None:
+    assert translate.static_prefix(glob) == prefix
+
+
+_literal = st.text(alphabet="abc.-_", min_size=1, max_size=4)
+_component = st.one_of(_literal, st.just("*"), st.just("**"))
+
+
+@st.composite
+def glob_and_match(draw: st.DrawFn) -> tuple[str, str]:
+    parts = draw(st.lists(_component, min_size=1, max_size=5))
+    concrete: list[str] = []
+    for part in parts:
+        if part == "**":
+            concrete += draw(st.lists(_literal, min_size=0, max_size=2))
+        elif part == "*":
+            concrete.append(draw(_literal))
+        else:
+            concrete.append(part)
+    return "/" + "/".join(parts), "/" + "/".join(concrete)
+
+
+@given(glob_and_match())
+def test_prefix_is_a_path_prefix_of_every_match(case: tuple[str, str]) -> None:
+    glob, path = case
+    # fnmatch's `*` crosses `/`, so it matches a superset of the paths the
+    # glob semantics do; the property holds for every one of them.
+    if not fnmatch.fnmatchcase(path, glob):
+        return
+    prefix = translate.static_prefix(glob)
+    assert prefix in ("/", path) or path.startswith(prefix + "/")
