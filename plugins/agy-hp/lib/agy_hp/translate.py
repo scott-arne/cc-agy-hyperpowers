@@ -45,7 +45,7 @@ def parse_rule(text: str) -> Optional[tuple[str, Optional[str]]]:
     :returns: ``(tool, specifier)`` (specifier ``None`` for a bare tool), or
         ``None`` when malformed.
     """
-    match = _RULE_RE.match(text)
+    match = _RULE_RE.fullmatch(text)
     if match is None:
         return None
     return match.group(1), match.group(2)
@@ -161,7 +161,7 @@ def _classify_url(spec: Optional[str]) -> tuple[str, str]:
     if spec is None:
         return "deny", URL_ALL
     domain = spec[len("domain:") :]
-    if spec.startswith("domain:") and _DOMAIN_RE.match(domain):
+    if spec.startswith("domain:") and _DOMAIN_RE.fullmatch(domain):
         return "deny", f"read_url({domain})"
     return "fail", ""
 

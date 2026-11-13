@@ -90,9 +90,11 @@ def test_ignored_rules(rule: str) -> None:
         ("Read(./a/{b,c})", "read_file", "read_file(/)"),
         ("Read(", "read_file", "read_file(/)"),
         ("Read()", "read_file", "read_file(/)"),
+        ("Read(./a)\n", "read_file", "read_file(/)"),
         ("WebFetch(domain:*.example.com)", "read_url", "read_url(regex:.*)"),
         ("WebFetch(https://x)", "read_url", "read_url(regex:.*)"),
         ("WebFetch(", "read_url", "read_url(regex:.*)"),
+        ("WebFetch(domain:example.com\n)", "read_url", "read_url(regex:.*)"),
     ],
 )
 def test_fail_closed_by_category(rule: str, category: str, deny: str) -> None:
