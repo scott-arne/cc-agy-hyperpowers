@@ -38,13 +38,18 @@ def build_overlay(
         workspace complement (:attr:`expand.Expansion.deny_paths` of
         :func:`expand.launch_denies`, used by ``read-only``).
     :returns: The overlay as a JSON-compatible dict.
-    :raises ValueError: For an unknown profile.
+    :raises ValueError: For an unknown profile, or ``read-only`` without
+        translated rules.
     """
     deny = list(CEILING_DENY)
     if profile == "sealed":
         deny += SEALED_DENY
     elif profile == "read-only":
-        deny += list(translated.deny) if translated is not None else []
+        if translated is None:
+            # Dropping the translated Claude denies would fail open.
+            msg = "read-only profile requires translated rules"
+            raise ValueError(msg)
+        deny += list(translated.deny)
         deny += [f"read_file({path})" for path in expanded]
     else:
         msg = f"unknown profile {profile!r}"

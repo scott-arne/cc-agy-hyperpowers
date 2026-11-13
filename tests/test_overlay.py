@@ -83,3 +83,9 @@ def test_overlay_and_argv_invariants(
     argv = runner.build_argv(req, Path("/run"))
     assert "--dangerously-skip-permissions" not in argv
     assert argv[argv.index("--mode") + 1] == "plan"
+
+
+def test_read_only_without_translated_rules_raises() -> None:
+    with pytest.raises(ValueError, match="translated"):
+        overlay.build_overlay("read-only", None)
+    assert overlay.build_overlay("sealed", None)["permissions"]

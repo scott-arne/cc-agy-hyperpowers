@@ -77,3 +77,12 @@ def test_covers_is_match_on_some_ancestor(glob: list[str], path: list[str]) -> N
     text_glob = "/" + "/".join(glob)
     expected = any(_reference(glob, path[:i]) for i in range(len(path) + 1))
     assert globmatch.covers(text_glob, "/" + "/".join(path)) == expected
+
+
+@pytest.mark.parametrize("fold", [True, False])
+def test_case_folding_switch(monkeypatch: pytest.MonkeyPatch, fold: bool) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", fold)
+    assert globmatch.match("/**/.env", "/p/.ENV") is fold
+    assert globmatch.match("/P/**/.Env", "/p/a/.ENV") is fold
+    assert globmatch.covers("/p/Secrets", "/P/SECRETS/x") is fold
+    assert globmatch.match("/**/.env", "/p/.env") is True

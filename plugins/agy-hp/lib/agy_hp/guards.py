@@ -67,7 +67,7 @@ def program_names(agy: locate.Resolved, env: Mapping[str, str]) -> list[str]:
     """
     real = os.path.realpath(agy.path)
     # Both basenames: a rule may name the link or shim, or the binary behind it.
-    names = ["agy", os.path.basename(agy.path), os.path.basename(real), real]
+    names = ["agy", agy.path, os.path.basename(agy.path), os.path.basename(real), real]
     if env.get("AGY_BIN"):
         names.append(env["AGY_BIN"])
     return list(dict.fromkeys(names))

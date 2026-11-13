@@ -12,6 +12,17 @@ leading dot, which can only add matches.
 from __future__ import annotations
 
 import fnmatch
+import sys
+
+# macOS volumes are usually case-insensitive and ``realpath`` does not
+# normalize case there, so a case variant of a denied path would slip past.
+# Folding case only ever widens a deny: on a case-sensitive volume it
+# over-denies, which is the intended fail-closed direction.
+CASE_INSENSITIVE = sys.platform == "darwin"
+
+
+def _fold(text: str) -> str:
+    return text.lower() if CASE_INSENSITIVE else text
 
 
 def _segments(path: str) -> list[str]:
@@ -21,9 +32,9 @@ def _segments(path: str) -> list[str]:
 def _reachable(glob: str, path: str) -> list[bool]:
     # reach[j] is True when the glob matches the first j segments of path;
     # a dynamic program keeps repeated `**` segments linear, not exponential.
-    parts = _segments(path)
+    parts = _segments(_fold(path))
     reach = [True] + [False] * len(parts)
-    for segment in _segments(glob):
+    for segment in _segments(_fold(glob)):
         if segment == "**":
             for j in range(1, len(parts) + 1):
                 reach[j] = reach[j] or reach[j - 1]

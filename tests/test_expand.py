@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agy_hp import expand
+from agy_hp import expand, globmatch
 
 # The symlinked /tmp of macOS is the case the spelling test needs.
 TMP = Path("/tmp")
@@ -219,3 +219,13 @@ def test_launch_denies_stop_at_a_failed_complement(
     monkeypatch.setattr(expand, "complement", lambda _root, **_kw: failed)
     monkeypatch.setattr(expand, "expand", no_walk)
     assert expand.launch_denies(_tree(tmp_path), ("/**/.env",), ("/**/.env",)) == failed
+
+
+def test_expansion_denies_case_variant_when_folding(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    (ws / "a" / "c").mkdir()
+    (ws / "a" / "c" / ".ENV").write_text("x")
+    got = _expand(ws, "/**/.env")
+    assert str(ws / "a" / "c" / ".ENV") in got.paths

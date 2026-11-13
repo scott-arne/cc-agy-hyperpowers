@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from agy_hp import guards, locate
+from agy_hp import globmatch, guards, locate
 from agy_hp.claude_rules import Rule
 
 SRC = Path("/proj/.claude/settings.json")
@@ -213,3 +213,24 @@ def test_symlink_retargeted_after_check(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(guards, "_open_fd", retarget_then_open)
     with pytest.raises(guards.ReadRaced):
         guards.open_checked(str(link), [str(secret)])
+
+
+def test_wrapper_read_blocks_case_variant_when_folding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".env").write_text("SECRET=1\n")
+    pats = _patterns(tmp_path, "Read(**/.env)")
+    # On a case-sensitive volume the variant does not exist, so only the
+    # pattern check is under test: it must refuse before any read.
+    with pytest.raises(guards.Blocked):
+        guards.open_checked(str(proj / ".ENV"), pats)
+
+
+def test_program_names_include_resolved_path_itself(tmp_path: Path) -> None:
+    agy = _agy(tmp_path)
+    assert agy.path in guards.program_names(agy, {})
+    names = guards.program_names(agy, {"AGY_BIN": agy.path})
+    assert len(names) == len(set(names))
