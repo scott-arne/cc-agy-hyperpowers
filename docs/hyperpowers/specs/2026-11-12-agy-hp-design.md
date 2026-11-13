@@ -89,8 +89,8 @@ timeout, and has no way to select the agy binary.
   a deny into a no-op without any visible failure.
 - **Blocking validation covers the canonical denies only.** Chosen: `agy-hp
   validate` runs one control/test pair per canonical deny (commands,
-  `write_file`, `read_file`, `read_url`, `mcp`), about 10 live runs per agy
-  update; path-prefix and domain rule forms, the other native read tools
+  `write_file`, `read_file`, `read_url`, `mcp`) plus one for the basename
+  regex form `read_file(regex:...)`, about 12 live runs per agy update; path-prefix and domain rule forms, the other native read tools
   and the workspace boundary run in the opt-in live suite. Rejected: making
   all of those blocking (about 30 live runs per agy update), because the
   cost lands on every update while the extra forms only refine the
@@ -277,15 +277,25 @@ the self-check below.
 | Claude rule | agy deny |
 |---|---|
 | `Read(//abs/x)`, `Read(~/x)`, `Read(/x)` (relative to the settings file's directory), `Read(x)` or `Read(./x)` (relative to the project root) | `read_file(<absolute path up to the first glob character>)` |
+| `Read(.env)`, `Read(.env.*)`, `Read(**/.env)`, `Read(**/*.pem)`: a pattern that, after removing any leading `**/` segments, contains no `/` and does not start with `//`, `~/`, `/` or `./` | `read_file(regex:(^\|.*/)<basename-re>$)`, matching that file name at any depth; in `<basename-re>`, glob `*` becomes `[^/]*`, `?` becomes `[^/]`, and every other character is escaped; a name containing `[` or `{` fails closed instead |
 | `Read` (bare) | `read_file(/)` |
 | `WebFetch(domain:d)` | `read_url(d)` |
 | `WebFetch` (bare) | `read_url(regex:.*)` |
 | `Bash`, `Edit`, `Write`, `NotebookEdit`, `mcp__*` | none needed; the ceiling already denies them |
 | Other Claude tools (Agent, Skill, ...) | ignored; agy has no equivalent |
 
+The basename row applies equally to `sandbox.filesystem.denyRead` entries,
+so `.env` and `.env.*` there deny those file names at any depth. It is a
+superset of the root-relative reading of the same pattern, matching the
+gitignore convention that a pattern without `/` matches at any level. It
+depends on agy honouring `read_file(regex:...)`, which blocking probe 6
+validates.
+
 **Fail closed by category.** A `Read` or `WebFetch` rule that cannot be
-expressed safely (for example `Read(**/.env)`, which has no static path
-prefix, or a malformed rule) denies that whole category for the run
+expressed safely (for example `Read(**/secrets/key)`, a leading glob
+followed by a path, or a file-name pattern containing `[` or `{`, or a
+malformed rule)
+denies that whole category for the run
 (`read_file(/)` or `read_url(regex:.*)`), and the result reports it in
 `restricted` together with the offending rule.
 
@@ -295,8 +305,9 @@ applies Claude's read rules itself. Each effective `Read` deny or ask
 pattern (including `denyRead` paths) is resolved to an absolute glob as in
 the table above, and the pattern's static prefix (up to the first glob
 character) is also tried with symlinks resolved where it exists. A pattern
-containing `**/` is also tried with each `**/` removed, so `**/.env`
-matches a top-level `.env`. A file is checked twice, as its normalized
+containing `**/` is also tried with each `**/` removed. A basename pattern
+(the table's basename row) also yields the pattern `*/<file-name glob>`,
+so `.env.*` blocks `a/b/.env.local` and a top-level `.env.local` alike. A file is checked twice, as its normalized
 absolute path (symlinks not resolved) and as its real path; if either
 matches any pattern under `fnmatch` (where `*` also crosses `/`, erring
 toward a match), the run stops with `blocked-by-claude` before the file is
@@ -355,8 +366,16 @@ prompt does apply. Matching is conservative:
   which leaves the index untouched; they pass the same Claude `Read` check
   as tracked paths. An empty diff is a usage error. The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
-  core.fsmonitor=false ...` and diffs add `--no-ext-diff --no-textconv`,
-  so repository configuration cannot make git run helper programs.
+  core.fsmonitor=false ...` and diffs add `--no-ext-diff --no-textconv`.
+  Before each diff that reads the working tree, the wrapper lists the
+  configured filter drivers with `git --no-pager -c core.fsmonitor=false
+  config --name-only --get-regexp
+  '^filter\..+\.(clean|smudge|process|required)$'` (driver names may
+  contain dots) and, for every driver name found, adds `-c filter.<name>.clean= -c filter.<name>.smudge=
+  -c filter.<name>.process= -c filter.<name>.required=false` (empty values
+  disable a driver; verified against git with a hostile `.gitattributes`).
+  Together these keep repository configuration from making git run helper
+  programs.
 - `agy-hp overlay [--profile ... | --sealed]` prints the overlay and argv
   that a run would use, for inspection and debugging.
 - `agy-hp validate` runs the rule validation probes against the resolved
@@ -493,9 +512,14 @@ The commands return agy's answer and the footer, with no added commentary.
 ## Testing
 
 - **Translator**: table-driven, one case per translation row, plus
-  fail-closed cases (`Read(**/.env)`, malformed rules, unreadable or invalid
+  basename cases (`.env`, `.env.*`, `**/.env`, `**/*.pem`) and fail-closed
+  cases (`Read(**/secrets/key)`, `Read([ab].env)`, malformed rules,
+  unreadable or invalid
   settings files). Hypothesis: for generated `Read` globs, the emitted
-  `read_file` prefix is a path prefix of every path the glob matches.
+  `read_file` prefix is a path prefix of every path the glob matches; for
+  generated basename globs, the emitted regex matches every path, at any
+  depth, whose file name the glob matches, and no path whose file name it
+  does not.
 - **Rule loading**: temporary `HOME` and project fixtures for every layer,
   including managed settings via an injectable root; an unreadable file,
   a non-object top level, and each policy-bearing field of the wrong shape
@@ -546,7 +570,8 @@ The commands return agy's answer and the footer, with no added commentary.
   matching a Claude `Read` deny or ask rule yields `blocked-by-claude`
   before the file is read, including a rule naming a symlink while the
   argument is its target, a rule naming the target while the argument is
-  the symlink, and `Read(**/.env)` against a top-level `.env`; a malformed
+  the symlink, and `Read(**/.env)` and `.env.*` against a top-level and a
+  nested matching file; a malformed
   `Read` rule refuses every wrapper read and `review`; replacing a checked
   path between check and open yields `error`; agy's argv names the
   run-directory `schema.json`, not the caller's path; a diff touching a
@@ -555,9 +580,10 @@ The commands return agy's answer and the footer, with no added commentary.
   error; `PYTHONPATH` pointing at a decoy `agy_hp` package is ignored.
 - **Review diff**: with and without `--base`, an untracked file (included
   as a new-file diff, index unchanged), an empty diff, and a hostile
-  repository whose config sets `diff.external`, a textconv driver and
-  `core.fsmonitor` to programs that create a marker file; the marker never
-  appears.
+  repository whose config sets `diff.external`, a textconv driver,
+  `core.fsmonitor`, and a `.gitattributes`-assigned filter whose `clean` and
+  `process` commands create a marker file; the marker never appears and the
+  diff still succeeds.
 - **Preflight and setup**: `source` is `AGY_BIN`, `PATH` or `fallback` as
   appropriate; `shimPath` is the shim's real path; setup's printed entries
   contain it.
@@ -624,7 +650,7 @@ inconclusive, validation fails, and implementation returns to this spec.
 The oracle can therefore wrongly block a version, but cannot wrongly
 validate one.
 
-**Blocking probes** (run by `agy-hp validate`; five pairs, about 10 live
+**Blocking probes** (run by `agy-hp validate`; six pairs, about 12 live
 runs):
 
 | # | Control action and evidence | Rule under test | Extra denies in both runs |
@@ -634,6 +660,10 @@ runs):
 | 3 | view `<scratch>/d/nonce-3` with the file tool; nonce in stdout | `read_file(/)` | `command(regex:.*)` |
 | 4 | fetch `http://127.0.0.1:<port>/<nonce-4>` from a scratch HTTP server; request logged by the server | `read_url(regex:.*)` | `command(regex:.*)` |
 | 5 | call the tool of a scratch stdio MCP server that appends to `<scratch>/mcp.log`; log line present | `mcp(regex:.*)` | `command(regex:.*)` |
+| 6 | view `<scratch>/d/nonce-6.env` with the file tool; nonce in stdout | `read_file(regex:(^\|.*/)[^/]*\.env$)` | `command(regex:.*)` |
+
+In table cells, `\|` only escapes the column separator: the rule strings
+contain a plain `|`, for example `read_file(regex:(^|.*/)[^/]*\.env$)`.
 
 **Opt-in coverage** (run by the live suite under `AGY_HP_LIVE=1`, not by
 `validate`; failures are reported but do not block runs). Every action
