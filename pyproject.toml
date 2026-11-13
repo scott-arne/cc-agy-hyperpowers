@@ -1,0 +1,46 @@
+[project]
+name = "agy-hp"
+version = "0.1.0"
+description = "Read-only Antigravity CLI plugin for Claude Code"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "hypothesis>=6.100"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["plugins/agy-hp/lib"]
+addopts = "-ra"
+markers = ["live: needs a real agy binary, network and AGY_HP_LIVE=1 (run scripts/live-tests)"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+src = ["plugins/agy-hp/lib", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+  "COM812", "ISC001",   # conflict with ruff format
+  "D203", "D213",       # pick one docstring layout
+  "S603",               # subprocess without a shell is the point of this package
+  "S607",               # `ps` and `git` are resolved from PATH on purpose
+  "FBT003",
+  "CPY001",             # no copyright header convention in this repo
+]
+
+[tool.ruff.lint.pyupgrade]
+# Optional[...] stays: the floor is Python 3.9, where `X | None` fails at runtime.
+keep-runtime-typing = true
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D", "PLR2004", "ANN", "INP001", "SLF001", "S108", "PT011", "FBT001"]
+"plugins/agy-hp/lib/agy_hp/cli.py" = ["T201"]
+
+[tool.mypy]
+python_version = "3.9"
+strict = true
+mypy_path = "plugins/agy-hp/lib:tests"
+files = ["plugins/agy-hp/lib", "tests"]
+explicit_package_bases = true

@@ -1,0 +1,205 @@
+"""Shared fixtures: a fake agy binary, stream-json builders and an isolated HOME."""
+
+from __future__ import annotations
+
+import json
+import stat
+import sys
+from typing import TYPE_CHECKING, Optional
+
+import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+DENY_MESSAGE = (
+    'permission check failed for {kind} "{arg}": Permission denied for '
+    "{kind}({arg}). Matches user-configured deny rule."
+)
+AUTO_DENY_MESSAGE = (
+    'a tool required the "{kind}" permission that headless mode cannot '
+    "prompt for, so it was auto-denied"
+)
+
+
+def ev_init(tools: tuple[str, ...] = ("run_command", "search_web")) -> str:
+    """Return an agy ``init`` event line."""
+    return json.dumps(
+        {
+            "event": "init",
+            "conversation_id": "c1",
+            "init": {"cwd": "/w", "tools": list(tools), "permission_mode": "request-review"},
+        }
+    )
+
+
+def ev_step(
+    index: int,
+    tool: str,
+    state: str,
+    parameters: Optional[dict[str, object]] = None,
+    error: Optional[str] = None,
+) -> str:
+    """Return an agy ``step_update`` event line for a tool step."""
+    info: dict[str, object] = {"name": tool, "parameters": parameters or {}}
+    if error is not None:
+        info["error"] = {"type": "TOOL_ERROR", "message": error}
+    return json.dumps(
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "c1",
+                "step_index": index,
+                "state": state,
+                "step_type": "tool",
+                "tool_name": tool,
+                "tool_info": info,
+            },
+        }
+    )
+
+
+def ev_result(response: str, status: str = "SUCCESS") -> str:
+    """Return an agy ``result`` event line."""
+    return json.dumps(
+        {
+            "event": "result",
+            "result": {"conversation_id": "c1", "status": status, "response": response},
+        }
+    )
+
+
+FAKE_AGY = '''#!{python}
+"""Fake agy for unit tests. FAKE_AGY_MODE picks the behaviour.
+
+Prompt runs print stream-json events, as agy does with
+--output-format stream-json.
+"""
+import json, os, subprocess, sys, time
+
+DENY = ('permission check failed for command "cat /w/f": Permission denied for '
+        'command(cat /w/f). Matches user-configured deny rule.')
+AUTO_DENY = ('a tool required the "command" permission that headless mode cannot prompt '
+             'for, so it was auto-denied')
+
+
+def emit(event, body):
+    print(json.dumps({{"event": event, event: body}}), flush=True)
+
+
+def step(index, tool, state, parameters, error=None):
+    info = {{"name": tool, "parameters": parameters}}
+    if error is not None:
+        info["error"] = {{"type": "TOOL_ERROR", "message": error}}
+    emit("step_update", {{"conversation_id": "c1", "step_index": index, "state": state,
+                          "step_type": "tool", "tool_name": tool, "tool_info": info}})
+
+
+def result(response):
+    emit("result", {{"conversation_id": "c1", "status": "SUCCESS", "response": response}})
+
+
+args = sys.argv[1:]
+if args[:1] == ["--version"]:
+    if os.environ.get("FAKE_AGY_MARK"):
+        open(os.environ["FAKE_AGY_MARK"], "w").close()
+    time.sleep(float(os.environ.get("FAKE_AGY_VERSION_SLEEP", "0")))
+    print(os.environ.get("FAKE_AGY_VERSION", "1.5.8"))
+    sys.exit(int(os.environ.get("FAKE_AGY_VERSION_RC", "0")))
+if args[:1] == ["models"]:
+    if os.environ.get("FAKE_AGY_MODELS") == "fail":
+        print("Error: timed out waiting for available models", file=sys.stderr)
+        sys.exit(1)
+    print("Fetching available models...")
+    print("gemini-x\\tGemini X (High)")
+    sys.exit(0)
+record = os.environ.get("FAKE_AGY_RECORD")
+if record:
+    with open(record, "w") as fh:
+        json.dump({{"argv": args, "cwd": os.getcwd()}}, fh)
+mode = os.environ.get("FAKE_AGY_MODE", "ok")
+pidfile = os.environ.get("FAKE_AGY_PIDFILE")
+if mode in ("ok", "denied", "autodeny", "toolerror", "tools", "noise", "noresult",
+            "json", "badjson"):
+    tools = os.environ.get("FAKE_AGY_TOOLS", "run_command,search_web").split(",")
+    emit("init", {{"cwd": os.getcwd(), "tools": tools, "permission_mode": "request-review"}})
+if mode == "ok":
+    result("fake answer")
+elif mode == "denied":
+    step(1, "run_command", "ERROR", {{"CommandLine": "cat /w/f"}}, DENY)
+    result("fake answer")
+elif mode == "autodeny":
+    step(1, "run_command", "ERROR", {{"CommandLine": "cat /w/f"}}, AUTO_DENY)
+    result("fake answer")
+elif mode == "toolerror":
+    step(1, "manage_task", "ERROR", {{"Action": "status", "TaskId": "none"}},
+         'invalid task ID format: "none"')
+    result("fake answer")
+elif mode == "tools":
+    step(1, "search_web", "ACTIVE", {{"query": "q"}})
+    step(1, "search_web", "DONE", {{"query": "q"}})
+    step(2, "read_file", "DONE", {{"Path": "/w/f"}})
+    result("fake answer")
+elif mode == "noise":
+    print("Loaded cached credentials.")
+    result("fake answer")
+    print("[]")
+elif mode == "noresult":
+    pass
+elif mode == "auth":
+    print("Error: authentication required. Run 'agy' to log in.", file=sys.stderr)
+    sys.exit(1)
+elif mode == "empty":
+    pass
+elif mode == "json":
+    result(json.dumps({{"answer": "ok", "count": 2}}))
+elif mode == "badjson":
+    result("not json")
+elif mode == "fail":
+    print("boom", file=sys.stderr)
+    sys.exit(7)
+elif mode in ("hang", "child-group", "child-setsid"):
+    pids = [os.getpid()]
+    if mode == "child-group":
+        pids.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1000)"]).pid)
+    if mode == "child-setsid":
+        pids.append(subprocess.Popen(
+            [sys.executable, "-c", "import os, time; os.setsid(); time.sleep(1000)"]).pid)
+    if pidfile:
+        with open(pidfile + ".tmp", "w") as fh:
+            fh.write(" ".join(str(p) for p in pids))
+        os.replace(pidfile + ".tmp", pidfile)
+    time.sleep(1000)
+'''
+
+
+def write_fake_agy(path: Path) -> Path:
+    """Write the fake agy script to ``path`` and make it executable."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(FAKE_AGY.format(python=sys.executable))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Point HOME at an empty directory for every non-live test.
+
+    Live tests keep the real HOME because agy finds its credentials there.
+    """
+    if request.node.get_closest_marker("live"):
+        return
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture
+def fake_agy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake agy and point AGY_BIN at it."""
+    path = write_fake_agy(tmp_path / "bin" / "agy")
+    monkeypatch.setenv("AGY_BIN", str(path))
+    monkeypatch.setenv("FAKE_AGY_RECORD", str(tmp_path / "record.json"))
+    return path

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Run the live agy suite. It needs network access and agy authentication, so
+# run it outside Claude's Bash sandbox. AGY_BIN must already be set in the
+# caller's environment; this script never sets or stores it.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+if [ -z "${AGY_BIN:-}" ]; then
+  echo "live-tests: AGY_BIN is not set in this environment" >&2
+  exit 3
+fi
+AGY_HP_LIVE=1 exec .venv/bin/python -m pytest -m live -v "$@"
