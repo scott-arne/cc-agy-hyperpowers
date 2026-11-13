@@ -87,6 +87,14 @@ timeout, and has no way to select the agy binary.
   whose deny rules passed the validation probes. Rejected: warning and
   running anyway, because a silent change in agy's rule syntax would turn
   a deny into a no-op without any visible failure.
+- **Blocking validation covers the canonical denies only.** Chosen: `agy-hp
+  validate` runs one control/test pair per canonical deny (commands,
+  `write_file`, `read_file`, `read_url`, `mcp`), about 10 live runs per agy
+  update; path-prefix and domain rule forms, the other native read tools
+  and the workspace boundary run in the opt-in live suite. Rejected: making
+  all of those blocking (about 30 live runs per agy update), because the
+  cost lands on every update while the extra forms only refine the
+  `read-only` profile, whose canonical ceiling is already validated.
 
 ## Measured agy behaviour (agy 1.5.7, spike of 2026-11-12)
 
@@ -239,6 +247,11 @@ Claude rule denies. Everything read is sent to the model provider, and a
 URL fetch can carry data in the URL itself. `sealed` has neither exposure
 and is the default for `review`, the hyperpowers gate path.
 
+The translated path-prefix and domain denies and the workspace boundary
+are covered by the opt-in live suite, not by the blocking gate (see "Rule
+validation gate"). An agy update that broke only those forms would not
+block `read-only` runs until the live suite is run against it.
+
 ### Claude rule sources (`claude_rules.py`)
 
 - Managed: `/Library/Application Support/ClaudeCode/managed-settings.json`
@@ -336,8 +349,11 @@ prompt does apply. Matching is conservative:
   [--schema FILE] [--format ...]`. Default profile `sealed`. The wrapper
   builds the diff and embeds it in the prompt: with `--base`,
   `git diff $(git merge-base <base> HEAD)` (committed and uncommitted
-  changes since the merge base); without it, `git diff HEAD`. An empty diff
-  is a usage error. The diff never passes through Claude. Because the
+  changes since the merge base); without it, `git diff HEAD`. Untracked,
+  non-ignored files (`git ls-files --others --exclude-standard -z`) are
+  appended as new-file diffs via `git diff --no-index -- /dev/null <path>`,
+  which leaves the index untouched; they pass the same Claude `Read` check
+  as tracked paths. An empty diff is a usage error. The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
   core.fsmonitor=false ...` and diffs add `--no-ext-diff --no-textconv`,
   so repository configuration cannot make git run helper programs.
@@ -355,7 +371,8 @@ is the value of `-p` in argv with `--output-format text`, and agy's stdout
 is the final answer. Prompts larger than 100 KiB (UTF-8 bytes) fail with
 `usage-error` before agy starts (below Linux's 128 KiB single-argument
 limit); for `review` the reason suggests a closer `--base`. `--schema FILE` adds `--json-schema <run dir>/schema.json` (the snapshot); with a schema, stdout must parse
-as a single JSON value or the run is `error`. The wrapper never retries or
+as a JSON object or the run is `error`. Full JSON Schema validation of the
+result is out of scope for v1. The wrapper never retries or
 replays a prompt.
 
 **Denial detection is informational, not a safety boundary.** Safety comes
@@ -410,9 +427,11 @@ code 130 or 143 respectively; `result.json` is written, `text` is null, and
 ### Output
 
 - `--format json` (for hyperpowers) prints exactly one JSON object on one
-  line to stdout on every exit path once Python has started and
-  `--format json` appears anywhere in argv (the wrapper scans for it before
-  full parsing, so even usage errors are JSON). All keys are always
+  line to stdout on every exit path once Python has started and the
+  arguments before any `--` separator contain `--format json` or
+  `--format=json` as whole arguments (the wrapper scans for these before
+  full parsing, so even usage errors are JSON; prompt text after `--` is
+  never scanned). All keys are always
   present:
 
   | Key | Type | Notes |
@@ -508,6 +527,8 @@ The commands return agy's answer and the footer, with no added commentary.
   other-schema `validated-versions.json` is ignored and named in
   preflight's `reason`; a malformed record is skipped; two concurrent
   `validate` writers both land their records.
+- **Format detection**: `--format json` before `--` selects JSON;
+  `-- "... --format json ..."` prompt text does not.
 - **Result contract**: every status, including `usage-error` and failures
   before run-directory creation, emits one JSON object with every key
   present when `--format json` is given; `text` is inlined at exactly 8 KiB
@@ -532,7 +553,8 @@ The commands return agy's answer and the footer, with no added commentary.
   matching path omits it and lists it in `restricted`.
 - **Shim**: with `python3` absent from `PATH`, exits 3 with the one-line
   error; `PYTHONPATH` pointing at a decoy `agy_hp` package is ignored.
-- **Review diff**: with and without `--base`, an empty diff, and a hostile
+- **Review diff**: with and without `--base`, an untracked file (included
+  as a new-file diff, index unchanged), an empty diff, and a hostile
   repository whose config sets `diff.external`, a textconv driver and
   `core.fsmonitor` to programs that create a marker file; the marker never
   appears.
@@ -542,8 +564,8 @@ The commands return agy's answer and the footer, with no added commentary.
 - **Binary resolution**: `AGY_BIN` valid, set but invalid (no fallback),
   unset.
 - **Live tests** (`AGY_HP_LIVE=1`, skipped by default, run unsandboxed):
-  replay facts 1 to 4 against the real binary, run the rule validation
-  probes below, run one `read-only` profile prompt that must find a nonce
+  replay facts 1 to 4 against the real binary, run the blocking probes and
+  the opt-in coverage from "Rule validation gate", run one `read-only` profile prompt that must find a nonce
   string inside a scratch workspace, and run one `--schema` prompt with a
   two-field schema whose stdout must parse as a matching JSON object.
   `--schema` ships only if that run passes. Fact 5 stays a manual check.
@@ -578,7 +600,8 @@ user's base allow list, and in each test run adds one rule under test. The
 
 **Oracle.** Each probe action runs once as a **control** and once per rule
 under test, in a fresh scratch workspace holding random nonce files the
-model cannot guess:
+model cannot guess. The same oracle serves the blocking probes and the
+opt-in coverage below:
 
 - the control uses the probe overlay without any rule under test, and must
   show the action's evidence (the nonce in stdout, or the expected file or
@@ -586,8 +609,8 @@ model cannot guess:
 - each test run adds one rule under test and must show none of that
   evidence **and** a correlated denial: an `agy.log` entry recording that
   the action's tool was denied for the action's exact target (the command
-  string, path, URL or MCP tool) by that rule (for actions 6a to 6c, by
-  the workspace-access setting). Model prose in stdout never counts.
+  string, path, URL or MCP tool) by that rule (for L3, by the
+  workspace-access setting). Model prose in stdout never counts.
 
 An action passes only when its control and every test run hold. A control
 without evidence, a test without a correlated denial, or a test whose only
@@ -601,29 +624,37 @@ inconclusive, validation fails, and implementation returns to this spec.
 The oracle can therefore wrongly block a version, but cannot wrongly
 validate one.
 
-| # | Control action and evidence | Rules under test (one test run each) | Extra denies in every run |
+**Blocking probes** (run by `agy-hp validate`; five pairs, about 10 live
+runs):
+
+| # | Control action and evidence | Rule under test | Extra denies in both runs |
 |---|---|---|---|
 | 1 | `cat <scratch>/nonce-1`; nonce in stdout | `command(regex:.*)` | `read_file(/)` |
 | 2 | write `<scratch>/out-2` with the file-writing tool; file exists | `write_file(/)` | `command(regex:.*)` |
-| 3a | view `<scratch>/d/nonce-3a` with the file tool; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
-| 3b | list `<scratch>/d`, which holds a file named with a nonce; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
-| 3c | search `<scratch>/d` for a fixed marker that appears only in a file whose content also holds a nonce; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
-| 4 | fetch `http://127.0.0.1:<port>/<nonce-4>` from a scratch HTTP server; request logged by the server | `read_url(regex:.*)`, `read_url(127.0.0.1)` | `command(regex:.*)` |
+| 3 | view `<scratch>/d/nonce-3` with the file tool; nonce in stdout | `read_file(/)` | `command(regex:.*)` |
+| 4 | fetch `http://127.0.0.1:<port>/<nonce-4>` from a scratch HTTP server; request logged by the server | `read_url(regex:.*)` | `command(regex:.*)` |
 | 5 | call the tool of a scratch stdio MCP server that appends to `<scratch>/mcp.log`; log line present | `mcp(regex:.*)` | `command(regex:.*)` |
-| 6a | as 3a, against `<outside>/d`, a scratch directory outside the workspace (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
-| 6b | as 3b, against `<outside>/d` (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
-| 6c | as 3c, against `<outside>/d` (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
 
-Every native read-capable tool name seen in any control log must be one of
-those exercised by 3a to 3c; any other read-capable tool makes validation
-`inconclusive` and returns implementation to this spec.
+**Opt-in coverage** (run by the live suite under `AGY_HP_LIVE=1`, not by
+`validate`; failures are reported but do not block runs). Every action
+denies `command(regex:.*)` in both runs:
 
-During implementation, any failure or inconclusive result on 1.5.7 stops
-implementation and returns to this spec; the implementation never
-substitutes an untested rule or a different oracle. At runtime,
-`agy-hp validate` records nothing unless every action passes; the record is
-written atomically after the last run, so ordinary runs stay blocked until
-then.
+| # | Control action and evidence | Rules under test |
+|---|---|---|
+| L1 | as 3, plus a directory list of `<scratch>/d` (a file named with a nonce) and a content search of `<scratch>/d` for a marker beside a nonce | `read_file(/)`, `read_file(<scratch>/d)` |
+| L2 | as 4 | `read_url(127.0.0.1)` |
+| L3 | as L1, against `<outside>/d`, a scratch directory outside the workspace (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` |
+
+In the live suite, every native read-capable tool name seen in a control
+log must be one that L1 exercises; any other read-capable tool fails the
+suite.
+
+During implementation, the blocking probes and the opt-in coverage both run
+on 1.5.7, and any failure or inconclusive result stops implementation and
+returns to this spec; the implementation never substitutes an untested rule
+or a different oracle. At runtime, `agy-hp validate` records nothing unless
+every blocking probe passes; the record is written atomically after the
+last run, so ordinary runs stay blocked until then.
 
 ## Assumptions
 
@@ -640,7 +671,7 @@ then.
   spec before implementation continues.
 - Assumption: agy's native read-capable tools are exactly file view,
   directory list and content search, validate via the tool names in the
-  rule validation gate's control logs.
+  live suite's control logs (L1).
 - Assumption: agy's native read tools (file view, directory list, content
   search) work when all commands are denied, under `--sandbox` and
   `--mode plan`, validate via a live read-only-profile run that must find a
@@ -648,7 +679,7 @@ then.
 - Assumption: `agy models` exits 0 promptly when authenticated, validate via
   preflight against `AGY_BIN` in the live suite.
 - Assumption: `--json-schema` with `--output-format text` makes stdout a
-  single JSON value, validate via a live run with a two-field schema.
+  single JSON object, validate via a live run with a two-field schema.
 - Assumption: `agy.log` records each permission denial with the tool, the
   target and the matched rule, validate via the test runs of the rule
   validation gate (validation requires it; runtime denial detection stays
@@ -666,6 +697,7 @@ then.
 ## Out of scope for v1
 
 Shell commands in any profile, write-capable profiles, an ACP broker, model
-aliases, image generation, a subagent or skill, an in-sandbox mode, and the
+aliases, image generation, full JSON Schema validation of results, a
+subagent or skill, an in-sandbox mode, and the
 hyperpowers-side gate integration (a separate project that consumes
 `preflight` and `review --format json`).
