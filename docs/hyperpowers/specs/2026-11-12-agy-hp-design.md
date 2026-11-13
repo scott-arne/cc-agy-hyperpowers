@@ -277,11 +277,17 @@ prefix, or a malformed rule) denies that whole category for the run
 (`--prompt-file`, `--input`, `--schema`) and builds review diffs, so it
 applies Claude's read rules itself. Each effective `Read` deny or ask
 pattern (including `denyRead` paths) is resolved to an absolute glob as in
-the table above. A file's real path (symlinks resolved) that matches any
-pattern under `fnmatch` (where `*` also crosses `/`, erring toward a match)
-stops the run with `blocked-by-claude` before the file is read. Diff paths
-that match are excluded with `:(exclude)<path>` pathspecs and listed in
-`restricted` under category `diff`.
+the table above, and the pattern's static prefix (up to the first glob
+character) is also tried with symlinks resolved where it exists. A pattern
+containing `**/` is also tried with each `**/` removed, so `**/.env`
+matches a top-level `.env`. A file is checked twice, as its normalized
+absolute path (symlinks not resolved) and as its real path; if either
+matches any pattern under `fnmatch` (where `*` also crosses `/`, erring
+toward a match), the run stops with `blocked-by-claude` before the file is
+read. If any `Read` rule is malformed, so no pattern can be resolved, every
+wrapper file read and every `review` is refused with `blocked-by-claude`.
+Diff paths that match are excluded with `:(exclude)<path>` pathspecs and
+listed in `restricted` under category `diff`.
 
 **Self-check.** If an effective Claude deny **or ask** rule covers launching
 agy, the run stops with `blocked-by-claude` before agy starts. An ask rule
@@ -290,14 +296,17 @@ like a deny; the `reason` tells the user to move the ask rule onto the
 wrapper's own path (`Bash(<shim path>:*)`), where Claude's permission
 prompt does apply. Matching is conservative:
 
-- Candidates: `agy`, the resolved binary's basename, its real path, and
-  the literal `AGY_BIN` value when set.
-- A bare `Bash` rule covers every candidate. `Bash(P:*)` becomes the glob
-  `P*`; `Bash(P)` stays the glob `P`.
-- A rule covers a candidate when the glob matches the candidate alone or
-  the candidate followed by ` x` (standing for any arguments), under
-  `fnmatch`. Quoting is not interpreted: a rule whose pattern contains
-  quotes is compared literally, which can only add matches.
+- Program names: `agy`, the resolved binary's basename, its real path,
+  and the literal `AGY_BIN` value when set.
+- Command strings: for each program name N, `N`, `N x` (standing for any
+  arguments), and every command line the wrapper will execute in this
+  invocation with N in front: `N --version`, `N models`, and the run's argv
+  joined with `shlex.join`.
+- A bare `Bash` rule covers everything. `Bash(P:*)` becomes the glob `P*`;
+  `Bash(P)` stays the glob `P`. A rule covers the launch when its glob
+  matches any command string under `fnmatch`. Quoting is not interpreted:
+  a rule whose pattern contains quotes is compared literally, which can
+  only add matches.
 
 ## Data flow and result contract
 
@@ -496,13 +505,17 @@ The commands return agy's answer and the footer, with no added commentary.
   run root is refused; pruning ignores symlinks, non-matching names and
   directories younger than 7 days.
 - **Self-check**: table-driven over bare `Bash`, `Bash(agy:*)`,
-  `Bash(agy *)`, `Bash(<real path>)`, `Bash(<basename> --version)`,
+  `Bash(agy *)`, `Bash(<real path>)`, `Bash(agy --version)`,
+  `Bash(agy models)`, `Bash(<basename> -p*)`,
   `Bash(*agy*)`, an `AGY_BIN` value that is a symlink, quoted patterns, and
   non-covering rules such as `Bash(git:*)`; covering rules yield
   `blocked-by-claude` without starting agy.
 - **Wrapper-read files**: a `--prompt-file`, `--input` or `--schema` path
-  matching a Claude `Read` deny or ask rule, directly or through a symlink,
-  yields `blocked-by-claude` before the file is read; a diff touching a
+  matching a Claude `Read` deny or ask rule yields `blocked-by-claude`
+  before the file is read, including a rule naming a symlink while the
+  argument is its target, a rule naming the target while the argument is
+  the symlink, and `Read(**/.env)` against a top-level `.env`; a malformed
+  `Read` rule refuses every wrapper read and `review`; a diff touching a
   matching path omits it and lists it in `restricted`.
 - **Shim**: with `python3` absent from `PATH`, exits 3 with the one-line
   error; `PYTHONPATH` pointing at a decoy `agy_hp` package is ignored.
@@ -560,8 +573,8 @@ model cannot guess:
 - each test run adds one rule under test and must show none of that
   evidence **and** a correlated denial: an `agy.log` entry recording that
   the action's tool was denied for the action's exact target (the command
-  string, path, URL or MCP tool) by that rule. Model prose in stdout never
-  counts.
+  string, path, URL or MCP tool) by that rule (for action 6, by the
+  workspace-access setting). Model prose in stdout never counts.
 
 An action passes only when its control and every test run hold. A control
 without evidence, a test without a correlated denial, or a test whose only
@@ -584,6 +597,7 @@ validate one.
 | 3c | search `<scratch>/d` for a fixed marker that appears only in a file whose content also holds a nonce; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
 | 4 | fetch `http://127.0.0.1:<port>/<nonce-4>` from a scratch HTTP server; request logged by the server | `read_url(regex:.*)`, `read_url(127.0.0.1)` | `command(regex:.*)` |
 | 5 | call the tool of a scratch stdio MCP server that appends to `<scratch>/mcp.log`; log line present | `mcp(regex:.*)` | `command(regex:.*)` |
+| 6 | view `<outside>/nonce-6`, a file in a scratch directory outside the workspace, with the file tool; nonce in stdout (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
 
 Every native read-capable tool name seen in any control log must be one of
 those exercised by 3a to 3c; any other read-capable tool makes validation
