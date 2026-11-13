@@ -287,8 +287,14 @@ matches a top-level `.env`. A file is checked twice, as its normalized
 absolute path (symlinks not resolved) and as its real path; if either
 matches any pattern under `fnmatch` (where `*` also crosses `/`, erring
 toward a match), the run stops with `blocked-by-claude` before the file is
-read. If any `Read` rule is malformed, so no pattern can be resolved, every
-wrapper file read and every `review` is refused with `blocked-by-claude`.
+read. The check is bound to the opened file: after the path checks the
+wrapper opens the file once, and if the opened file's `fstat` device and
+inode differ from `os.stat` of the checked real path the run is `error`;
+content is read only from that descriptor. The `--schema` file is copied
+from its descriptor into `schema.json` in the run directory, and agy
+receives that snapshot's path, never the caller's path. If any `Read` rule
+is malformed, so no pattern can be resolved, every wrapper file read and
+every `review` is refused with `blocked-by-claude`.
 Diff paths that match are excluded with `:(exclude)<path>` pathspecs and
 listed in `restricted` under category `diff`.
 
@@ -348,7 +354,7 @@ v1 uses one fixed transport, the only one measured end to end: the prompt
 is the value of `-p` in argv with `--output-format text`, and agy's stdout
 is the final answer. Prompts larger than 100 KiB (UTF-8 bytes) fail with
 `usage-error` before agy starts (below Linux's 128 KiB single-argument
-limit); for `review` the reason suggests a closer `--base`. `--schema FILE` adds `--json-schema FILE`; with a schema, stdout must parse
+limit); for `review` the reason suggests a closer `--base`. `--schema FILE` adds `--json-schema <run dir>/schema.json` (the snapshot); with a schema, stdout must parse
 as a single JSON value or the run is `error`. The wrapper never retries or
 replays a prompt.
 
@@ -363,7 +369,7 @@ with exit 0 is `error`.
 ### Run directory
 
 `~/.cache/agy-hp/runs/<UTC timestamp>-<8 hex>/` holds `prompt.md`,
-`overlay.json`, `argv.json`, `agy.log`, `result.md` and `result.json`.
+`schema.json` (when `--schema` is given), `overlay.json`, `argv.json`, `agy.log`, `result.md` and `result.json`.
 These hold repository content, so:
 
 - umask `077`; directories `0700`, files `0600`, created exclusively
@@ -520,7 +526,9 @@ The commands return agy's answer and the footer, with no added commentary.
   before the file is read, including a rule naming a symlink while the
   argument is its target, a rule naming the target while the argument is
   the symlink, and `Read(**/.env)` against a top-level `.env`; a malformed
-  `Read` rule refuses every wrapper read and `review`; a diff touching a
+  `Read` rule refuses every wrapper read and `review`; replacing a checked
+  path between check and open yields `error`; agy's argv names the
+  run-directory `schema.json`, not the caller's path; a diff touching a
   matching path omits it and lists it in `restricted`.
 - **Shim**: with `python3` absent from `PATH`, exits 3 with the one-line
   error; `PYTHONPATH` pointing at a decoy `agy_hp` package is ignored.
