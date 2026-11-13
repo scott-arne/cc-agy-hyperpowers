@@ -15,9 +15,9 @@ if TYPE_CHECKING:
 
 MIN_VERSION: tuple[int, ...] = (1, 5, 7)
 MIN_VERSION_TEXT = "1.5.7"
-# Versions whose deny rules passed the implementation-time validation gate.
-# Task 1 Step 16 adds the installed version once the live gate has passed.
-SUPPORTED_VERSIONS: frozenset[str] = frozenset()
+# Versions whose deny rules passed the implementation-time validation gate
+# (Task 1 Step 15). Other binaries need a validated record from `validate`.
+SUPPORTED_VERSIONS: frozenset[str] = frozenset({"1.5.8"})
 FALLBACK_PATHS: tuple[str, ...] = (
     "~/.local/bin/agy",
     "/opt/antigravity/bin/agy",
