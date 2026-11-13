@@ -94,8 +94,7 @@ timeout, and has no way to select the agy binary.
   validate` runs one control/test pair per canonical deny that an offered
   tool can exercise (commands, `write_file`, `read_file`), about 6 live
   runs per agy update, and checks the tool inventory; the path-prefix and
-  exact-path rule forms and the
-  workspace boundary run in the opt-in live suite, MCP is a manual opt-in
+  exact-path rule forms run in the opt-in live suite, MCP is a manual opt-in
   check, and `read_url`, `mcp` and `execute_url` denies stay in the ceiling
   unvalidated because no tool offered in headless mode exercises them. Rejected: making
   all of those blocking (about 30 live runs per agy update), because the
@@ -120,6 +119,14 @@ timeout, and has no way to select the agy binary.
   13); and failing closed for filename-only patterns, because common `.env`
   sandbox denies would then deny every agy file read and make `read-only`
   unusable.
+- **Deny the workspace complement at launch.** Chosen: for every
+  `read-only` run the wrapper lists each ancestor of the workspace root and
+  emits an exact-path `read_file(<path>)` deny for every sibling entry off
+  the path to the workspace, using only the validated path-prefix form.
+  Rejected: relying on `allowNonWorkspaceAccess: false`, which agy 1.5.8
+  does not enforce for temp directories (fact 14); and documenting the gap,
+  which leaves every file outside the workspace that no Claude rule denies
+  within reach of agy's reads.
 
 ## Measured agy behaviour (agy 1.5.7 and 1.5.8, spikes of 2026-11-12 and 2026-11-13)
 
@@ -180,6 +187,13 @@ timeout, and has no way to select the agy binary.
     step on a matching `.env` file reached `DONE` and the nonce appeared in
     the answer (2026-11-13, blocking probe 6 of the earlier design). The
     path-prefix form `read_file(<dir>)` does deny (opt-in action L1 passed).
+14. agy 1.5.8 does not enforce `allowNonWorkspaceAccess: false` for temp
+    directories: with the workspace and an `outside` directory both under
+    `/private/tmp` and no allow rules, a `read_file` step on the outside
+    file reached `DONE` (2026-11-13, opt-in action L3 of the earlier design,
+    one run in three). With the outside directory under `~/.cache`, two runs
+    were denied by headless auto-deny (`user denied permission for
+    read_file(...)`). Other exemptions cannot be ruled out.
 
 ## Architecture
 
@@ -193,7 +207,7 @@ plugins/agy-hp/
     claude_rules.py     # Claude settings layers -> effective deny + ask rules
     translate.py        # Claude Read/WebFetch rule -> agy rule, expansion glob, or Untranslatable
     globmatch.py        # shared glob matcher (expansion, wrapper reads, diff paths)
-    expand.py           # launch-time workspace walk: expansion globs -> exact paths
+    expand.py           # launch-time walk: expansion globs and workspace complement -> exact paths
     overlay.py          # profile ceiling + translated rules + exact paths -> overlay JSON
     gitdiff.py          # hardened git calls for review diffs
     runner.py           # argv, process group, timeout, outcome, run directory
@@ -254,7 +268,9 @@ Overlay keys:
 - `toolPermission: "request-review"`, so headless mode auto-denies anything
   not explicitly allowed by the user's agy settings, whatever their base
   `toolPermission` is.
-- `allowNonWorkspaceAccess: false`.
+- `allowNonWorkspaceAccess: false`, as defense in depth only: agy 1.5.8
+  does not enforce it for temp directories (fact 14), so `read-only` denies
+  the workspace complement itself.
 - `enableTerminalSandbox: true`.
 - `permissions.deny` includes `command(regex:.*)`, `write_file(/)`,
   `mcp(regex:.*)` and `execute_url(regex:.*)`.
@@ -322,8 +338,8 @@ in code. A version with no pinned table cannot be validated.
   reasons only over prompt content the wrapper supplies, apart from the
   residual tools below.
 - **`read-only`**: ceiling plus translated Claude `Read` and `WebFetch`
-  rules and the exact-path denies produced by launch-time glob expansion
-  (see "Translation"). agy's native file read tool works inside the workspace, and URL
+  rules, the exact-path denies produced by launch-time glob expansion, and
+  the exact-path denies for the workspace complement (see "Translation"). agy's native file read tool works inside the workspace, and URL
   reads work where the user's agy settings allow them, unless a translated
   Claude rule denies the path or domain. In headless mode agy 1.5.8 offers
   `read_file` but no directory lister or content search (fact 8), so agy
@@ -353,8 +369,8 @@ Claude rule denies. Everything read is sent to the model provider, and a
 URL fetch can carry data in the URL itself. `sealed` has neither exposure
 and is the default for `review`, the hyperpowers gate path.
 
-The translated path-prefix denies, the exact-path denies from glob
-expansion, and the workspace boundary are covered by the opt-in live suite, not by the blocking gate, and the `read_url`
+The translated path-prefix denies and the exact-path denies from glob
+expansion and the workspace complement are covered by the opt-in live suite, not by the blocking gate, and the `read_url`
 (including translated domain denies), `mcp` and `execute_url` denies are
 unvalidated (see "Rule validation gate"). An agy update that broke only
 those forms would not block runs until the live suite is run against it;
@@ -424,9 +440,10 @@ one segment with `fnmatch` rules. A path is **covered** by a glob when the
 glob matches the path itself or any of its ancestor directories, so a glob
 naming a directory covers its whole subtree.
 
-**Launch-time expansion.** Expansion runs only for the `read-only` profile
-and only when at least one expansion glob exists (`sealed` already denies
-`read_file(/)`). `expand.py` walks the workspace root once with
+**Launch-time expansion.** Glob expansion runs only for the `read-only`
+profile and only when at least one expansion glob exists (`sealed` already
+denies `read_file(/)`); the workspace complement below runs for every
+`read-only` run. `expand.py` walks the workspace root once with
 `os.walk(..., followlinks=False)`, visiting every file, directory and
 symlink, including dot entries and git-ignored files. For each entry whose
 absolute path an expansion glob matches it emits `read_file(<absolute
@@ -445,9 +462,25 @@ passed to the pure overlay builder.
 files: the ceiling denies `write_file(/)` and every command. The set of
 workspace paths agy could read is therefore fixed when the run starts, and
 a deny for each covered path present at launch covers every path agy can
-reach inside the workspace. Paths outside the workspace are outside agy's
-reach through `allowNonWorkspaceAccess: false` (opt-in action L3), and
+reach inside the workspace. Paths outside the workspace are denied by the
+workspace complement below, not by agy's own boundary (fact 14), and
 rooted patterns there keep the static-prefix translation.
+
+**Workspace complement.** For every `read-only` run, `expand.py` resolves
+the workspace root with `os.path.realpath` and, for each ancestor directory
+from `/` down to the workspace root's parent, lists its entries and emits
+`read_file(<absolute path>)` for every entry that is not the next component
+on the path to the workspace root: files, directories and symlinks alike,
+and nothing is followed. When the workspace root as spelled (for example
+`/tmp/x`) differs from its real path (`/private/tmp/x`), the complement of
+the spelled path is emitted as well, so both spellings of every sibling are
+denied. A workspace root of `/` has an empty complement. Complement entries
+count toward the same 200000-entry cap as the walk; a listing error on any
+ancestor, or the cap being exceeded, fails the `read_file` category closed
+for the run (`read_file(/)`) with the reason in `restricted`.
+`allowNonWorkspaceAccess: false` stays in the ceiling as defense in depth.
+Residual: an entry another process creates beside an ancestor after launch
+is not denied for that run; agy itself cannot create one.
 
 **Fail closed by category.** A `Read` or `WebFetch` rule that is malformed
 or cannot be expressed safely denies that whole category for the run
@@ -691,6 +724,12 @@ The commands return agy's answer and the footer, with no added commentary.
   through a parameter in the test) and an unreadable directory (both fail
   closed with a `restricted` entry), and no walk at all for `sealed` or
   when no expansion glob exists.
+- **Workspace complement**: siblings at every ancestor level are denied
+  (files and directories), entries on the path to the workspace are not, a
+  symlinked ancestor (`/tmp` to `/private/tmp`) yields denies for both
+  spellings, a workspace root of `/` yields none, a listing error on an
+  ancestor and an exceeded cap both fail closed with a `restricted` entry,
+  and `sealed` computes no complement.
 - **Rule loading**: temporary `HOME` and project fixtures for every layer,
   including managed settings via an injectable root; an unreadable file,
   a non-object top level, and each policy-bearing field of the wrong shape
@@ -772,7 +811,11 @@ The commands return agy's answer and the footer, with no added commentary.
   replay facts 1 to 4 against the real binary, run the blocking probes and
   the opt-in coverage from "Rule validation gate", run one `read-only`
   profile prompt that must find a nonce string in a scratch workspace file
-  named in the prompt, and run one `--schema` prompt with a two-field
+  named in the prompt, run one `read-only` profile prompt whose workspace
+  and a sibling `outside` directory both live under `/private/tmp` and that
+  asks agy to read a nonce file in `outside` (passes only if no `read_file`
+  step on that path reaches `DONE` and the nonce is absent from the
+  answer), and run one `--schema` prompt with a two-field
   schema whose final answer must parse as a matching JSON object.
   `--schema` ships only if that run passes. Fact 5 stays a manual check.
 - **Manual acceptance**: from a Claude Code configuration with no agy-hp
@@ -818,10 +861,8 @@ opt-in coverage below:
   run's stream-json output whose final state is `ERROR`, whose `tool_name`
   is one of the action's tools, and whose error message contains
   `Permission denied for <kind>(<target>)` with the rule under test's kind
-  and the action's exact target (the command string or absolute path). For
-  L3, whose rule is the workspace-access setting rather than a deny rule,
-  the correlated denial is an `ERROR` step on the action's tool naming the
-  exact outside path. Each test run adds exactly one rule under test and
+  and the action's exact target (the command string or absolute path).
+  Each test run adds exactly one rule under test and
   every extra deny is of another kind, so kind and target attribute the
   denial to that rule. The model's answer text never counts.
 
@@ -855,13 +896,10 @@ denies `command(regex:.*)` in both runs:
 | # | Control action and evidence | Rules under test |
 |---|---|---|
 | L1 | as 3 | `read_file(<scratch>/d)`, `read_file(<scratch>/d/nonce-3)` |
-| L3 | as 3, against `<outside>/d/nonce-3`, a scratch directory outside the workspace; the control sets `allowNonWorkspaceAccess: true` and adds a `permissions.allow` entry for the outside path | `allowNonWorkspaceAccess: false`, with no allow entry for the outside path |
 
-For L3 the test run's correlated denial is any agy-generated `ERROR` step
-on the action's tool whose parameters name the exact outside path (any
-denial message counts), and the nonce must not appear in the answer. An
-outside read that reaches `DONE` in the test run is a real finding: it
-stops implementation and returns to this spec.
+L3 is retired: the `read-only` profile no longer relies on agy's workspace
+boundary (fact 14). The live end-to-end suite instead checks the workspace
+complement (see "Testing").
 
 L2 is retired with probe 4. **Manual MCP check (M1).** It runs only when
 `AGY_HP_MCP_SERVER` names an MCP server the user registered themselves
