@@ -86,3 +86,13 @@ def test_case_folding_switch(monkeypatch: pytest.MonkeyPatch, fold: bool) -> Non
     assert globmatch.match("/P/**/.Env", "/p/a/.ENV") is fold
     assert globmatch.covers("/p/Secrets", "/P/SECRETS/x") is fold
     assert globmatch.match("/**/.env", "/p/.env") is True
+
+
+def test_normalization_fold_keeps_metacharacters(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    assert globmatch.match("/p/caf\u00e9.*", "/p/cafe\u0301.TXT")
+    assert globmatch.match("/p/caf?.txt", "/p/cafe\u0301.txt")
+    assert globmatch.match("/p/caf[\u00e9x].txt", "/p/cafe\u0301.txt")
+    assert globmatch.match("/p/[a-c]x", "/p/Bx")
+    assert globmatch.match("/p/*/x", "/p/a/x")
+    assert globmatch.match("/p/*", "/p/a/x") is False

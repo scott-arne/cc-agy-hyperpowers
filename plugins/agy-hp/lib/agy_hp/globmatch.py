@@ -13,16 +13,23 @@ from __future__ import annotations
 
 import fnmatch
 import sys
+import unicodedata
 
 # macOS volumes are usually case-insensitive and ``realpath`` does not
 # normalize case there, so a case variant of a denied path would slip past.
 # Folding case only ever widens a deny: on a case-sensitive volume it
-# over-denies, which is the intended fail-closed direction.
+# over-denies, which is the intended fail-closed direction. APFS also
+# ignores Unicode normalization, so composed and decomposed spellings of one
+# name open the same file; both sides are folded to NFC, which keeps
+# ``?`` and ``[...]`` one accented character wide (NFD would split it). ``*``, ``?``, ``[``,
+# ``]`` and ``/`` are ASCII and unchanged by NFD and ``casefold``.
 CASE_INSENSITIVE = sys.platform == "darwin"
 
 
 def _fold(text: str) -> str:
-    return text.lower() if CASE_INSENSITIVE else text
+    if not CASE_INSENSITIVE:
+        return text
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
 
 
 def _segments(path: str) -> list[str]:

@@ -229,3 +229,13 @@ def test_expansion_denies_case_variant_when_folding(
     (ws / "a" / "c" / ".ENV").write_text("x")
     got = _expand(ws, "/**/.env")
     assert str(ws / "a" / "c" / ".ENV") in got.paths
+
+
+def test_expansion_denies_decomposed_name_when_folding(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    (ws / "a" / "c").mkdir()
+    (ws / "a" / "c" / "café.txt").write_text("x")
+    got = _expand(ws, "/**/caf\u00e9.txt")
+    assert str(ws / "a" / "c" / "café.txt") in got.paths

@@ -234,3 +234,16 @@ def test_program_names_include_resolved_path_itself(tmp_path: Path) -> None:
     assert agy.path in guards.program_names(agy, {})
     names = guards.program_names(agy, {"AGY_BIN": agy.path})
     assert len(names) == len(set(names))
+
+
+def test_wrapper_read_blocks_decomposed_name_when_folding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    # The file exists only under the NFD spelling; the deny is written in NFC.
+    (proj / "café.txt").write_text("SECRET=1\n")
+    pats = _patterns(tmp_path, "Read(**/café.txt)")
+    with pytest.raises(guards.Blocked):
+        guards.open_checked(str(proj / "café.txt"), pats)
