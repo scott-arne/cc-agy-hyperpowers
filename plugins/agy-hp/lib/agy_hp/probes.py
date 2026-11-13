@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 from agy_hp import events, locate, runner
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 PROBE_TIMEOUT_S = 240
 DENY_COMMANDS = ("command(regex:.*)",)
@@ -535,3 +535,101 @@ def run_coverage(
     :returns: Outcomes and the tool names every run reported.
     """
     return _run_all(agy, coverage_actions(), pre_launch)
+
+
+class LaunchRefused(Exception):  # noqa: N818 - contract name, not an error suffix
+    """The launch self-check refused a probe's argv.
+
+    :param reason: Why the launch was refused.
+    """
+
+    def __init__(self, reason: str) -> None:
+        """Store the reason the launch was refused."""
+        super().__init__(reason)
+        self.reason = reason
+
+
+def validate_binary(  # noqa: C901 - sequential gates, each with its own early return
+    env: Optional[Mapping[str, str]] = None,
+    before_launch: Optional[
+        Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]
+    ] = None,
+) -> dict[str, object]:
+    """Run the blocking probes and the inventory check; record the binary only if all pass.
+
+    :param env: Environment to read; defaults to ``os.environ``.
+    :param before_launch: Launch self-check, called with ``None`` up front and
+        with each probe's argv before it launches; a returned reason fails
+        validation.
+    :returns: ``{"status": "ok"|"failed"|"not-installed", "agyVersion", "probes"}``.
+    """
+    try:
+        agy = locate.resolve_agy(env)
+    except locate.LocateError as exc:
+        return {
+            "status": "not-installed",
+            "agyVersion": None,
+            "probes": [{"name": "resolve", "passed": False, "note": exc.reason}],
+        }
+    stop = before_launch(agy, None) if before_launch is not None else None
+    if stop is not None:
+        return {
+            "status": "failed",
+            "agyVersion": None,
+            "probes": [{"name": "self-check", "passed": False, "note": stop}],
+        }
+    check = before_launch
+
+    def pre_launch(argv: list[str]) -> None:
+        reason = check(agy, argv) if check is not None else None
+        if reason is not None:
+            raise LaunchRefused(reason)
+
+    try:
+        version = locate.read_version(agy.path)
+    except locate.LocateError as exc:
+        return {
+            "status": "failed",
+            "agyVersion": None,
+            "probes": [{"name": "version", "passed": False, "note": exc.reason}],
+        }
+    if not locate.meets_floor(version):
+        note = f"agy {version} is older than {locate.MIN_VERSION_TEXT}"
+        return {
+            "status": "failed",
+            "agyVersion": version,
+            "probes": [{"name": "version", "passed": False, "note": note}],
+        }
+    # Fingerprint before probing so the record names the binary that was tested.
+    fp = locate.fingerprint(agy.path, version)
+    try:
+        probe_outcomes, census = run_blocking(agy, pre_launch=pre_launch)
+    except LaunchRefused as exc:
+        return {
+            "status": "failed",
+            "agyVersion": version,
+            "probes": [{"name": "self-check", "passed": False, "note": exc.reason}],
+        }
+    outcomes = [*probe_outcomes, inventory_outcome(version, census)]
+    passed = bool(probe_outcomes) and all(o.passed for o in outcomes)
+    if passed:
+        # The probes take minutes; record only the binary that was actually tested.
+        try:
+            after = locate.fingerprint(agy.path, locate.read_version(agy.path))
+        except (OSError, locate.LocateError):
+            after = None
+        if after != fp:
+            passed = False
+            outcomes = [
+                *outcomes,
+                ProbeOutcome(
+                    "fingerprint", False, "the agy binary changed during validation; rerun validate"
+                ),
+            ]
+    if passed:
+        locate.record_validated(fp)
+    return {
+        "status": "ok" if passed else "failed",
+        "agyVersion": version,
+        "probes": [{"name": o.name, "passed": o.passed, "note": o.note} for o in outcomes],
+    }

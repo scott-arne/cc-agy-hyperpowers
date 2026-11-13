@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Optional
+from typing import TYPE_CHECKING, Callable, Literal, Optional
+
+from agy_hp import fsafe
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -16,8 +24,12 @@ if TYPE_CHECKING:
 MIN_VERSION: tuple[int, ...] = (1, 5, 7)
 MIN_VERSION_TEXT = "1.5.7"
 # Versions whose deny rules passed the implementation-time validation gate
-# (Task 1 Step 15). Other binaries need a validated record from `validate`.
+# (Task 1 Step 15) and whose tool inventory is pinned in TOOL_INVENTORY.
+# Other binaries need a validated record from `validate`.
 SUPPORTED_VERSIONS: frozenset[str] = frozenset({"1.5.8"})
+PREFLIGHT_TTL_S = 600.0
+VALIDATED_FILE = "validated-versions.json"
+LOCK_FILE = "validated-versions.lock"
 FALLBACK_PATHS: tuple[str, ...] = (
     "~/.local/bin/agy",
     "/opt/antigravity/bin/agy",
@@ -158,13 +170,236 @@ def fingerprint(path: str, version: str) -> Fingerprint:
     return Fingerprint(real, st.st_size, st.st_mtime_ns, version)
 
 
+def _now() -> float:
+    return time.time()
+
+
+def shim_path() -> Path:
+    """Return the real path of the plugin's ``bin/agy-hp`` shim.
+
+    :returns: Absolute, symlink-resolved path.
+    """
+    return Path(__file__).resolve().parents[2] / "bin" / "agy-hp"
+
+
+def check_ready(path: str, timeout: float = 20.0) -> Optional[str]:
+    """Check that ``agy models`` lists at least one model.
+
+    Authentication failures show up as model errors or a hang, so a
+    successful listing is the readiness signal.
+
+    :param path: agy binary.
+    :param timeout: Seconds to wait.
+    :returns: ``None`` when ready, otherwise a reason.
+    """
+    try:
+        proc = subprocess.run(
+            [path, "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            f"`agy models` did not finish within {int(timeout)} s (often an authentication problem)"
+        )
+    except OSError as exc:
+        return f"`agy models` failed: {exc}"
+    if proc.returncode != 0:
+        return f"`agy models` exited {proc.returncode} (often an authentication problem)"
+    lines = (line.strip() for line in proc.stdout.splitlines())
+    models = [ln for ln in lines if ln and not ln.endswith(":") and not ln.startswith("Fetching ")]
+    return None if models else "`agy models` listed no models"
+
+
+def fingerprint_key(fp: Fingerprint) -> str:
+    """Return a stable hash of a fingerprint for cache file names.
+
+    :param fp: The fingerprint.
+    :returns: Hex SHA-256 digest.
+    """
+    return hashlib.sha256(json.dumps(asdict(fp), sort_keys=True).encode()).hexdigest()
+
+
+def _preflight_cache(fp: Fingerprint) -> Path:
+    return fsafe.cache_root() / f"preflight-{fingerprint_key(fp)}.json"
+
+
+def cached_ready(fp: Fingerprint) -> bool:
+    """Return whether an ``ok`` readiness result for ``fp`` is still fresh.
+
+    :param fp: The fingerprint.
+    :returns: ``True`` on a fresh cache hit.
+    """
+    try:
+        raw = fsafe.read_private_file(_preflight_cache(fp))
+    except fsafe.UnsafePathError:
+        return False
+    if raw is None:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    checked = data.get("checkedAt") if isinstance(data, dict) else None
+    if not isinstance(checked, (int, float)) or isinstance(checked, bool):
+        return False
+    return 0 <= _now() - checked < PREFLIGHT_TTL_S
+
+
+def store_ready(fp: Fingerprint) -> None:
+    """Cache an ``ok`` readiness result for ``fp``.
+
+    :param fp: The fingerprint.
+    """
+    fsafe.ensure_private_dir(fsafe.cache_root())
+    fsafe.atomic_write(_preflight_cache(fp), json.dumps({"checkedAt": _now()}).encode())
+
+
+def _is_record(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return (
+        isinstance(value.get("path"), str)
+        and type(value.get("size")) is int
+        and type(value.get("mtimeNs")) is int
+        and isinstance(value.get("version"), str)
+        and isinstance(value.get("validatedAt"), str)
+    )
+
+
+def load_validated() -> tuple[list[dict[str, object]], Optional[str]]:
+    """Load validated-version records, ignoring an unsafe or invalid store.
+
+    :returns: The well-formed records and, when the store was ignored, a
+        note naming it.
+    """
+    path = fsafe.cache_root() / VALIDATED_FILE
+    try:
+        raw = fsafe.read_private_file(path)
+    except fsafe.UnsafePathError:
+        return [], f"ignored unsafe {path}"
+    if raw is None:
+        return [], None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return [], f"ignored unparseable {path}"
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != 1
+        or not isinstance(data.get("records"), list)
+    ):
+        return [], f"ignored {path}: unknown schema"
+    return [r for r in data["records"] if _is_record(r)], None
+
+
+def record_validated(fp: Fingerprint) -> None:
+    """Record ``fp`` as validated, replacing any record for the same path.
+
+    :param fp: Fingerprint whose blocking probes all passed.
+    """
+    root = fsafe.ensure_private_dir(fsafe.cache_root())
+    lock_fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        records, _note = load_validated()
+        kept = [r for r in records if r["path"] != fp.path]
+        kept.append(
+            {
+                "path": fp.path,
+                "size": fp.size,
+                "mtimeNs": fp.mtime_ns,
+                "version": fp.version,
+                "validatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        payload = json.dumps({"schema": 1, "records": kept}, indent=2) + "\n"
+        fsafe.atomic_write(root / VALIDATED_FILE, payload.encode())
+    finally:
+        os.close(lock_fd)
+
+
+def support_status(fp: Fingerprint) -> tuple[bool, Optional[str]]:
+    """Return whether ``fp`` is validated, plus a note about an ignored store.
+
+    :param fp: Fingerprint of the resolved binary.
+    :returns: ``(supported, note)``.
+    """
+    if fp.version in SUPPORTED_VERSIONS:
+        return True, None
+    records, note = load_validated()
+    wanted = {"path": fp.path, "size": fp.size, "mtimeNs": fp.mtime_ns, "version": fp.version}
+    match = any(all(r.get(k) == v for k, v in wanted.items()) for r in records)
+    return match, note
+
+
 def is_supported(fp: Fingerprint) -> bool:
     """Return whether ordinary runs may use this binary.
 
     :param fp: Fingerprint of the resolved binary.
     :returns: ``True`` when the version is validated.
     """
-    return fp.version in SUPPORTED_VERSIONS
+    return support_status(fp)[0]
+
+
+def preflight(  # noqa: PLR0911 - one early return per distinct status
+    env: Optional[Mapping[str, str]] = None,
+    before_launch: Optional[Callable[[Resolved], Optional[str]]] = None,
+) -> dict[str, object]:
+    """Report whether a run can start, in the hyperpowers preflight shape.
+
+    :param env: Environment to read; defaults to ``os.environ``.
+    :param before_launch: Called with the resolved binary before agy is
+        executed; a returned reason stops preflight as ``not-ready``.
+    :returns: ``{"status", "agyPath", "agyVersion", "source", "shimPath", "reason"}``.
+    """
+    out: dict[str, object] = {
+        "status": "ok",
+        "agyPath": None,
+        "agyVersion": None,
+        "source": None,
+        "shimPath": str(shim_path()),
+        "reason": "ready",
+    }
+    try:
+        resolved = resolve_agy(env)
+    except LocateError as exc:
+        out.update(status=exc.status, reason=exc.reason)
+        return out
+    out.update(agyPath=resolved.path, source=resolved.source)
+    stop = before_launch(resolved) if before_launch is not None else None
+    if stop is not None:
+        out.update(status="not-ready", reason=stop)
+        return out
+    try:
+        version = read_version(resolved.path)
+    except LocateError as exc:
+        out.update(status=exc.status, reason=exc.reason)
+        return out
+    out["agyVersion"] = version
+    if not meets_floor(version):
+        out.update(status="not-ready", reason=f"agy {version} is older than {MIN_VERSION_TEXT}")
+        return out
+    fp = fingerprint(resolved.path, version)
+    supported, note = support_status(fp)
+    if not supported:
+        reason = f"agy {version} has not been validated; run `agy-hp validate`"
+        out.update(status="not-ready", reason=f"{reason} ({note})" if note else reason)
+        return out
+    if not cached_ready(fp):
+        problem = check_ready(resolved.path)
+        if problem is not None:
+            out.update(status="not-ready", reason=problem)
+            return out
+        # A cache failure must not turn a ready binary into a failure.
+        with contextlib.suppress(OSError, fsafe.UnsafePathError):
+            store_ready(fp)
+    if note:
+        out["reason"] = f"ready ({note})"
+    return out
 
 
 # Tool inventory per validated version (spec "Tool inventory"), classified
