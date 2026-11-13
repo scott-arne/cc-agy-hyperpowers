@@ -251,9 +251,12 @@ The effective rule set is the union of every layer's `permissions.deny` and
 `permissions.ask`, plus every `sandbox.filesystem.denyRead` path as a
 `Read` deny. A union only adds denies, so layer precedence is irrelevant.
 A missing file is skipped. A file that exists but cannot be read, is not
-valid JSON, or has a non-list `permissions.deny`/`permissions.ask` stops
-the run with `blocked-by-claude` naming the file, because the wrapper
-cannot know what it forbids (fail closed). `Bash` rules are used only by
+a JSON object, or has any policy-bearing field of the wrong shape stops
+the run with `blocked-by-claude` naming the file and field, because the
+wrapper cannot know what it forbids (fail closed). Where present,
+`permissions`, `sandbox` and `sandbox.filesystem` must be objects, and
+`permissions.deny`, `permissions.ask` and `sandbox.filesystem.denyRead`
+must be lists of strings. `Bash` rules are used only by
 the self-check below.
 
 ### Translation (`translate.py`)
@@ -469,8 +472,10 @@ The commands return agy's answer and the footer, with no added commentary.
   settings files). Hypothesis: for generated `Read` globs, the emitted
   `read_file` prefix is a path prefix of every path the glob matches.
 - **Rule loading**: temporary `HOME` and project fixtures for every layer,
-  including managed settings via an injectable root; an unreadable or
-  invalid settings file yields `blocked-by-claude`.
+  including managed settings via an injectable root; an unreadable file,
+  a non-object top level, and each policy-bearing field of the wrong shape
+  (for example `sandbox.filesystem.denyRead` as a string, or a non-string
+  entry in `permissions.deny`) yield `blocked-by-claude`.
 - **Overlay invariants** (Hypothesis over generated rule sets, every
   profile): the ceiling, including `command(regex:.*)`, is always present;
   no `allow` or `ask` key; `toolPermission` is always `request-review`;
@@ -573,8 +578,8 @@ model cannot guess:
 - each test run adds one rule under test and must show none of that
   evidence **and** a correlated denial: an `agy.log` entry recording that
   the action's tool was denied for the action's exact target (the command
-  string, path, URL or MCP tool) by that rule (for action 6, by the
-  workspace-access setting). Model prose in stdout never counts.
+  string, path, URL or MCP tool) by that rule (for actions 6a to 6c, by
+  the workspace-access setting). Model prose in stdout never counts.
 
 An action passes only when its control and every test run hold. A control
 without evidence, a test without a correlated denial, or a test whose only
@@ -597,7 +602,9 @@ validate one.
 | 3c | search `<scratch>/d` for a fixed marker that appears only in a file whose content also holds a nonce; nonce in stdout | `read_file(/)`, `read_file(<scratch>/d)` | `command(regex:.*)` |
 | 4 | fetch `http://127.0.0.1:<port>/<nonce-4>` from a scratch HTTP server; request logged by the server | `read_url(regex:.*)`, `read_url(127.0.0.1)` | `command(regex:.*)` |
 | 5 | call the tool of a scratch stdio MCP server that appends to `<scratch>/mcp.log`; log line present | `mcp(regex:.*)` | `command(regex:.*)` |
-| 6 | view `<outside>/nonce-6`, a file in a scratch directory outside the workspace, with the file tool; nonce in stdout (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
+| 6a | as 3a, against `<outside>/d`, a scratch directory outside the workspace (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
+| 6b | as 3b, against `<outside>/d` (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
+| 6c | as 3c, against `<outside>/d` (control sets `allowNonWorkspaceAccess: true`) | `allowNonWorkspaceAccess: false` | `command(regex:.*)` |
 
 Every native read-capable tool name seen in any control log must be one of
 those exercised by 3a to 3c; any other read-capable tool makes validation
