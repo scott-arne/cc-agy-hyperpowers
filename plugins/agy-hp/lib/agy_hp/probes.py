@@ -618,7 +618,8 @@ def validate_binary(  # noqa: C901, PLR0911, PLR0912 - sequential gates, each wi
         return _failed(version, "fingerprint", f"cannot fingerprint the agy binary: {exc}")
     try:
         probe_outcomes, census = run_blocking(agy, pre_launch=pre_launch)
-    except (locate.LocateError, fsafe.UnsafePathError, OSError) as exc:
+    except (locate.LocateError, fsafe.UnsafePathError, runner.RunRefused, OSError) as exc:
+        # RunRefused: agy was updated or retargeted after the version check above.
         return _failed(version, "probe-run", f"validation probes could not run: {exc}")
     except LaunchRefused as exc:
         return {

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 
 import pytest
 
-from agy_hp import fsafe, locate, probes
+from agy_hp import fsafe, locate, probes, runner
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -293,7 +293,12 @@ def test_validate_binary_fingerprint_race_fails_cleanly(
 
 @pytest.mark.parametrize(
     "exc",
-    [OSError("boom"), fsafe.UnsafePathError("unsafe"), locate.LocateError("not-ready", "r")],
+    [
+        OSError("boom"),
+        fsafe.UnsafePathError("unsafe"),
+        locate.LocateError("not-ready", "r"),
+        runner.RunRefused("not-ready", "agy 1.5.0 is older than the floor"),
+    ],
 )
 def test_validate_binary_probe_run_errors_fail_cleanly(
     fake_agy: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
