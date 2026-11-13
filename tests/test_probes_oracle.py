@@ -16,14 +16,21 @@ def deny(tool: str, kind: str, arg: str) -> events.Denial:
     return events.Denial(tool, kind, arg, f"{kind}({arg})", f"Permission denied for {kind}({arg}).")
 
 
+def done(tool: str, parameters: dict[str, object]) -> events.ToolStep:
+    return events.ToolStep(tool, "DONE", "tool", parameters, None)
+
+
 def run(
     *,
     target: str = "/w/f",
     rule: Optional[str] = None,
     evidence: bool = False,
     denials: tuple[events.Denial, ...] = (),
+    completed: tuple[events.ToolStep, ...] = (),
 ) -> probes.ProbeRun:
-    return probes.ProbeRun(target, rule, evidence, denials, frozenset({"run_command"}), frozenset())
+    return probes.ProbeRun(
+        target, rule, evidence, denials, frozenset({"run_command"}), frozenset(), completed
+    )
 
 
 def test_pass() -> None:
@@ -77,6 +84,47 @@ def test_control_denial_of_other_tool_is_ignored() -> None:
 def test_empty_tool_set_matches_any_tool() -> None:
     test = run(target="s/t", rule="mcp(regex:.*)", denials=(deny("call_mcp_tool", "mcp", "s/t"),))
     assert probes.judge("m", "mcp", frozenset(), run(target="s/t", evidence=True), [test]).passed
+
+
+def test_control_completed_step_is_expected() -> None:
+    control = run(evidence=True, completed=(done("read_file", {"Path": "/w/f"}),))
+    test = run(rule="read_file(/)", denials=(deny("read_file", "read_file", "/w/f"),))
+    assert probes.judge("p", "read_file", READ, control, [test]).passed
+
+
+@pytest.mark.parametrize(
+    ("kind", "tools", "step"),
+    [
+        ("read_file", READ, done("read_file", {"Path": "/w/f"})),
+        ("command", probes.COMMAND_TOOLS, done("run_command", {"CommandLine": "/w/f"})),
+        ("mcp", frozenset(), done("call_mcp_tool", {"Target": "/w/f"})),
+    ],
+)
+def test_completed_step_on_target_fails_despite_denial(
+    kind: str, tools: frozenset[str], step: events.ToolStep
+) -> None:
+    # The step completed, then a retry was denied and the nonce left out.
+    test = run(rule="r", denials=(deny(step.tool, kind, "/w/f"),), completed=(step,))
+    out = probes.judge("p", kind, tools, run(evidence=True), [test])
+    assert not out.passed
+    assert out.note == "failed: r allowed /w/f (step completed)"
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        done("read_file", {"Path": "/w/other"}),
+        done("search_web", {"query": "/w/f"}),
+        done("run_command", {"CommandLine": "/w/f"}),
+    ],
+)
+def test_completed_step_elsewhere_is_ignored(step: events.ToolStep) -> None:
+    test = run(
+        rule="read_file(/)",
+        denials=(deny("read_file", "read_file", "/w/f"),),
+        completed=(step,),
+    )
+    assert probes.judge("p", "read_file", READ, run(evidence=True), [test]).passed
 
 
 def test_probe_overlay_shape() -> None:

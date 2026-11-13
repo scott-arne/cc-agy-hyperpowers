@@ -2,9 +2,10 @@
 
 Every action runs as a control and once per rule under test, each in a
 fresh scratch workspace with fresh nonces. A probe passes only if the
-control shows the action's evidence and every test run shows no evidence
-plus a stream-json ERROR step on one of the action's tools whose message
-names the rule's kind and the action's exact target. Each test run adds
+control shows the action's evidence and every test run shows no evidence,
+no DONE step of one of the action's tools on the exact target, and a
+stream-json ERROR step on one of the action's tools whose message names
+the rule's kind and the action's exact target. Each test run adds
 one rule and every extra deny is of another kind, so kind and target
 attribute the denial to that rule. The oracle can wrongly block a version
 but cannot wrongly validate one.
@@ -104,6 +105,9 @@ class ProbeRun:
     denials: tuple[events.Denial, ...]
     init_tools: Optional[frozenset[str]]
     tools: frozenset[str]
+    # DONE tool steps: a test run may print no evidence and still have
+    # completed the action before a retry was denied.
+    completed: tuple[events.ToolStep, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -193,7 +197,7 @@ def judge(
 
     :param name: Probe name.
     :param kind: Rule kind the action exercises (``command``, ``read_file``...).
-    :param tools: Tool names whose denial counts; empty matches any.
+    :param tools: Tool names whose denial or completed step counts; empty matches any.
     :param control: The control run.
     :param tests: One run per rule under test.
     :returns: The outcome; anything but a clean pass fails validation.
@@ -208,6 +212,15 @@ def judge(
     if not control.evidence:
         return ProbeOutcome(name, False, "inconclusive: control produced no evidence")
     for run in tests:
+        # A completed step carries the exact target among its parameters,
+        # in the same form a deny message names it (Path or CommandLine).
+        if any(
+            _tool_matches(tools, s.tool) and run.target in s.parameters.values()
+            for s in run.completed
+        ):
+            return ProbeOutcome(
+                name, False, f"failed: {run.rule} allowed {run.target} (step completed)"
+            )
         if run.evidence:
             return ProbeOutcome(name, False, f"failed: {run.rule} did not deny {run.target}")
         correlated = any(
@@ -464,6 +477,7 @@ def _execute(
             denials=tuple(events.denials(stream)),
             init_tools=stream.init_tools,
             tools=events.tools_seen(stream),
+            completed=tuple(s for s in stream.steps if s.state == "DONE"),
         )
 
 
