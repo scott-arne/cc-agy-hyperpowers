@@ -54,6 +54,8 @@ def _write_records(content: str, mode: int = 0o600) -> Path:
         ('{"schema": 1, "records": []}', 0o644, "unsafe"),
         ("not json", 0o600, "unparseable"),
         ('{"schema": 2, "records": []}', 0o600, "schema"),
+        ('{"schema": true, "records": []}', 0o600, "schema"),
+        ('{"schema": 1.0, "records": []}', 0o600, "schema"),
     ],
 )
 def test_bad_store_is_ignored_and_named(content: str, mode: int, word: str) -> None:
@@ -114,7 +116,7 @@ def test_concurrent_writers_both_land() -> None:
 
 TOOLS = frozenset({"run_command", "search_web"})
 CENSUS = probes.Census((TOOLS, TOOLS), frozenset({"read_file", "search_web"}))
-PASSING = [probes.ProbeOutcome("command", True, "passed")]
+PASSING = [probes.ProbeOutcome(n, True, "passed") for n in probes.BLOCKING_PROBE_NAMES]
 
 
 def _pin(monkeypatch: pytest.MonkeyPatch, version: str = "1.6.0") -> None:
@@ -145,6 +147,8 @@ def test_validate_binary_records_only_when_all_pass(
         "agyVersion": "1.6.0",
         "probes": [
             {"name": "command", "passed": True, "note": "passed"},
+            {"name": "write_file", "passed": True, "note": "passed"},
+            {"name": "read_file", "passed": True, "note": "passed"},
             {"name": "tool-inventory", "passed": True, "note": "passed"},
         ],
     }
@@ -244,3 +248,79 @@ def test_validate_binary_floor(monkeypatch: pytest.MonkeyPatch) -> None:
     assert out["probes"] == [
         {"name": "version", "passed": False, "note": "agy 1.5.6 is older than 1.5.7"}
     ]
+
+
+def test_bad_store_is_named_even_for_builtin_version() -> None:
+    path = _write_records("not json")
+    supported, note = locate.support_status(_fp(version="1.5.8"))
+    assert supported
+    assert note is not None
+    assert str(path) in note
+
+
+@pytest.mark.parametrize("missing", probes.BLOCKING_PROBE_NAMES)
+def test_validate_binary_requires_every_blocking_probe(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    _pin(monkeypatch)
+    partial = [o for o in PASSING if o.name != missing]
+    monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (partial, CENSUS))
+    out = probes.validate_binary()
+    assert out["status"] == "failed"
+    last = out["probes"][-1]  # type: ignore[index]
+    assert last["name"] == "probe-set"
+    assert missing in last["note"]
+    assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.6.0"))
+
+
+def test_validate_binary_fingerprint_race_fails_cleanly(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    real_read = locate.read_version
+
+    def read_then_remove(path: str) -> str:
+        version = real_read(path)
+        fake_agy.unlink()
+        return version
+
+    monkeypatch.setattr(locate, "read_version", read_then_remove)
+    out = probes.validate_binary()
+    assert out["status"] == "failed"
+    assert out["probes"][0]["name"] == "fingerprint"  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [OSError("boom"), fsafe.UnsafePathError("unsafe"), locate.LocateError("not-ready", "r")],
+)
+def test_validate_binary_probe_run_errors_fail_cleanly(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+
+    def boom(_agy: locate.Resolved, **_kw: object) -> None:
+        raise exc
+
+    monkeypatch.setattr(probes, "run_blocking", boom)
+    out = probes.validate_binary()
+    assert out["status"] == "failed"
+    assert out["probes"][0]["name"] == "probe-run"  # type: ignore[index]
+    assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.6.0"))
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_validate_binary_record_failure_fails_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    _pin(monkeypatch)
+    monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (PASSING, CENSUS))
+
+    def refuse(_fp: locate.Fingerprint) -> None:
+        msg = "unsafe cache root"
+        raise fsafe.UnsafePathError(msg)
+
+    monkeypatch.setattr(locate, "record_validated", refuse)
+    out = probes.validate_binary()
+    assert out["status"] == "failed"
+    assert out["probes"][-1]["name"] == "record"  # type: ignore[index]

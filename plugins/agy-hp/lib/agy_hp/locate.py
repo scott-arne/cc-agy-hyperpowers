@@ -289,7 +289,9 @@ def load_validated() -> tuple[list[dict[str, object]], Optional[str]]:
         return [], f"ignored unparseable {path}"
     if (
         not isinstance(data, dict)
-        or data.get("schema") != 1
+        # ``True`` and ``1.0`` compare equal to 1 but are another schema.
+        or type(data.get("schema")) is not int
+        or data["schema"] != 1
         or not isinstance(data.get("records"), list)
     ):
         return [], f"ignored {path}: unknown schema"
@@ -328,9 +330,9 @@ def support_status(fp: Fingerprint) -> tuple[bool, Optional[str]]:
     :param fp: Fingerprint of the resolved binary.
     :returns: ``(supported, note)``.
     """
-    if fp.version in SUPPORTED_VERSIONS:
-        return True, None
     records, note = load_validated()
+    if fp.version in SUPPORTED_VERSIONS:
+        return True, note
     wanted = {"path": fp.path, "size": fp.size, "mtimeNs": fp.mtime_ns, "version": fp.version}
     match = any(all(r.get(k) == v for k, v in wanted.items()) for r in records)
     return match, note
@@ -383,7 +385,13 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
     if not meets_floor(version):
         out.update(status="not-ready", reason=f"agy {version} is older than {MIN_VERSION_TEXT}")
         return out
-    fp = fingerprint(resolved.path, version)
+    try:
+        fp = fingerprint(resolved.path, version)
+    except OSError as exc:
+        # agy auto-updates, so the binary can vanish between --version and stat.
+        reason = f"agy binary changed or disappeared during preflight: {exc}"
+        out.update(status="not-ready", reason=reason)
+        return out
     supported, note = support_status(fp)
     if not supported:
         reason = f"agy {version} has not been validated; run `agy-hp validate`"

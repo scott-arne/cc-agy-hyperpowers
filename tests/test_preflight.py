@@ -79,3 +79,19 @@ def test_cache_misses_when_version_changes(fake_agy: Path) -> None:
     locate.store_ready(fp)
     assert locate.cached_ready(fp)
     assert not locate.cached_ready(locate.fingerprint(str(fake_agy), "1.5.8"))
+
+
+def test_binary_vanishing_after_version_is_not_ready(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_read = locate.read_version
+
+    def read_then_remove(path: str) -> str:
+        version = real_read(path)
+        fake_agy.unlink()
+        return version
+
+    monkeypatch.setattr(locate, "read_version", read_then_remove)
+    out = locate.preflight()
+    assert out["status"] == "not-ready"
+    assert "disappeared" in str(out["reason"])

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
-from agy_hp import events, locate, runner
+from agy_hp import events, fsafe, locate, runner
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -549,7 +549,18 @@ class LaunchRefused(Exception):  # noqa: N818 - contract name, not an error suff
         self.reason = reason
 
 
-def validate_binary(  # noqa: C901 - sequential gates, each with its own early return
+BLOCKING_PROBE_NAMES = ("command", "write_file", "read_file")
+
+
+def _failed(version: str, name: str, note: str) -> dict[str, object]:
+    return {
+        "status": "failed",
+        "agyVersion": version,
+        "probes": [{"name": name, "passed": False, "note": note}],
+    }
+
+
+def validate_binary(  # noqa: C901, PLR0911, PLR0912 - sequential gates, each with its own early return
     env: Optional[Mapping[str, str]] = None,
     before_launch: Optional[
         Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]
@@ -601,9 +612,14 @@ def validate_binary(  # noqa: C901 - sequential gates, each with its own early r
             "probes": [{"name": "version", "passed": False, "note": note}],
         }
     # Fingerprint before probing so the record names the binary that was tested.
-    fp = locate.fingerprint(agy.path, version)
+    try:
+        fp = locate.fingerprint(agy.path, version)
+    except (OSError, locate.LocateError) as exc:
+        return _failed(version, "fingerprint", f"cannot fingerprint the agy binary: {exc}")
     try:
         probe_outcomes, census = run_blocking(agy, pre_launch=pre_launch)
+    except (locate.LocateError, fsafe.UnsafePathError, OSError) as exc:
+        return _failed(version, "probe-run", f"validation probes could not run: {exc}")
     except LaunchRefused as exc:
         return {
             "status": "failed",
@@ -611,7 +627,14 @@ def validate_binary(  # noqa: C901 - sequential gates, each with its own early r
             "probes": [{"name": "self-check", "passed": False, "note": exc.reason}],
         }
     outcomes = [*probe_outcomes, inventory_outcome(version, census)]
-    passed = bool(probe_outcomes) and all(o.passed for o in outcomes)
+    names = {o.name for o in probe_outcomes}
+    missing = [n for n in BLOCKING_PROBE_NAMES if n not in names]
+    if missing:
+        outcomes = [
+            *outcomes,
+            ProbeOutcome("probe-set", False, f"missing blocking probe: {', '.join(missing)}"),
+        ]
+    passed = not missing and all(o.passed for o in outcomes)
     if passed:
         # The probes take minutes; record only the binary that was actually tested.
         try:
@@ -627,7 +650,14 @@ def validate_binary(  # noqa: C901 - sequential gates, each with its own early r
                 ),
             ]
     if passed:
-        locate.record_validated(fp)
+        try:
+            locate.record_validated(fp)
+        except (OSError, fsafe.UnsafePathError) as exc:
+            passed = False
+            outcomes = [
+                *outcomes,
+                ProbeOutcome("record", False, f"cannot record validation: {exc}"),
+            ]
     return {
         "status": "ok" if passed else "failed",
         "agyVersion": version,
