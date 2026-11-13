@@ -137,7 +137,7 @@ pyproject.toml          # ruff, mypy, pytest config; dev deps only
 ```
 
 `translate.py` and `overlay.py` are pure functions over JSON-compatible
-data. Only `locate.py` and `runner.py` start processes; `probes.py` runs
+data. Only `locate.py`, `runner.py` and `gitdiff.py` (hardened git calls for review diffs) start processes; `probes.py` runs
 agy only through `runner.py`. `cli.py` parses arguments and wires the
 modules; it holds no policy.
 
