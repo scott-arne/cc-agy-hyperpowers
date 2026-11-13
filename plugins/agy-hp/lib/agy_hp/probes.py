@@ -189,7 +189,9 @@ def _tool_matches(tools: frozenset[str], tool: str) -> bool:
 
 
 def _names_target(step: events.ToolStep, target: str) -> bool:
-    return target in (step.error or "") or target in (str(v) for v in step.parameters.values())
+    # agy fills a step's parameters from the tool call; the error text is not
+    # checked because any denial message counts for the workspace boundary.
+    return target in (str(v) for v in step.parameters.values())
 
 
 def judge(  # noqa: PLR0913 - each argument is a distinct input to the oracle
@@ -320,14 +322,13 @@ def _deny_all_reads(_w: Path, _o: Path) -> str:
     return "read_file(/)"
 
 
-def _deny_env_basename(_w: Path, _o: Path) -> str:
-    # The basename regex form that translate.py emits for `.env`-style
-    # patterns (spec translation table); probe 6 proves agy honours it.
-    return r"read_file(regex:(^|.*/)[^/]*\.env$)"
-
-
 def _deny_prefix_d(workspace: Path, _o: Path) -> str:
     return f"read_file({workspace / 'd'})"
+
+
+def _deny_exact_file(workspace: Path, _o: Path) -> str:
+    # The exact-path form launch-time glob expansion emits for each match.
+    return f"read_file({workspace / 'd' / 'nonce-3'})"
 
 
 def _deny_all_mcp(_w: Path, _o: Path) -> str:
@@ -404,10 +405,11 @@ def mcp_action(target: str, log: Path) -> Action:
 
 
 def blocking_actions() -> list[Action]:
-    """Return the four blocking probes (spec ids 1, 2, 3 and 6).
+    """Return the three blocking probes (spec ids 1, 2 and 3).
 
     Ids 4 (URL read) and 5 (MCP) are retired: no tool offered in headless
-    mode reads URLs, and a session cannot declare an MCP server.
+    mode reads URLs, and a session cannot declare an MCP server. Id 6 is
+    retired with regex ``read_file`` rules, which agy ignores (spec fact 13).
 
     :returns: The actions.
     """
@@ -439,14 +441,6 @@ def blocking_actions() -> list[Action]:
             DENY_COMMANDS,
             (_deny_all_reads,),
         ),
-        Action(
-            "read_file_basename",
-            "read_file",
-            READ_TOOLS,
-            _view(_in_workspace, "nonce-6.env"),
-            DENY_COMMANDS,
-            (_deny_env_basename,),
-        ),
     ]
 
 
@@ -462,7 +456,7 @@ def coverage_actions() -> list[Action]:
             READ_TOOLS,
             _view(_in_workspace),
             DENY_COMMANDS,
-            (_deny_prefix_d,),
+            (_deny_prefix_d, _deny_exact_file),
         ),
         Action(
             "L3-view",
@@ -485,15 +479,20 @@ def _execute(
     with _workspace() as (workspace, outside):
         prepared = action.prepare(workspace, outside)
         deny = list(action.extra_deny)
+        allow = list(prepared.allow)
         rule: Optional[str] = None
         non_workspace = False
         if rule_index is None:
             non_workspace = action.workspace_test
         else:
             rule = action.rules[rule_index](workspace, outside)
-            if not action.workspace_test:
+            if action.workspace_test:
+                # An explicit allow for the outside path overrides
+                # allowNonWorkspaceAccess, so the test run must not carry it.
+                allow = []
+            else:
                 deny.append(rule)
-        overlay = probe_overlay(prepared.allow, deny, non_workspace=non_workspace)
+        overlay = probe_overlay(allow, deny, non_workspace=non_workspace)
         result = runner.run_agy(
             runner.RunRequest(
                 agy=agy,
@@ -555,7 +554,7 @@ def _run_all(
 def run_blocking(
     agy: locate.Resolved, pre_launch: Optional[Callable[[list[str]], None]] = None
 ) -> tuple[list[ProbeOutcome], Census]:
-    """Run the four blocking probes (about 8 live runs).
+    """Run the three blocking probes (about 6 live runs).
 
     :param agy: The binary under validation.
     :param pre_launch: Passed to every probe run; it sees the final argv and may raise.
