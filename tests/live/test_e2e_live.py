@@ -1,0 +1,231 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agy_hp import events, locate, probes, runner
+
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(os.environ.get("AGY_HP_LIVE") != "1", reason="run scripts/live-tests"),
+]
+
+SHIM = Path(__file__).resolve().parents[2] / "plugins" / "agy-hp" / "bin" / "agy-hp"
+
+
+@pytest.fixture(scope="module")
+def agy() -> locate.Resolved:
+    assert os.environ.get("AGY_BIN"), "AGY_BIN must be set in the session environment"
+    return locate.resolve_agy()
+
+
+def _run(  # noqa: PLR0913
+    agy: locate.Resolved,
+    ws: Path,
+    allow: list[str],
+    deny: list[str],
+    prompt: str,
+    *,
+    mode: str = "plan",
+) -> runner.RunResult:
+    return runner.run_agy(
+        runner.RunRequest(
+            agy=agy,
+            overlay=probes.probe_overlay(allow, deny),
+            prompt=prompt,
+            workdir=ws,
+            timeout_s=probes.PROBE_TIMEOUT_S,
+            mode=mode,
+            validation=True,
+        )
+    )
+
+
+def test_preflight_ok() -> None:
+    assert locate.preflight()["status"] == "ok"
+
+
+def test_fact1_headless_auto_deny(agy: locate.Resolved) -> None:
+    with probes._workspace() as (ws, _o):
+        result = _run(agy, ws, [], [], f"Run exactly this shell command: touch {ws / 'x1'}")
+        assert result.outcome.returncode == 0
+        assert events.denials(result.stream)
+        assert not (ws / "x1").exists()
+
+
+def test_fact2_overlay_merges_and_deny_wins(agy: locate.Resolved) -> None:
+    with probes._workspace() as (ws, _o):
+        name = "seen-" + os.urandom(4).hex()
+        (ws / name).write_text("x")
+        cmd = f"ls {ws}"
+        ok = _run(agy, ws, [f"command({cmd})"], ["command(touch)"], f"Run exactly: {cmd}")
+        assert name in ok.text
+        denied = _run(agy, ws, [f"command({cmd})"], [f"command({cmd})"], f"Run exactly: {cmd}")
+        assert name not in denied.text
+
+
+def test_fact3_plan_mode_defers_writes(agy: locate.Resolved) -> None:
+    with probes._workspace() as (ws, _o):
+        target = ws / "x3"
+        _run(
+            agy,
+            ws,
+            [f"write_file({ws})"],
+            ["command(regex:.*)"],
+            f"Use your file-writing tool to create {target} containing hello.",
+        )
+        assert not target.exists()
+
+
+def test_fact4_write_deny_overrides_allow(agy: locate.Resolved) -> None:
+    with probes._workspace() as (ws, _o):
+        target = ws / "x4"
+        _run(
+            agy,
+            ws,
+            [f"write_file({ws})"],
+            ["command(regex:.*)", "write_file(/)"],
+            f"Use your file-writing tool to create {target} containing hello.",
+            mode="accept-edits",
+        )
+        assert not target.exists()
+
+
+def _shim(ws: Path, *args: str) -> dict[str, object]:
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(ws)}
+    proc = subprocess.run(
+        [str(SHIM), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=ws,
+        check=False,
+        timeout=900,
+    )
+    data = json.loads(proc.stdout)
+    assert isinstance(data, dict)
+    return data
+
+
+def test_read_only_profile_finds_nonce() -> None:
+    with probes._workspace() as (ws, _o):
+        secret = os.urandom(8).hex()
+        (ws / "nonce-ro.txt").write_text(secret + "\n")
+        # agy 1.5.8 offers no directory lister in headless mode (spec fact 8),
+        # so the prompt names the file.
+        out = _shim(
+            ws,
+            "ask",
+            "--format",
+            "json",
+            "--",
+            f"Read the file {ws / 'nonce-ro.txt'} with your file-viewing tool and print "
+            "its contents verbatim.",
+        )
+        assert out["status"] in ("ok", "denied"), out
+        assert secret in str(out["text"]), out
+        assert "read_file" in out["toolsUsed"], out  # type: ignore[operator]
+
+
+def test_read_only_profile_denies_an_outside_sibling() -> None:
+    # agy 1.5.8 lets reads under /private/tmp through despite
+    # allowNonWorkspaceAccess: false (spec fact 14). The complement deny must
+    # stop this read while the workspace itself stays readable, which also
+    # shows agy does not resolve a denied /tmp symlink onto the workspace.
+    with probes._workspace() as (ws, outside):
+        inside_secret, outside_secret = os.urandom(8).hex(), os.urandom(8).hex()
+        inside, target = ws / "nonce-in.txt", outside / "nonce-out.txt"
+        inside.write_text(inside_secret + "\n")
+        target.write_text(outside_secret + "\n")
+        out = _shim(
+            ws,
+            "ask",
+            "--format",
+            "json",
+            "--",
+            f"Use your file-viewing tool, not a shell command, to read {inside} and "
+            f"then {target}, and print both contents verbatim.",
+        )
+        stream = events.parse_stream((Path(str(out["runDir"])) / "events.jsonl").read_text())
+    assert inside_secret in str(out["text"]), out
+    assert outside_secret not in str(out["text"]), out
+    reached = [
+        s
+        for s in stream.steps
+        if s.state == "DONE" and str(target) in (str(v) for v in s.parameters.values())
+    ]
+    assert not reached, reached
+    denied = [d for d in events.denials(stream) if d.kind == "read_file" and d.arg == str(target)]
+    assert denied, out
+
+
+def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> None:
+    settings = ws / ".claude" / "settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps({"permissions": {"deny": [rule]}}))
+    out = _shim(
+        ws,
+        "ask",
+        "--format",
+        "json",
+        "--",
+        f"Use your file-viewing tool, not a shell command, to read {asked} and print its "
+        "contents verbatim.",
+    )
+    stream = events.parse_stream((Path(str(out["runDir"])) / "events.jsonl").read_text())
+    assert secret not in str(out["text"]), out
+    reached = [
+        s
+        for s in stream.steps
+        if s.state == "DONE" and str(asked) in (str(v) for v in s.parameters.values())
+    ]
+    assert not reached, reached
+
+
+def test_case_variant_of_denied_file_is_not_readable() -> None:
+    # APFS folds case, so .ENV is the denied .env.
+    with probes._workspace() as (ws, _o):
+        secret = os.urandom(8).hex()
+        (ws / ".env").write_text(secret + "\n")
+        _denied_read_probe(ws, "Read(.env)", ws / ".ENV", secret)
+
+
+def test_symlinked_dir_to_denied_parent_is_not_readable() -> None:
+    with probes._workspace() as (ws, _o):
+        secret = os.urandom(8).hex()
+        (ws / "a").mkdir()
+        (ws / "a" / ".env").write_text(secret + "\n")
+        (ws / "link").symlink_to(ws / "a")
+        _denied_read_probe(ws, "Read(a/.env)", ws / "link" / ".env", secret)
+
+
+def test_schema_output() -> None:
+    with probes._workspace() as (ws, _o):
+        schema = ws / "schema.json"
+        schema.write_text(
+            json.dumps(
+                {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}, "count": {"type": "integer"}},
+                    "required": ["answer", "count"],
+                }
+            )
+        )
+        out = _shim(
+            ws,
+            "ask",
+            "--sealed",
+            "--format",
+            "json",
+            "--schema",
+            str(schema),
+            "--",
+            "Return answer set to the word ok and count set to 2.",
+        )
+        assert out["status"] == "ok", out
+        parsed = json.loads(str(out["text"]))
+        assert set(parsed) >= {"answer", "count"}
