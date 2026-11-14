@@ -128,19 +128,24 @@ timeout, and has no way to select the agy binary.
   which leaves every file outside the workspace that no Claude rule denies
   within reach of agy's reads.
 
-## Measured agy behaviour (agy 1.5.7 and 1.5.8, spikes of 2026-11-12 and 2026-11-13)
+## Measured agy behaviour (agy 1.5.7, 1.5.8 and 1.5.9, spikes of 2026-11-12, 2026-11-13 and 2026-11-14)
 
 1. Headless `-p` with `toolPermission: request-review`: a tool outside the
    allow list is auto-denied, the process exits **0**, and the final text
    says the tool "required the \"command\" permission that headless mode
-   cannot prompt for, so it was auto-denied". It does not hang.
+   cannot prompt for, so it was auto-denied". It does not hang. On 1.5.9
+   the blocked step still ends in ERROR and the action does not happen, but
+   the step error now reads `permission check failed for command "<cmd>":
+   user denied permission to run command:` followed by the command (for
+   file tools, `user denied permission for write_file(<path>)`).
 2. `--settings` merges with `settings.json`: an overlay deny leaves
    base-allowed commands working, and an overlay deny overrides a base
    allow.
 3. `--mode plan` deferred a requested write to a base-allowed path instead
    of performing it, writing a plan artifact under
    `~/.gemini/antigravity-cli/brain/`. It is behavioural, not a hard
-   guarantee.
+   guarantee. On 1.5.9 plan mode performed an allowed write, so the
+   write-deny rule (fact 4) is the guarantee.
 4. Overlay `{"toolPermission":"request-review","permissions":{"deny":["write_file(/)"]}}`
    blocks a write to a base-allowed path.
 5. Inside Claude's Bash sandbox agy cannot reach Google auth endpoints and
@@ -179,7 +184,8 @@ timeout, and has no way to select the agy binary.
     of eleven candidate keys for disabling web search, subagents or image
     generation exists.
 11. agy auto-updates: the binary moved from 1.5.7 to 1.5.8 between
-    2026-11-12 and 2026-11-13 without user action.
+    2026-11-12 and 2026-11-13 without user action. It moved again, to 1.5.9, by
+    2026-11-14.
 12. agy warns that `--mode plan` has no effect while slash-command
     expansion is disabled.
 13. agy 1.5.8 ignores `read_file(regex:...)` deny rules: with

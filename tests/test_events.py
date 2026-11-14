@@ -78,3 +78,54 @@ def test_first_init_and_last_result_win() -> None:
     )
     assert stream.init_tools == frozenset({"a"})
     assert stream.result_text == "two"
+
+
+_TAIL = (
+    "\nDo not attempt to circumvent this denial by rephrasing the command, using alternative"
+    " tools/scripts (e.g. python, sh, curl), or accessing the same target resource."
+    " Proceed without performing this action."
+)
+
+
+def _command_message(cmd: str) -> str:
+    head = f'permission check failed for command "{cmd}": '
+    return f"{head}user denied permission to run command:\n{cmd}{_TAIL}"
+
+
+def _soft_denials(tool: str, params: dict[str, object], message: str) -> list[tuple[str, str, str]]:
+    stream = events.parse_stream(ev_step(1, tool, "ERROR", params, message))
+    return [(d.kind, d.arg, d.target) for d in events.denials(stream)]
+
+
+def test_soft_deny_command_wording_of_1_5_9() -> None:
+    cmd = "touch /ws/x1"
+    message = _command_message(cmd)
+    assert _soft_denials("run_command", {"CommandLine": cmd}, message) == [
+        ("command", cmd, f"command({cmd})")
+    ]
+
+
+def test_soft_deny_command_keeps_quotes_and_parentheses() -> None:
+    cmd = 'echo "a (b)" > /ws/c'
+    message = _command_message(cmd)
+    assert _soft_denials("run_command", {"CommandLine": cmd}, message) == [
+        ("command", cmd, f"command({cmd})")
+    ]
+
+
+def test_soft_deny_command_with_mismatched_echo_is_not_trusted() -> None:
+    message = (
+        'permission check failed for command "a": user denied permission to run command:\nb' + _TAIL
+    )
+    [(kind, arg, _t)] = _soft_denials("run_command", {"CommandLine": "z"}, message)
+    assert (kind, arg) == ("", "z")
+
+
+def test_soft_deny_file_tool_wording_of_1_5_9() -> None:
+    for tool in ("write_file", "read_file"):
+        path = "/ws/w.txt"
+        message = (
+            f'permission check failed for {tool} "{path}": '
+            f"user denied permission for {tool}({path}){_TAIL}"
+        )
+        assert _soft_denials(tool, {"Path": path}, message) == [(tool, path, f"{tool}({path})")]

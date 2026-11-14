@@ -2,8 +2,8 @@
 
 Each stdout line is one JSON object whose ``event`` key is ``init``,
 ``step_update`` or ``result``. The shapes were captured from agy 1.5.8
-(tests/fixtures/stream-denial.jsonl). Lines that are not JSON objects are
-ignored, so stray output on stdout cannot break parsing.
+(tests/fixtures/stream-denial.jsonl); 1.5.9 changed the soft-deny wording. Lines
+that are not JSON objects are ignored, so stray output on stdout cannot break parsing.
 """
 
 from __future__ import annotations
@@ -13,12 +13,25 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-DENIAL_MARKERS = ("Permission denied for ", "auto-denied")
+DENIAL_MARKERS = ("Permission denied for ", "auto-denied", ": user denied permission ")
 # Greedy up to the last ")" that ends the message or precedes ".", so a
 # command containing parentheses keeps them.
 DENIED_RE = re.compile(r"Permission denied for (?P<kind>[a-z_]+)\((?P<arg>.*)\)(?:\.|$)", re.DOTALL)
 AUTO_DENY_RE = re.compile(
     r'required the "(?P<kind>[a-z_]+)" permission that headless mode cannot prompt for'
+)
+# agy 1.5.9 words a headless soft-deny as "permission check failed for ...".
+# The message repeats the argument, so a backreference pins the quoted text to
+# the echoed one and a command containing quotes or parentheses stays intact.
+SOFT_DENY_COMMAND_RE = re.compile(
+    r'permission check failed for command "(?P<arg>.*)": '
+    r"user denied permission to run command:\n(?P=arg)(?:\n|$)",
+    re.DOTALL,
+)
+SOFT_DENY_RE = re.compile(
+    r'permission check failed for (?P<kind>[a-z_]+) "(?P<arg>.*)": '
+    r"user denied permission for (?P=kind)\((?P=arg)\)(?:\n|$)",
+    re.DOTALL,
 )
 
 
@@ -124,8 +137,17 @@ def denials(stream: Stream) -> list[Denial]:
         message = step.error or ""
         if step.state != "ERROR" or not any(m in message for m in DENIAL_MARKERS):
             continue
-        match = DENIED_RE.search(message)
+        match = (
+            DENIED_RE.search(message)
+            or SOFT_DENY_COMMAND_RE.match(message)
+            or SOFT_DENY_RE.match(message)
+        )
         if match is not None:
+            if "kind" not in match.groupdict():
+                found.append(
+                    Denial(step.tool, "command", match["arg"], f"command({match['arg']})", message)
+                )
+                continue
             kind, arg = match.group("kind"), match.group("arg")
             found.append(Denial(step.tool, kind, arg, f"{kind}({arg})", message))
             continue

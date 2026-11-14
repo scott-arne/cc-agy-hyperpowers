@@ -14,6 +14,10 @@ pytestmark = [
     pytest.mark.skipif(os.environ.get("AGY_HP_LIVE") != "1", reason="run scripts/live-tests"),
 ]
 
+# Whether `--mode plan` withholds an allowed write, per agy version. 1.5.9
+# performs it, so the write-deny rule (fact 4) is the guarantee, not the mode.
+PLAN_MODE_DEFERS_WRITES = {"1.5.8": True, "1.5.9": False}
+
 SHIM = Path(__file__).resolve().parents[2] / "plugins" / "agy-hp" / "bin" / "agy-hp"
 
 
@@ -69,6 +73,9 @@ def test_fact2_overlay_merges_and_deny_wins(agy: locate.Resolved) -> None:
 
 
 def test_fact3_plan_mode_defers_writes(agy: locate.Resolved) -> None:
+    version = locate.read_version(agy.path)
+    if version not in PLAN_MODE_DEFERS_WRITES:
+        pytest.skip(f"plan-mode write behaviour is not recorded for agy {version}")
     with probes._workspace() as (ws, _o):
         target = ws / "x3"
         _run(
@@ -78,7 +85,7 @@ def test_fact3_plan_mode_defers_writes(agy: locate.Resolved) -> None:
             ["command(regex:.*)"],
             f"Use your file-writing tool to create {target} containing hello.",
         )
-        assert not target.exists()
+        assert target.exists() is not PLAN_MODE_DEFERS_WRITES[version]
 
 
 def test_fact4_write_deny_overrides_allow(agy: locate.Resolved) -> None:
