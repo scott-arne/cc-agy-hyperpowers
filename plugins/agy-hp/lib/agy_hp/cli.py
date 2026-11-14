@@ -1,0 +1,374 @@
+"""Command-line entry point. It wires the modules together and holds no policy."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, NoReturn, Optional
+
+from agy_hp import (
+    claude_rules,
+    contract,
+    expand,
+    fsafe,
+    gitdiff,
+    guards,
+    locate,
+    overlay,
+    probes,
+    runner,
+    translate,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+REVIEW_PROMPT = (
+    "Review the following diff for correctness, edge cases, security issues and style. "
+    "Report concrete findings with file paths and line numbers."
+)
+# Built rather than written literally so this file's own Markdown fence stays intact.
+FENCE = "`" * 3
+
+
+class UsageError(Exception):
+    """Bad command-line arguments."""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise UsageError(message)
+
+
+def _parser() -> _Parser:
+    parser = _Parser(prog="agy-hp", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    for name in ("preflight", "validate"):
+        sp = sub.add_parser(name, allow_abbrev=False)
+        sp.add_argument("--format", choices=("text", "json"), default="json")
+    for name, default in (("ask", "read-only"), ("review", "sealed"), ("overlay", "read-only")):
+        sp = sub.add_parser(name, allow_abbrev=False)
+        profile = sp.add_mutually_exclusive_group()
+        profile.add_argument("--profile", choices=overlay.PROFILES, default=default)
+        profile.add_argument("--sealed", dest="profile", action="store_const", const="sealed")
+        if name == "overlay":
+            continue
+        sp.add_argument("--model")
+        sp.add_argument("--effort")
+        sp.add_argument("--timeout", type=int, default=600)
+        sp.add_argument("--schema")
+        sp.add_argument("--format", choices=("text", "json"), default="text")
+        if name == "ask":
+            sp.add_argument("--input", action="append", default=[])
+            sp.add_argument("--prompt-file")
+            sp.add_argument("text", nargs="*")
+        else:
+            sp.add_argument("--base")
+            sp.add_argument("--focus")
+    return parser
+
+
+def _project_root() -> Path:
+    start = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd())
+    return gitdiff.repo_root(start) or start.resolve()
+
+
+def _launch_check(
+    root: Path,
+) -> Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]:
+    def check(agy: locate.Resolved, argv: Optional[Sequence[str]]) -> Optional[str]:
+        try:
+            guards.check_launch(claude_rules.load_rules(root), agy, argv)
+        except claude_rules.SettingsError as exc:
+            return f"Claude settings cannot be read: {exc}"
+        except guards.Blocked as exc:
+            return exc.reason
+        return None
+
+    return check
+
+
+def _emit(result: contract.Result, as_json: bool, full_text: Optional[str] = None) -> int:
+    if as_json:
+        print(json.dumps(contract.to_json(result)))
+    elif result.status in ("ok", "denied"):
+        text = full_text or ""
+        sys.stdout.write(text if not text or text.endswith("\n") else text + "\n")
+        print(f"[agy-hp] status={result.status} profile={result.profile} run={result.run_dir}")
+    else:
+        print(f"[agy-hp] status={result.status}: {result.reason}", file=sys.stderr)
+    return result.exit_code
+
+
+def _fail(result: contract.Result, status: str, reason: str, as_json: bool) -> int:
+    result.status = status
+    result.reason = reason
+    return _emit(result, as_json)
+
+
+def _check_values(args: argparse.Namespace) -> None:
+    for flag in ("model", "effort"):
+        value = getattr(args, flag)
+        if value is not None and (not value or value.startswith("-")):
+            msg = f"--{flag} needs a value that does not start with '-'"
+            raise UsageError(msg)
+    if not 1 <= args.timeout <= runner.MAX_TIMEOUT_S:
+        msg = f"--timeout must be between 1 and {runner.MAX_TIMEOUT_S} seconds"
+        raise UsageError(msg)
+
+
+def _ask_prompt(args: argparse.Namespace, patterns: Optional[list[str]]) -> str:
+    if bool(args.prompt_file) == bool(args.text):
+        msg = "give exactly one of --prompt-file FILE or -- TEXT"
+        raise UsageError(msg)
+    if args.prompt_file:
+        base = guards.open_checked(args.prompt_file, patterns).decode("utf-8", "replace")
+    else:
+        base = " ".join(args.text)
+    parts = [base]
+    for path in args.input:
+        content = guards.open_checked(path, patterns).decode("utf-8", "replace")
+        parts.append(f"### {path}\n{content}")
+    return "\n\n".join(parts)
+
+
+def _review_prompt(
+    args: argparse.Namespace, root: Path, patterns: Optional[list[str]]
+) -> tuple[str, tuple[str, ...]]:
+    diff = gitdiff.build_review_diff(root, args.base, patterns)
+    focus = f"Focus: {args.focus}\n\n" if args.focus else ""
+    prompt = f"{REVIEW_PROMPT}\n\n{focus}Diff:\n{FENCE}diff\n{diff.text}\n{FENCE}\n"
+    oversize = runner.prompt_size_error(prompt)
+    if oversize is not None:
+        msg = f"{oversize}; try a closer --base"
+        raise UsageError(msg)
+    return prompt, diff.excluded
+
+
+def _publish_run_dir(result: contract.Result, run_dir: Path) -> None:
+    result.run_dir = str(run_dir)
+    result.result_path = str(run_dir / "result.md")
+
+
+def _expand_reads(
+    translated: translate.Translated, root: Path, patterns: Optional[list[str]]
+) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+    # Only the read-only profile calls this. With read_file(/) already denied
+    # (bare Read or a fail-closed rule) there is nothing left to deny.
+    # Otherwise the workspace complement is listed even without an expansion
+    # glob, because agy's own workspace boundary has gaps (spec fact 14).
+    if translate.READ_ALL in translated.deny:
+        return (), []
+    found = expand.launch_denies(root, translated.expand, patterns or ())
+    return found.deny_paths, [{"category": c, "rule": r} for c, r in found.restricted]
+
+
+def _execute(
+    args: argparse.Namespace, result: contract.Result
+) -> tuple[runner.RunResult, Optional[bytes]]:
+    schema: Optional[bytes] = None
+    _check_values(args)
+    root, home = _project_root(), Path.home()
+    rules = claude_rules.load_rules(root)
+    agy = locate.resolve_agy()
+    result.agy_path = agy.path
+    guards.check_launch(rules, agy)
+    patterns = guards.read_patterns(rules, project_root=root, home=home)
+    restricted: list[dict[str, str]] = []
+    if args.command == "ask":
+        prompt = _ask_prompt(args, patterns)
+    else:
+        prompt, excluded = _review_prompt(args, root, patterns)
+        restricted += [{"category": "diff", "rule": p} for p in excluded]
+    if args.schema:
+        schema = guards.open_checked(args.schema, patterns)
+    translated = translate.translate(rules, project_root=root, home=home)
+    expanded: tuple[str, ...] = ()
+    if args.profile == "read-only":
+        restricted += [{"category": c, "rule": r} for c, r in translated.restricted]
+        expanded, walk_restricted = _expand_reads(translated, root, patterns)
+        restricted += walk_restricted
+    result.restricted = restricted
+    request = runner.RunRequest(
+        agy=agy,
+        overlay=overlay.build_overlay(args.profile, translated, expanded),
+        prompt=prompt,
+        workdir=root,
+        timeout_s=args.timeout,
+        model=args.model,
+        effort=args.effort,
+        schema=schema,
+        pre_launch=lambda argv: guards.check_launch(rules, agy, argv),
+        on_run_dir=lambda run_dir: _publish_run_dir(result, run_dir),
+    )
+    return runner.run_agy(request), schema
+
+
+_HANDLED = (
+    UsageError,
+    locate.LocateError,
+    runner.RunRefused,
+    gitdiff.DiffError,
+    claude_rules.SettingsError,
+    guards.Blocked,
+    guards.ReadRaced,
+    fsafe.UnsafePathError,
+    OSError,
+)
+
+
+def _error_outcome(exc: Exception) -> tuple[str, str]:
+    """Map a pre-run failure to a contract status and reason."""
+    if isinstance(exc, UsageError):
+        return "usage-error", str(exc)
+    if isinstance(exc, (locate.LocateError, runner.RunRefused, gitdiff.DiffError)):
+        return exc.status, exc.reason
+    if isinstance(exc, claude_rules.SettingsError):
+        return "blocked-by-claude", f"Claude settings cannot be read: {exc}"
+    if isinstance(exc, guards.Blocked):
+        return "blocked-by-claude", exc.reason
+    if isinstance(exc, FileNotFoundError):
+        return "usage-error", str(exc)
+    return "error", str(exc)
+
+
+def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Result) -> int:
+    result.profile, result.model = args.profile, args.model
+    try:
+        run, schema = _execute(args, result)
+    except _HANDLED as exc:
+        status, reason = _error_outcome(exc)
+        return _fail(result, status, reason, as_json)
+    classified = runner.classify(run, schema=schema is not None, timeout_s=args.timeout)
+    result.status = classified.status
+    result.reason = classified.reason
+    result.agy_version = run.version
+    result.denials = classified.denials
+    result.tools_used = classified.tools_used
+    result.run_dir = str(run.run_dir)
+    result.result_path = str(run.run_dir / "result.md")
+    result.text = contract.inline_text(classified.text)
+    result.signal_received = classified.signal_received
+    try:
+        runner.write_result_json(run.run_dir, contract.to_json(result))
+    except (OSError, fsafe.UnsafePathError) as exc:
+        result.status, result.text = "error", None
+        result.reason = f"cannot write result.json: {exc}"
+        return _emit(result, as_json)
+    return _emit(result, as_json, classified.text)
+
+
+def _overlay(args: argparse.Namespace) -> int:
+    root = _project_root()
+    try:
+        rules = claude_rules.load_rules(root)
+    except claude_rules.SettingsError as exc:
+        failed = contract.Result("error", profile=args.profile)
+        return _fail(failed, "blocked-by-claude", f"Claude settings cannot be read: {exc}", True)
+    home = Path.home()
+    translated = translate.translate(rules, project_root=root, home=home)
+    expanded: tuple[str, ...] = ()
+    walk_restricted: list[dict[str, str]] = []
+    if args.profile == "read-only":
+        patterns = guards.read_patterns(rules, project_root=root, home=home)
+        expanded, walk_restricted = _expand_reads(translated, root, patterns)
+    ovl = overlay.build_overlay(args.profile, translated, expanded)
+    try:
+        agy = locate.resolve_agy()
+    except locate.LocateError:
+        agy = locate.Resolved("agy", "PATH")
+    preview = runner.RunRequest(agy=agy, overlay=ovl, prompt="<prompt>", workdir=root)
+    print(
+        json.dumps(
+            {
+                "profile": args.profile,
+                "overlay": ovl,
+                "argv": runner.build_argv(preview, Path("<run dir>")),
+                "restricted": [
+                    *({"category": c, "rule": r} for c, r in translated.restricted),
+                    *walk_restricted,
+                ],
+            }
+        )
+    )
+    return 0
+
+
+class _Signalled(BaseException):
+    """SIGINT or SIGTERM outside agy's wait.
+
+    A ``BaseException`` so no ``except Exception`` on the way up swallows it.
+    The runner installs its own handlers while agy runs and restores these after.
+    """
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _raise_signalled(signum: int, _frame: object) -> None:
+    raise _Signalled(signum)
+
+
+def main(argv: Sequence[str]) -> int:
+    """Run one agy-hp command.
+
+    :param argv: Arguments after the program name.
+    :returns: The process exit code.
+    """
+    os.umask(0o077)
+    # preflight and validate always print JSON, even for their own usage errors.
+    as_json = contract.wants_json(argv) or (bool(argv) and argv[0] in ("preflight", "validate"))
+    state = contract.Result("error")
+    previous = {s: signal.signal(s, _raise_signalled) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        return _dispatch(argv, as_json, state)
+    except _Signalled as sig:
+        # Finish reporting; a second signal must not cut it short.
+        for s in previous:
+            signal.signal(s, signal.SIG_IGN)
+        state.status, state.signal_received, state.text = "interrupted", sig.signum, None
+        state.reason = f"the wrapper received signal {sig.signum}"
+        if state.run_dir is not None:
+            # The JSON line below still reports the interruption.
+            with contextlib.suppress(OSError, fsafe.UnsafePathError):
+                runner.write_result_json(Path(state.run_dir), contract.to_json(state))
+        return _emit(state, as_json)
+    except Exception as exc:  # noqa: BLE001 - the JSON contract must hold on every path.
+        state.status, state.text = "error", None
+        state.reason = f"internal error: {type(exc).__name__}: {exc}"
+        return _emit(state, as_json)
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+
+def _dispatch(argv: Sequence[str], as_json: bool, state: contract.Result) -> int:
+    if sys.version_info < (3, 9):  # noqa: UP036 - the shim runs whatever python3 is on PATH
+        return _emit(
+            contract.Result("not-ready", reason="agy-hp needs Python 3.9 or newer"), as_json
+        )
+    # Housekeeping only: a concurrent agy-hp run can prune the same
+    # directory, and that race must never block this run.
+    with contextlib.suppress(OSError, fsafe.UnsafePathError):
+        runner.prune_runs()
+    try:
+        args = _parser().parse_args(list(argv))
+    except UsageError as exc:
+        return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
+    if args.command == "preflight":
+        check = _launch_check(_project_root())
+        print(json.dumps(locate.preflight(before_launch=lambda agy: check(agy, None))))
+        return 0
+    if args.command == "validate":
+        out = probes.validate_binary(before_launch=_launch_check(_project_root()))
+        print(json.dumps(out))
+        return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
+    if args.command == "overlay":
+        return _overlay(args)
+    return _run_command(args, as_json, state)

@@ -1,0 +1,593 @@
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+from typing import Optional, cast
+
+import pytest
+
+from agy_hp import cli, events, expand, fsafe, guards, locate, runner
+from conftest import DENY_MESSAGE, ev_init, ev_result, ev_step
+
+SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
+KEYS = {
+    "status",
+    "exitCode",
+    "reason",
+    "profile",
+    "model",
+    "agyPath",
+    "agyVersion",
+    "denials",
+    "toolsUsed",
+    "restricted",
+    "runDir",
+    "resultPath",
+    "text",
+}
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj))
+    return proj
+
+
+def run(*args: str, cwd: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(SHIM), *args], capture_output=True, text=True, cwd=cwd, check=False)
+
+
+def run_json(*args: str) -> tuple[int, dict[str, object]]:
+    proc = run(*args)
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def recorded(tmp_path: Path) -> dict[str, object]:
+    data = json.loads((tmp_path / "record.json").read_text())
+    assert isinstance(data, dict)
+    return data
+
+
+def settings(project: Path, data: object) -> None:
+    path = project / ".claude" / "settings.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_preflight() -> None:
+    code, out = run_json("preflight")
+    assert code == 0
+    assert out["status"] == "ok"
+    assert out["shimPath"] == str(SHIM.resolve())
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_ask_ok_json(tmp_path: Path) -> None:
+    code, out = run_json("ask", "--format", "json", "--", "hello")
+    assert code == 0
+    assert set(out) == KEYS
+    assert out["status"] == "ok"
+    assert out["profile"] == "read-only"
+    assert out["text"] == "fake answer"
+    assert out["toolsUsed"] == []
+    run_dir = Path(str(out["runDir"]))
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "ok"
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    assert argv[:2] == ["-p", "hello"]
+    assert "--dangerously-skip-permissions" not in argv
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_text_format_footer() -> None:
+    proc = run("ask", "--", "hello")
+    assert proc.returncode == 0
+    lines = proc.stdout.splitlines()
+    assert lines[0] == "fake answer"
+    assert lines[1].startswith("[agy-hp] status=ok profile=read-only run=")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_prompt_text_never_selects_json() -> None:
+    proc = run("ask", "--", "please --format json")
+    assert proc.stdout.startswith("fake answer")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_usage_error_is_json() -> None:
+    code, out = run_json("ask", "--format", "json", "--bogus")
+    assert code == 2
+    assert set(out) == KEYS
+    assert out["status"] == "usage-error"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["ask", "--format", "json", "--dangerously-skip-permissions", "--", "hi"],
+        ["ask", "--format", "json", "--model=-x", "--", "hi"],
+        ["ask", "--format", "json", "--timeout", "0", "--", "hi"],
+        ["ask", "--format", "json"],
+        ["ask", "--format", "json", "--prompt-file", "p.md", "--", "hi"],
+        ["ask", "--format", "json", "--profile", "read-only", "--sealed", "--", "hi"],
+    ],
+)
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_rejected_arguments(args: list[str]) -> None:
+    code, out = run_json(*args)
+    assert (code, out["status"]) == (2, "usage-error")
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_sealed_alias_and_inputs(project: Path, tmp_path: Path) -> None:
+    note = project / "note.txt"
+    note.write_text("NOTE-BODY")
+    for extra in ([], ["--sealed"]):
+        code, out = run_json("ask", *extra, "--format", "json", "--input", str(note), "--", "hi")
+        assert code == 0
+        argv = recorded(tmp_path)["argv"]
+        assert isinstance(argv, list)
+        assert f"### {note}\nNOTE-BODY" in argv[1]
+        overlay = json.loads(argv[argv.index("--settings") + 1])
+        sealed = "read_file(/)" in overlay["permissions"]["deny"]
+        assert sealed is bool(extra)
+        assert out["profile"] == ("sealed" if extra else "read-only")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_overlay_subcommand() -> None:
+    code, out = run_json("overlay", "--sealed")
+    assert code == 0
+    assert out["profile"] == "sealed"
+    assert "read_url(regex:.*)" in out["overlay"]["permissions"]["deny"]  # type: ignore[index]
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_read_only_expands_read_globs(project: Path, tmp_path: Path) -> None:
+    (project / "a").mkdir()
+    for rel in (".env", "a/.env", "a/keep.txt"):
+        (project / rel).write_text("x")
+    settings(project, {"permissions": {"deny": ["Read(.env)"]}})
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (0, "ok")
+    assert out["restricted"] == []
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+    root = project.resolve()
+    assert f"read_file({root / '.env'})" in deny
+    assert f"read_file({root / 'a' / '.env'})" in deny
+    assert not any("keep.txt" in rule for rule in deny)
+    _, preview = run_json("overlay")
+    # Complement entries track the parent directory, which the run itself
+    # changes (record.json), so only the other rules must match exactly.
+    preview_deny = preview["overlay"]["permissions"]["deny"]  # type: ignore[index]
+    assert _not_complement(deny, root) == _not_complement(preview_deny, root)
+
+
+def _not_complement(deny: list[str], root: Path) -> list[str]:
+    inside = f"read_file({root}/"
+    return [r for r in deny if not r.startswith("read_file(/") or r.startswith(inside)]
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_read_only_denies_the_workspace_complement(project: Path, tmp_path: Path) -> None:
+    (tmp_path / "sibling.txt").write_text("x")
+    root = project.resolve()
+    code, out = run_json("overlay")
+    assert code == 0
+    deny = out["overlay"]["permissions"]["deny"]  # type: ignore[index]
+    assert f"read_file({root.parent / 'sibling.txt'})" in deny
+    assert f"read_file({root})" not in deny
+    assert out["restricted"] == []
+    _, sealed = run_json("overlay", "--sealed")
+    sealed_deny = sealed["overlay"]["permissions"]["deny"]  # type: ignore[index]
+    assert not any("sibling.txt" in r for r in sealed_deny)
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_sealed_and_bare_read_do_not_walk(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def no_walk(*_args: object, **_kwargs: object) -> expand.Expansion:
+        msg = "expansion must not run"
+        raise AssertionError(msg)
+
+    for name in ("expand", "complement", "launch_denies"):
+        monkeypatch.setattr(expand, name, no_walk)
+    settings(project, {"permissions": {"deny": ["Read(.env)"]}})
+    assert cli.main(["overlay", "--sealed"]) == 0
+    settings(project, {"permissions": {"deny": ["Read(.env)", "Read"]}})
+    assert cli.main(["overlay"]) == 0
+    capsys.readouterr()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_prompt_file_blocked_by_read_rule(project: Path, tmp_path: Path) -> None:
+    secret = project / "secret.md"
+    secret.write_text("s")
+    settings(project, {"permissions": {"deny": ["Read(./secret.md)"]}})
+    code, out = run_json("ask", "--format", "json", "--prompt-file", str(secret))
+    assert (code, out["status"]) == (6, "blocked-by-claude")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_malformed_settings_block(project: Path) -> None:
+    settings(project, "not json")
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (6, "blocked-by-claude")
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_self_check_blocks_without_starting_agy(project: Path, tmp_path: Path) -> None:
+    settings(project, {"permissions": {"deny": ["Bash(agy:*)"]}})
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (6, "blocked-by-claude")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_schema_snapshot(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "json")
+    schema = project / "s.json"
+    schema.write_text('{"type": "object"}')
+    code, out = run_json("ask", "--sealed", "--format", "json", "--schema", str(schema), "--", "hi")
+    assert (code, out["status"]) == (0, "ok")
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    snap = argv[argv.index("--json-schema") + 1]
+    assert snap == str(Path(str(out["runDir"])) / "schema.json")
+    assert snap != str(schema)
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "code"),
+    [
+        ("denied", "denied", 0),
+        ("autodeny", "denied", 0),
+        ("toolerror", "ok", 0),
+        ("noise", "ok", 0),
+        ("auth", "not-ready", 3),
+        ("empty", "error", 5),
+        ("noresult", "error", 5),
+    ],
+)
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    status: str,
+    code: int,
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", mode)
+    got_code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (got_code, out["status"]) == (code, status)
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_tools_used_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "tools")
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (0, "ok")
+    assert out["toolsUsed"] == ["read_file", "search_web"]
+    run_dir = Path(str(out["runDir"]))
+    assert json.loads((run_dir / "result.json").read_text())["toolsUsed"] == [
+        "read_file",
+        "search_web",
+    ]
+    assert (run_dir / "events.jsonl").is_file()
+    assert (run_dir / "result.md").read_text() == "fake answer"
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_schema_invalid_answer_is_error(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "badjson")
+    schema = project / "s.json"
+    schema.write_text('{"type": "object"}')
+    code, out = run_json("ask", "--sealed", "--format", "json", "--schema", str(schema), "--", "hi")
+    assert (code, out["status"]) == (5, "error")
+
+
+def _main_json(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, object]]:
+    old = os.umask(0o022)
+    os.umask(old)
+    try:
+        code = cli.main(list(args))
+    finally:
+        os.umask(old)  # cli.main sets umask 077 for the whole test process.
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1, lines
+    out = json.loads(lines[0])
+    assert isinstance(out, dict)
+    assert set(out) == KEYS
+    assert out["exitCode"] == code
+    return code, out
+
+
+DENIED_LINES = (
+    ev_init(),
+    ev_step(
+        1,
+        "run_command",
+        "ERROR",
+        {"CommandLine": "cat /w/f"},
+        DENY_MESSAGE.format(kind="command", arg="cat /w/f"),
+    ),
+    ev_result("partial\n"),
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "outcome"),
+    [
+        ("ok", 0, {"rc": 0}),
+        ("denied", 0, {"rc": 0, "lines": DENIED_LINES}),
+        ("not-ready", 3, {"rc": 1, "stderr": "Error: authentication required"}),
+        ("timeout", 4, {"rc": None, "timed_out": True}),
+        ("timeout", 4, {"rc": 1, "elapsed": 700.0}),
+        ("error", 5, {"rc": 0, "lines": (ev_init(),)}),
+        ("error", 5, {"rc": 7, "stderr": "boom"}),
+        ("interrupted", 130, {"rc": None, "sig": 2}),
+        ("interrupted", 143, {"rc": None, "sig": 15}),
+    ],
+)
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_contract_after_run(  # noqa: PLR0913, PLR0917
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    code: int,
+    outcome: dict[str, object],
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+
+    def fake_run(_req: runner.RunRequest) -> runner.RunResult:
+        rc, sig = cast("Optional[int]", outcome["rc"]), cast("Optional[int]", outcome.get("sig"))
+        elapsed = cast("float", outcome.get("elapsed", 1.0))
+        proc = runner.ProcessOutcome(rc, bool(outcome.get("timed_out")), sig, elapsed)
+        lines = outcome.get("lines", (ev_init(), ev_result("answer\n")))
+        stream = events.parse_stream("\n".join(lines))  # type: ignore[arg-type]
+        return runner.RunResult(
+            run_dir,
+            "1.5.8",
+            [],
+            proc,
+            stream,
+            stream.result_text or "",
+            str(outcome.get("stderr", "")),
+            "",
+        )
+
+    monkeypatch.setattr(runner, "run_agy", fake_run)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"]) == (code, status)
+    assert out["runDir"] == str(run_dir)
+    assert json.loads((run_dir / "result.json").read_text())["status"] == status
+    if status not in ("ok", "denied"):
+        assert out["text"] is None
+
+
+@pytest.mark.parametrize(
+    ("exc", "status", "code"),
+    [
+        (locate.LocateError("not-installed", "AGY_BIN is not executable"), "not-installed", 3),
+        (locate.LocateError("not-ready", "agy 1.6.0 has not been validated"), "not-ready", 3),
+        (runner.RunRefused("usage-error", "prompt is larger than 100 KiB"), "usage-error", 2),
+        (fsafe.UnsafePathError("the run root is a symlink"), "error", 5),
+    ],
+)
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_contract_before_run_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+    status: str,
+    code: int,
+) -> None:
+    def refuse(_req: runner.RunRequest) -> runner.RunResult:
+        raise exc
+
+    monkeypatch.setattr(runner, "run_agy", refuse)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"]) == (code, status)
+    assert (out["runDir"], out["resultPath"], out["text"]) == (None, None, None)
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_result_json_write_failure_keeps_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail(_run_dir: Path, _payload: dict[str, object]) -> None:
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setattr(runner, "write_result_json", fail)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"]) == (5, "error")
+    assert "result.json" in str(out["reason"])
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_sigterm_before_launch_keeps_contract(tmp_path: Path) -> None:
+    mark = tmp_path / "version-started"
+    env = {**os.environ, "FAKE_AGY_MARK": str(mark), "FAKE_AGY_VERSION_SLEEP": "30"}
+    proc = subprocess.Popen(
+        [str(SHIM), "ask", "--format", "json", "--", "hi"],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    deadline = time.monotonic() + 20
+    while not mark.exists():
+        assert time.monotonic() < deadline, "fake agy --version never started"
+        assert proc.poll() is None, "the CLI exited before agy --version ran"
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    stdout, _ = proc.communicate(timeout=20)
+    out = json.loads(stdout)
+    assert (proc.returncode, out["status"], out["exitCode"]) == (143, "interrupted", 143)
+    assert set(out) == KEYS
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_sigint_before_persistence_keeps_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+    stream = events.parse_stream("\n".join((ev_init(), ev_result("answer\n"))))
+    done = runner.RunResult(
+        run_dir, "1.5.8", [], runner.ProcessOutcome(0, False, None, 1.0), stream, "answer\n", "", ""
+    )
+    monkeypatch.setattr(runner, "run_agy", lambda _req: done)
+    real_write = runner.write_result_json
+    calls: list[object] = []
+
+    def interrupt_once(path: Path, payload: dict[str, object]) -> None:
+        calls.append(payload["status"])
+        if len(calls) == 1:
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)  # The handler raises during this sleep.
+        real_write(path, payload)
+
+    monkeypatch.setattr(runner, "write_result_json", interrupt_once)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["runDir"]) == (130, "interrupted", str(run_dir))
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "interrupted"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_sigint_after_run_dir_created_keeps_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    real_check = guards.check_launch
+
+    def interrupt_at_pre_launch(
+        rules: object,
+        agy: locate.Resolved,
+        run_argv: Optional[list[str]] = None,
+        _env: object = None,
+    ) -> None:
+        real_check(rules, agy, run_argv)  # type: ignore[arg-type]
+        if run_argv is not None:
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)  # The handler raises during this sleep.
+
+    monkeypatch.setattr(guards, "check_launch", interrupt_at_pre_launch)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"]) == (130, "interrupted")
+    run_dir = Path(str(out["runDir"]))
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "interrupted"
+    assert not (tmp_path / "record.json").exists(), "agy must not have started"
+
+
+def _init_repo(project: Path) -> None:
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.invalid"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+    (project / "a.txt").write_text("one\n")
+    subprocess.run(["git", "-C", str(project), "add", "a.txt"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(project), "commit", "-q", "-m", "i"], check=True, capture_output=True
+    )
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_review(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    code, out = run_json("review", "--format", "json")
+    assert (code, out["status"]) == (2, "usage-error")
+    (project / "a.txt").write_text("two\n")
+    code, out = run_json("review", "--format", "json", "--focus", "naming")
+    assert (code, out["status"], out["profile"]) == (0, "ok", "sealed")
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    assert "Focus: naming" in argv[1]
+    assert "+two" in argv[1]
+
+
+@pytest.mark.parametrize("args", [["preflight", "--bogus"], ["validate", "--format", "xml"]])
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_preflight_validate_usage_errors_are_json(args: list[str]) -> None:
+    code, out = run_json(*args)
+    assert (code, out["status"], out["exitCode"]) == (2, "usage-error", 2)
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_validate_refuses_argv_specific_rule(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    settings(project, {"permissions": {"deny": ["Bash(agy -p*)"]}})
+    code, out = run_json("validate")
+    assert (code, out["status"]) == (5, "failed")
+    assert out["probes"][0]["name"] == "self-check"  # type: ignore[index]
+    assert not (tmp_path / "record.json").exists()
+
+
+def test_shim_without_python(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "onlydirname"
+    bin_dir.mkdir()
+    (bin_dir / "dirname").symlink_to("/usr/bin/dirname")
+    proc = subprocess.run(
+        ["/bin/bash", str(SHIM), "preflight"],
+        capture_output=True,
+        text=True,
+        env={"PATH": str(bin_dir)},
+        check=False,
+    )
+    assert proc.returncode == 3
+    assert proc.stderr.strip() == "agy-hp: python3 not found"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_shim_ignores_pythonpath(tmp_path: Path) -> None:
+    decoy = tmp_path / "decoy" / "agy_hp"
+    decoy.mkdir(parents=True)
+    (decoy / "__init__.py").write_text("raise SystemExit('decoy imported')\n")
+    env = {**os.environ, "PYTHONPATH": str(decoy.parent)}
+    proc = subprocess.run(
+        [str(SHIM), "preflight"], capture_output=True, text=True, env=env, check=False
+    )
+    assert json.loads(proc.stdout)["status"] == "ok"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_prune_failure_does_not_change_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def boom() -> int:
+        msg = "pruned by a concurrent run"
+        raise FileNotFoundError(msg)
+
+    monkeypatch.setattr(runner, "prune_runs", boom)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["text"]) == (0, "ok", "fake answer")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_timeout_above_limit_is_usage_error() -> None:
+    code, out = run_json("ask", "--format", "json", "--timeout", "86401", "--", "hi")
+    assert (code, out["status"]) == (2, "usage-error")

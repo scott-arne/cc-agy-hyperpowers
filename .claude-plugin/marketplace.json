@@ -1,0 +1,16 @@
+{
+  "name": "cc-agy-hyperpowers",
+  "owner": { "name": "Scott Arne Johnson" },
+  "metadata": {
+    "description": "Read-only Antigravity CLI integration for Claude Code and hyperpowers.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "agy-hp",
+      "description": "Read-only Antigravity CLI (agy) for Claude Code and hyperpowers: /agy-hp:setup, /agy-hp:ask, /agy-hp:review.",
+      "version": "0.1.0",
+      "source": "./plugins/agy-hp"
+    }
+  ]
+}

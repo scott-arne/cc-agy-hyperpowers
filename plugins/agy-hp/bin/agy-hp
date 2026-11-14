@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# agy-hp entry point. Claude Code permission rules and sandbox exclusions
+# match this file's literal path, so every call goes through it.
+set -euo pipefail
+shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "agy-hp: python3 not found" >&2
+  exit 3
+fi
+# -I ignores PYTHON* variables, the user site directory and the current
+# directory, so only the plugin's own lib/ is importable.
+exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from agy_hp.cli import main; sys.exit(main(sys.argv[2:]))' "$shim_dir/../lib" "$@"

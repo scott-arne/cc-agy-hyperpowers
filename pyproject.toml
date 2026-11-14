@@ -37,7 +37,7 @@ keep-runtime-typing = true
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "D", "PLR2004", "ANN", "INP001", "SLF001", "S108", "PT011", "FBT001"]
-"plugins/agy-hp/lib/agy_hp/cli.py" = ["T201"]
+"plugins/agy-hp/lib/agy_hp/cli.py" = ["T201", "FBT001"]
 
 [tool.mypy]
 python_version = "3.9"
