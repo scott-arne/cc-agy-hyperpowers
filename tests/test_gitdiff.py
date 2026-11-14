@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import os
 import subprocess
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from agy_hp import gitdiff, guards
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -239,3 +242,82 @@ def test_filter_overrides_cover_every_driver(repo: Path) -> None:
 
 def test_filter_overrides_empty_without_drivers(repo: Path) -> None:
     assert gitdiff.filter_overrides(repo) == []
+
+
+def _after_call(
+    monkeypatch: pytest.MonkeyPatch, marker_arg: str, action: Callable[[], object]
+) -> None:
+    real = gitdiff._run
+    done: list[bool] = []
+
+    def hooked(root: Path, *args: str, **kw: Any) -> Any:
+        result = real(root, *args, **kw)
+        if marker_arg in args and not done:
+            done.append(True)
+            action()
+        return result
+
+    monkeypatch.setattr(gitdiff, "_run", hooked)
+
+
+def test_denied_file_saved_after_name_scan_is_excluded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / ".env").write_text("SECRET=1\n")
+    _git(repo, "add", ".env")
+    _git(repo, "commit", "-q", "-m", "env")
+    (repo / "a.txt").write_text("changed\n")
+    _after_call(monkeypatch, "--name-only", lambda: (repo / ".env").write_text("SECRET=2\n"))
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")])
+    assert "SECRET" not in diff.text
+    assert "+changed" in diff.text
+
+
+def test_driver_added_between_diffs_is_neutralised(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper, marker = _helper(tmp_path)
+    (repo / ".gitattributes").write_text("a.txt filter=late\n")
+    (repo / "a.txt").write_text("changed\n")
+    _after_call(
+        monkeypatch,
+        "--name-only",
+        lambda: _git(repo, "config", "filter.late.clean", str(helper)),
+    )
+    diff = gitdiff.build_review_diff(repo, None, [])
+    assert "+changed" in diff.text
+    assert not marker.exists()
+
+
+def test_diff_over_cap_is_usage_error(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitdiff, "DIFF_CAP_BYTES", 50)
+    (repo / "a.txt").write_text("x" * 500 + "\n")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [])
+    assert info.value.status == "usage-error"
+    assert "prompt cap" in info.value.reason
+
+
+def test_untracked_diffs_are_capped_in_total(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (repo / "u1.txt").write_text("a" * 100 + "\n")
+    (repo / "u2.txt").write_text("b" * 100 + "\n")
+    assert len(gitdiff.build_review_diff(repo, None, []).text.encode()) > 300
+    monkeypatch.setattr(gitdiff, "DIFF_CAP_BYTES", 300)
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [])
+    assert info.value.status == "usage-error"
+
+
+def test_hanging_git_call_times_out(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fifo = tmp_path / "excludes"
+    os.mkfifo(fifo)
+    _git(repo, "config", "core.excludesFile", str(fifo))
+    (repo / "a.txt").write_text("changed\n")
+    monkeypatch.setattr(gitdiff, "GIT_TIMEOUT_S", 0.5)
+    start = time.monotonic()
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [])
+    assert info.value.status == "error"
+    assert time.monotonic() - start < 10

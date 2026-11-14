@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import os
 import re
+import selectors
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import IO, TYPE_CHECKING, NoReturn, Optional, cast
 
 from agy_hp import guards
+from agy_hp.runner import PROMPT_CAP_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,6 +36,16 @@ SAFE_DIFF: tuple[str, ...] = (
     "--no-renames",
     "--ignore-submodules=all",
 )
+# A repository-controlled input (a FIFO named as an excludes file, a huge
+# change) must not hang the wrapper or exhaust memory.
+GIT_TIMEOUT_S = 60.0
+# A diff larger than the prompt cap fails downstream anyway, so the cap only
+# moves that failure earlier.
+DIFF_CAP_BYTES = PROMPT_CAP_BYTES
+# Path and config listings are not prompt content and can legitimately exceed
+# the prompt cap in a large repository; this only bounds memory.
+LIST_CAP_BYTES = 64 * 1024 * 1024
+_STDERR_CAP_BYTES = 64 * 1024
 # Named so the status strings are not bare literals in raise statements.
 _USAGE = "usage-error"
 _ERROR = "error"
@@ -81,17 +94,79 @@ def _child_env(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
     return env
 
 
+def _fail_overflow(name: str, limit: int, *, is_diff: bool) -> NoReturn:
+    if is_diff:
+        msg = "review diff exceeds the prompt cap; use a closer --base"
+        raise DiffError(_USAGE, msg)
+    msg = f"git {name} output exceeds {limit} bytes"
+    raise DiffError(_ERROR, msg)
+
+
+def _drain(
+    proc: subprocess.Popen[bytes], name: str, deadline: float, limit: int, *, is_diff: bool
+) -> tuple[bytearray, bytearray]:
+    """Read stdout and stderr until EOF, enforcing the deadline and the cap."""
+    stdout = cast("IO[bytes]", proc.stdout)
+    stderr = cast("IO[bytes]", proc.stderr)
+    out = bytearray()
+    err = bytearray()
+    with selectors.DefaultSelector() as sel:
+        sel.register(stdout, selectors.EVENT_READ)
+        sel.register(stderr, selectors.EVENT_READ)
+        while sel.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(name, GIT_TIMEOUT_S)
+            for key, _ in sel.select(left):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                elif key.fileobj is stdout:
+                    out += chunk
+                    if len(out) > limit:
+                        _fail_overflow(name, limit, is_diff=is_diff)
+                else:
+                    err += chunk[: max(0, _STDERR_CAP_BYTES - len(err))]
+    return out, err
+
+
 def _run(
-    root: Path, *args: str, overrides: Sequence[tuple[str, str]] = ()
+    root: Path,
+    *args: str,
+    overrides: Sequence[tuple[str, str]] = (),
+    diff_cap: Optional[int] = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
+    """Run git with a time limit and a cap on captured stdout.
+
+    :param diff_cap: Byte cap for diff text; exceeding it is a usage error.
+        ``None`` applies the generous listing cap, whose overflow is an error.
+    :raises DiffError: On timeout or when stdout exceeds the cap.
+    """
+    limit = LIST_CAP_BYTES if diff_cap is None else diff_cap
+    deadline = time.monotonic() + GIT_TIMEOUT_S
+    proc = subprocess.Popen(
         [*GIT, *args],
         cwd=root,
         env=_child_env(overrides),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
+    try:
+        out, err = _drain(proc, args[0], deadline, limit, is_diff=diff_cap is not None)
+        proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+    except subprocess.TimeoutExpired:
+        msg = f"git {args[0]} did not finish within {GIT_TIMEOUT_S:g} seconds"
+        raise DiffError(_ERROR, msg) from None
+    finally:
+        # Also reached on overflow, so a runaway git never outlives the call.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, bytes(out), bytes(err))
 
 
 def _git(
@@ -99,8 +174,9 @@ def _git(
     *args: str,
     ok: tuple[int, ...] = (0,),
     overrides: Sequence[tuple[str, str]] = (),
+    diff_cap: Optional[int] = None,
 ) -> bytes:
-    proc = _run(root, *args, overrides=overrides)
+    proc = _run(root, *args, overrides=overrides, diff_cap=diff_cap)
     if proc.returncode not in ok:
         detail = proc.stderr.decode("utf-8", "replace").strip()
         msg = f"git {args[0]} failed: {detail}"
@@ -196,33 +272,66 @@ def build_review_diff(
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
         target = proc.stdout.decode().strip()
-    neutral = filter_overrides(top)
+    # The spec lists drivers before each diff that reads the working tree, so
+    # every such call below takes a fresh listing.
     tracked = _split_z(
-        _git(top, "diff", "--name-only", "-z", *SAFE_DIFF, target, "--", overrides=neutral)
+        _git(
+            top,
+            "diff",
+            "--name-only",
+            "-z",
+            *SAFE_DIFF,
+            target,
+            "--",
+            overrides=filter_overrides(top),
+        )
     )
+    # Only paths that were changed at scan time are known to the name scan, so
+    # a denied file saved before the content diff would slip through. Excluding
+    # every denied tracked path binds the exclusion to the emitted diff.
+    all_tracked = _split_z(_git(top, "ls-files", "-z"))
     untracked = _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
     excluded = tuple(
         p for p in [*tracked, *untracked] if guards.path_matches(str(top / p), patterns)
     )
-    exclude_specs = [f":(exclude,literal){p}" for p in tracked if p in excluded]
-    parts = [_git(top, "diff", *SAFE_DIFF, target, "--", ".", *exclude_specs, overrides=neutral)]
+    denied_tracked = dict.fromkeys(
+        p for p in [*tracked, *all_tracked] if guards.path_matches(str(top / p), patterns)
+    )
+    exclude_specs = [f":(exclude,literal){p}" for p in denied_tracked]
+    parts = [
+        _git(
+            top,
+            "diff",
+            *SAFE_DIFF,
+            target,
+            "--",
+            ".",
+            *exclude_specs,
+            overrides=filter_overrides(top),
+            diff_cap=DIFF_CAP_BYTES,
+        )
+    ]
+    total = len(parts[0])
+    # Untracked paths are each checked against the patterns above, so only
+    # files that passed that check are diffed.
     for path in untracked:
         if path in excluded:
             continue
         # --no-index exits 1 when the files differ, which is the normal case here.
-        parts.append(
-            _git(
-                top,
-                "diff",
-                "--no-index",
-                *SAFE_DIFF,
-                "--",
-                "/dev/null",
-                path,
-                ok=(0, 1),
-                overrides=neutral,
-            )
+        part = _git(
+            top,
+            "diff",
+            "--no-index",
+            *SAFE_DIFF,
+            "--",
+            "/dev/null",
+            path,
+            ok=(0, 1),
+            overrides=filter_overrides(top),
+            diff_cap=DIFF_CAP_BYTES - total,
         )
+        total += len(part)
+        parts.append(part)
     text = b"".join(parts).decode("utf-8", "replace")
     if not text.strip():
         msg = "there is nothing to review: the diff is empty"
