@@ -128,3 +128,17 @@ def test_each_violating_path_is_listed_once_in_order(ws: Path, tmp_path: Path) -
     outside.write_text("x")
     stream = _stream(_read(outside), _read(ws / "ok.txt"), _read(ws / "gone"), _read(outside))
     assert _check(stream, ws) == [str(outside), str(ws / "gone")]
+
+
+def test_relative_path_resolves_against_the_workspace(
+    ws: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A same-named harmless file in the wrapper's cwd must not stand in for
+    # the workspace file agy actually read.
+    decoy = tmp_path / "elsewhere"
+    decoy.mkdir()
+    (decoy / ".env").write_text("harmless")
+    monkeypatch.chdir(decoy)
+    got = _check(_stream(_read(".env")), ws, denied=_ids(ws / ".env"))
+    assert got == [".env"]
+    assert _check(_stream(_read("ok.txt")), ws, denied=_ids(ws / ".env")) == []

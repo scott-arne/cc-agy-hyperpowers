@@ -310,6 +310,18 @@ def test_case_variants_cover_both_root_spellings(
         assert f"{root}/.eNv" in got.paths
 
 
+def test_case_variants_of_a_literal_spelling_the_root_in_another_case(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    odd = str(ws).swapcase() + "/.env"
+    got = _launch(ws, monkeypatch, literal=(odd,))
+    spellings = _spellings(".env")
+    # Re-rooted under the spelled root; the odd-case literal is already denied.
+    assert {str(ws / s) for s in spellings} <= set(got.paths)
+    assert odd not in got.paths
+
+
 def test_case_variants_skipped_when_case_sensitive(
     ws: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -278,6 +278,10 @@ def _withhold(result: contract.Result, run_dir: Path, violating: list[str]) -> N
         *result.restricted,
         *({"category": "read_file", "rule": f"post-run: {p}"} for p in violating),
     ]
+    _unlink_run_files(run_dir)
+
+
+def _unlink_run_files(run_dir: Path) -> None:
     for name in ("result.md", "events.jsonl", "agy.log"):
         with contextlib.suppress(FileNotFoundError):
             (run_dir / name).unlink()
@@ -394,6 +398,11 @@ def main(argv: Sequence[str]) -> int:
         state.status, state.signal_received, state.text = "interrupted", sig.signum, None
         state.reason = f"the wrapper received signal {sig.signum}"
         if state.run_dir is not None:
+            # The signal can land after agy exited but before the post-run
+            # read check finished, so the files that could carry a denied
+            # read's content go unconditionally.
+            with contextlib.suppress(OSError):
+                _unlink_run_files(Path(state.run_dir))
             # The JSON line below still reports the interruption.
             with contextlib.suppress(OSError, fsafe.UnsafePathError):
                 runner.write_result_json(Path(state.run_dir), contract.to_json(state))

@@ -10,7 +10,7 @@ from typing import Optional, cast
 
 import pytest
 
-from agy_hp import cli, events, expand, fsafe, guards, locate, runner
+from agy_hp import cli, events, expand, fsafe, guards, locate, readcheck, runner
 from conftest import DENY_MESSAGE, ev_init, ev_result, ev_step
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
@@ -508,6 +508,33 @@ def test_sigint_before_persistence_keeps_contract(
     got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
     assert (got, out["status"], out["runDir"]) == (130, "interrupted", str(run_dir))
     assert json.loads((run_dir / "result.json").read_text())["status"] == "interrupted"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_sigint_after_run_withholds_run_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+    for name in ("result.md", "events.jsonl", "agy.log"):
+        (run_dir / name).write_text("secret")
+    stream = events.parse_stream("\n".join((ev_init(), ev_result("answer\n"))))
+    done = runner.RunResult(
+        run_dir, "1.5.8", [], runner.ProcessOutcome(0, False, None, 1.0), stream, "answer\n", "", ""
+    )
+    monkeypatch.setattr(runner, "run_agy", lambda _req: done)
+
+    def interrupt(*_args: object, **_kwargs: object) -> list[str]:
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)  # The handler raises during this sleep.
+        return []
+
+    monkeypatch.setattr(readcheck, "violations", interrupt)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["text"]) == (130, "interrupted", None)
+    assert [p.name for p in run_dir.iterdir()] == ["result.json"]
 
 
 @pytest.mark.usefixtures("fake_agy", "project")

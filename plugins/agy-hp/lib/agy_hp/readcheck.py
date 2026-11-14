@@ -7,7 +7,7 @@ sent to the model provider, but it can withhold the answer and the files
 that carry the content.
 """
 
-# ruff: noqa: PTH116, PTH120
+# ruff: noqa: PTH116, PTH118, PTH120
 # The os.path forms are deliberate: the checks need the spelled path, the
 # real path, and the device and inode of every directory on the way.
 from __future__ import annotations
@@ -46,10 +46,13 @@ def _stat_id(path: str) -> Optional[tuple[int, int]]:
 
 def _violates(
     path: str,
+    root: str,
     root_id: Optional[tuple[int, int]],
     denied: Collection[tuple[int, int]],
     patterns: Optional[Sequence[str]],
 ) -> bool:
+    # agy resolves a relative path against its workdir, not the wrapper's cwd.
+    path = os.path.join(root, path)
     ident = _stat_id(path)
     # A rule list the wrapper could not parse cannot clear any read.
     if ident is None or patterns is None or root_id is None or ident in denied:
@@ -97,6 +100,6 @@ def violations(
         path = value if isinstance(value, str) and value else None
         if path is None:
             found[NO_PATH] = None
-        elif profile == "sealed" or _violates(path, root_id, denied, patterns):
+        elif profile == "sealed" or _violates(path, str(root), root_id, denied, patterns):
             found[path] = None
     return list(found)

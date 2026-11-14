@@ -72,6 +72,17 @@ def _inside(path: str, base: str) -> bool:
     return path == base or path.startswith(base.rstrip("/") + "/")
 
 
+def _below(path: str, base: str) -> Optional[str]:
+    # The part of `path` below `base`, matching the root under the guards'
+    # case folding, or None when `path` is not inside `base`.
+    parts, head = path.split("/"), base.rstrip("/").split("/")
+    if len(parts) < len(head) or any(
+        globmatch.fold(a) != globmatch.fold(b) for a, b in zip(parts, head)
+    ):
+        return None
+    return "/".join(parts[len(head) :])
+
+
 def _note_inode(inodes: set[tuple[int, int]], path: str) -> None:
     # A denied file that cannot be stat'ed is skipped: the post-run check's
     # path and workspace rules still apply to it. Directories are not read.
@@ -279,9 +290,9 @@ def case_variants(
     known = set(paths)
     rels: dict[str, None] = {}
     for path in paths:
-        base = next((r for r in roots if _inside(path, r)), None)
-        if base is not None and path != base:
-            rels[path[len(base) :].lstrip("/")] = None
+        rel = next((below for r in roots if (below := _below(path, r))), None)
+        if rel is not None:
+            rels[rel.lstrip("/")] = None
     total = counted
     for rel in rels:
         letters = sum(c.isascii() and c.isalpha() for c in rel)

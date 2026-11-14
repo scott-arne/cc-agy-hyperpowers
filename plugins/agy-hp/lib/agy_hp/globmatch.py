@@ -26,7 +26,8 @@ import unicodedata
 CASE_INSENSITIVE = sys.platform == "darwin"
 
 
-def _fold(text: str) -> str:
+def fold(text: str) -> str:
+    """Fold ``text`` for comparison; the identity where names are case-sensitive."""
     if not CASE_INSENSITIVE:
         return text
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
@@ -39,9 +40,9 @@ def _segments(path: str) -> list[str]:
 def _reachable(glob: str, path: str) -> list[bool]:
     # reach[j] is True when the glob matches the first j segments of path;
     # a dynamic program keeps repeated `**` segments linear, not exponential.
-    parts = _segments(_fold(path))
+    parts = _segments(fold(path))
     reach = [True] + [False] * len(parts)
-    for segment in _segments(_fold(glob)):
+    for segment in _segments(fold(glob)):
         if segment == "**":
             for j in range(1, len(parts) + 1):
                 reach[j] = reach[j] or reach[j - 1]
