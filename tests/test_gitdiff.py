@@ -321,3 +321,70 @@ def test_hanging_git_call_times_out(
         gitdiff.build_review_diff(repo, None, [])
     assert info.value.status == "error"
     assert time.monotonic() - start < 10
+
+
+def _partial_clone(tmp_path: Path) -> tuple[Path, Path]:
+    """Return a blob-less clone whose base-side blob is missing, and a marker.
+
+    Fetching the missing blob would run an upload-pack helper that creates
+    the marker. The clone also allows the file transport in its own config,
+    so a ``protocol.allow=never`` style defence alone would not stop it.
+    """
+    _, marker = _helper(tmp_path)
+    src = tmp_path / "src"
+    src.mkdir()
+    _git(src, "init", "-q", "-b", "main")
+    _git(src, "config", "user.email", "t@example.invalid")
+    _git(src, "config", "user.name", "t")
+    _git(src, "config", "uploadpack.allowFilter", "true")
+    (src / "a.txt").write_text("one\n")
+    _git(src, "add", "a.txt")
+    _git(src, "commit", "-q", "-m", "one")
+    (src / "a.txt").write_text("two\n")
+    _git(src, "commit", "-q", "-am", "two")
+    dst = tmp_path / "dst"
+    clone = ["git", "-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none"]
+    subprocess.run([*clone, f"file://{src}", str(dst)], check=True, capture_output=True)
+    upload = tmp_path / "upload.sh"
+    upload.write_text(f'#!/bin/sh\ntouch {marker}\nexec git-upload-pack "$@"\n')
+    upload.chmod(0o755)
+    _git(dst, "config", "remote.origin.uploadpack", str(upload))
+    _git(dst, "config", "protocol.file.allow", "always")
+    missing = subprocess.run(
+        ["git", "-C", str(dst), "rev-list", "--objects", "--missing=print", "--all"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    # The checkout fetched only HEAD's blob, so the first commit's is missing.
+    assert any(line.startswith("?") for line in missing.splitlines())
+    (dst / "a.txt").write_text("three\n")
+    return dst, marker
+
+
+def test_partial_clone_missing_blob_fails_closed(tmp_path: Path) -> None:
+    dst, marker = _partial_clone(tmp_path)
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(dst, "HEAD~1", [])
+    assert info.value.status == "error"
+    assert not marker.exists()
+
+
+def test_partial_clone_fails_closed_when_lazy_fetch_switch_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Git before 2.44 ignores GIT_NO_LAZY_FETCH; the transport block must
+    # still stop the fetch.
+    dst, marker = _partial_clone(tmp_path)
+    real = gitdiff._child_env
+
+    def old_git_env(overrides: Any) -> dict[str, str]:
+        env = real(overrides)
+        env.pop("GIT_NO_LAZY_FETCH", None)
+        return env
+
+    monkeypatch.setattr(gitdiff, "_child_env", old_git_env)
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(dst, "HEAD~1", [])
+    assert info.value.status == "error"
+    assert not marker.exists()

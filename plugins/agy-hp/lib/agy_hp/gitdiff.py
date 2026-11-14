@@ -1,7 +1,8 @@
 """Build review diffs without letting repository config run programs.
 
 The wrapper runs git outside Claude's sandbox on repositories it does not
-control, so every call disables the pager and fsmonitor, and every diff
+control, so every call disables the pager, fsmonitor and every network
+transport (including partial-clone lazy fetches), and every diff
 disables external diff drivers, textconv and every configured filter
 driver.
 """
@@ -84,6 +85,15 @@ def _child_env(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
         if k != "GIT_CONFIG_PARAMETERS"
         and not re.fullmatch(r"GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)", k)
     }
+    # In a partial clone, reading a missing blob fetches it from the promisor
+    # remote, and that fetch can run a repository-configured helper (upload
+    # pack, ssh command, ext:: or remote-helper URL). A local diff needs no
+    # transport, so lazy fetching is off and every transport is refused.
+    # GIT_ALLOW_PROTOCOL covers git before 2.44, which ignores
+    # GIT_NO_LAZY_FETCH; unlike "-c protocol.allow=never", repository
+    # protocol.<name>.allow entries cannot override it.
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""
     if overrides:
         # Unlike "-c key=value", the environment form accepts keys that
         # contain "=".
