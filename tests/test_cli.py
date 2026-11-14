@@ -591,3 +591,75 @@ def test_prune_failure_does_not_change_outcome(
 def test_timeout_above_limit_is_usage_error() -> None:
     code, out = run_json("ask", "--format", "json", "--timeout", "86401", "--", "hi")
     assert (code, out["status"]) == (2, "usage-error")
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_oversized_regular_file_is_usage_error(project: Path, tmp_path: Path) -> None:
+    big = project / "big.txt"
+    big.write_bytes(b"x" * (runner.PROMPT_CAP_BYTES + 1))
+    code, out = run_json("ask", "--format", "json", "--prompt-file", str(big))
+    assert (code, out["status"]) == (2, "usage-error")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_inputs_are_capped_cumulatively(project: Path, tmp_path: Path) -> None:
+    half = project / "half.txt"
+    half.write_bytes(b"x" * (runner.PROMPT_CAP_BYTES // 2 + 1))
+    code, out = run_json(
+        "ask", "--format", "json", "--input", str(half), "--input", str(half), "--", "hi"
+    )
+    assert (code, out["status"]) == (2, "usage-error")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_fifo_input_is_usage_error_without_hanging(project: Path, tmp_path: Path) -> None:
+    fifo = project / "pipe"
+    os.mkfifo(fifo)
+    proc = subprocess.run(
+        [str(SHIM), "ask", "--format", "json", "--input", str(fifo), "--", "hi"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert (proc.returncode, json.loads(proc.stdout)["status"]) == (2, "usage-error")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_directory_input_is_usage_error(project: Path) -> None:
+    code, out = run_json("ask", "--format", "json", "--input", str(project), "--", "hi")
+    assert (code, out["status"]) == (2, "usage-error")
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_oversized_schema_is_usage_error(project: Path, tmp_path: Path) -> None:
+    schema = project / "s.json"
+    schema.write_bytes(b" " * (runner.PROMPT_CAP_BYTES + 1))
+    code, out = run_json("ask", "--format", "json", "--schema", str(schema), "--", "hi")
+    assert (code, out["status"]) == (2, "usage-error")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_sealed_run_reports_translated_restrictions(project: Path) -> None:
+    # A glob whose static prefix is "/" covers the whole workspace, so
+    # translation fails closed and reports it.
+    settings(project, {"permissions": {"deny": ["Read(//*/x)"]}})
+    code, out = run_json("ask", "--sealed", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (0, "ok")
+    assert out["restricted"] == [{"category": "read_file", "rule": "Read(//*/x)"}]
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+@pytest.mark.parametrize("version", ["1.0.0", "1.6.0"])
+def test_version_gate_refusal_reports_agy_version(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", version)
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (3, "not-ready")
+    assert out["agyPath"]
+    assert out["agyVersion"] == version

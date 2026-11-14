@@ -49,13 +49,15 @@ class RunRefused(Exception):  # noqa: N818 - contract name, not an error suffix
 
     :param status: Contract status (``not-ready``, ``usage-error``).
     :param reason: Human-readable cause.
+    :param version: The agy version already read, when the refusal follows it.
     """
 
-    def __init__(self, status: str, reason: str) -> None:
-        """Store the contract status and the human-readable reason."""
+    def __init__(self, status: str, reason: str, version: Optional[str] = None) -> None:
+        """Store the contract status, the human-readable reason and the version."""
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.version = version
 
 
 class _Interrupted(BaseException):
@@ -205,10 +207,10 @@ def run_agy(req: RunRequest) -> RunResult:
     version = locate.read_version(req.agy.path)
     if not locate.meets_floor(version):
         msg = f"agy {version} is older than {locate.MIN_VERSION_TEXT}; run `agy update`"
-        raise RunRefused("not-ready", msg)  # noqa: EM101
+        raise RunRefused("not-ready", msg, version)  # noqa: EM101
     if not req.validation and not locate.is_supported(locate.fingerprint(req.agy.path, version)):
         msg = f"agy {version} has not been validated; run `agy-hp validate`"
-        raise RunRefused("not-ready", msg)  # noqa: EM101
+        raise RunRefused("not-ready", msg, version)  # noqa: EM101
     # Signals are held while the directory is created and handed over, so an
     # interruption is never reported without the run directory it belongs to.
     held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})

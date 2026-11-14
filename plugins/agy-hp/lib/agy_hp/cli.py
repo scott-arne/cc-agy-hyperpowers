@@ -122,18 +122,32 @@ def _check_values(args: argparse.Namespace) -> None:
         raise UsageError(msg)
 
 
+def _read_bounded(path: str, patterns: Optional[list[str]], budget: int) -> bytes:
+    """Read a wrapper input without exceeding the remaining prompt budget."""
+    try:
+        return guards.open_checked(path, patterns, max_bytes=max(budget, 0))
+    except guards.Unreadable as exc:
+        raise UsageError(str(exc)) from exc
+
+
 def _ask_prompt(args: argparse.Namespace, patterns: Optional[list[str]]) -> str:
     if bool(args.prompt_file) == bool(args.text):
         msg = "give exactly one of --prompt-file FILE or -- TEXT"
         raise UsageError(msg)
+    # The shared budget keeps every read bounded before the runner's own
+    # prompt-size check, which stays authoritative for the joined prompt.
+    budget = runner.PROMPT_CAP_BYTES
     if args.prompt_file:
-        base = guards.open_checked(args.prompt_file, patterns).decode("utf-8", "replace")
+        base = _read_bounded(args.prompt_file, patterns, budget).decode("utf-8", "replace")
     else:
         base = " ".join(args.text)
+    budget -= len(base.encode())
     parts = [base]
     for path in args.input:
-        content = guards.open_checked(path, patterns).decode("utf-8", "replace")
-        parts.append(f"### {path}\n{content}")
+        content = _read_bounded(path, patterns, budget).decode("utf-8", "replace")
+        part = f"### {path}\n{content}"
+        budget -= len(part.encode()) + 2
+        parts.append(part)
     return "\n\n".join(parts)
 
 
@@ -186,11 +200,11 @@ def _execute(
         prompt, excluded = _review_prompt(args, root, patterns)
         restricted += [{"category": "diff", "rule": p} for p in excluded]
     if args.schema:
-        schema = guards.open_checked(args.schema, patterns)
+        schema = _read_bounded(args.schema, patterns, runner.PROMPT_CAP_BYTES)
     translated = translate.translate(rules, project_root=root, home=home)
     expanded: tuple[str, ...] = ()
+    restricted += [{"category": c, "rule": r} for c, r in translated.restricted]
     if args.profile == "read-only":
-        restricted += [{"category": c, "rule": r} for c, r in translated.restricted]
         expanded, walk_restricted = _expand_reads(translated, root, patterns)
         restricted += walk_restricted
     result.restricted = restricted
@@ -242,6 +256,8 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
     try:
         run, schema = _execute(args, result)
     except _HANDLED as exc:
+        if isinstance(exc, runner.RunRefused):
+            result.agy_version = exc.version
         status, reason = _error_outcome(exc)
         return _fail(result, status, reason, as_json)
     classified = runner.classify(run, schema=schema is not None, timeout_s=args.timeout)

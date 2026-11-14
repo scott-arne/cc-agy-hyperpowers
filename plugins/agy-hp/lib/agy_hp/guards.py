@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import shlex
+import stat
 from typing import TYPE_CHECKING, Optional
 
 from agy_hp import globmatch, locate, translate
@@ -174,7 +175,13 @@ def path_matches(path: str, patterns: Sequence[str]) -> bool:
     return any(globmatch.covers(p, c) for c in candidates for p in patterns)
 
 
-def open_checked(path: str, patterns: Optional[Sequence[str]]) -> bytes:
+class Unreadable(Exception):  # noqa: N818 - contract name, not an error suffix
+    """A wrapper read is refused because of the file's kind or size."""
+
+
+def open_checked(
+    path: str, patterns: Optional[Sequence[str]], *, max_bytes: Optional[int] = None
+) -> bytes:
     """Read a file Claude named, after applying Claude's Read rules to it.
 
     The check is bound to the opened file: content is read only from a
@@ -182,9 +189,13 @@ def open_checked(path: str, patterns: Optional[Sequence[str]]) -> bytes:
 
     :param path: File to read.
     :param patterns: Globs from :func:`read_patterns`.
+    :param max_bytes: When set, accept only a regular file of at most this many
+        bytes. The open never blocks, so a FIFO is refused rather than awaited.
     :returns: The file's bytes.
     :raises Blocked: When a Read rule matches or a Read rule is malformed.
     :raises ReadRaced: When the file changed between check and open.
+    :raises Unreadable: When ``max_bytes`` is set and the file is not regular
+        or is larger than the limit.
     """
     if patterns is None:
         msg = "a Claude Read rule is malformed, so the wrapper reads no files"
@@ -197,18 +208,27 @@ def open_checked(path: str, patterns: Optional[Sequence[str]]) -> bytes:
         msg = f"{path} matches a Claude Read deny or ask rule"
         raise Blocked(msg)
     checked = os.stat(real)
-    fd = _open_fd(real, os.O_RDONLY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if max_bytes is not None else 0)
+    fd = _open_fd(real, flags)
     try:
         opened = os.fstat(fd)
         same = (opened.st_dev, opened.st_ino) == (checked.st_dev, checked.st_ino)
         if not same or os.path.realpath(path) != real:
             msg = f"{path} changed between the Read check and opening it"
             raise ReadRaced(msg)
+        if max_bytes is not None and not stat.S_ISREG(opened.st_mode):
+            msg = f"{path} is not a regular file"
+            raise Unreadable(msg)
         chunks: list[bytes] = []
+        total = 0
         while True:
             chunk = os.read(fd, 1 << 16)
             if not chunk:
                 return b"".join(chunks)
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                msg = f"{path} is larger than the {max_bytes} bytes still allowed"
+                raise Unreadable(msg)
             chunks.append(chunk)
     finally:
         os.close(fd)
