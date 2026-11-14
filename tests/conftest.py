@@ -115,12 +115,22 @@ if args[:1] == ["models"]:
     sys.exit(0)
 record = os.environ.get("FAKE_AGY_RECORD")
 if record:
+    # Like agy, --settings takes inline JSON or a file path; the file is read
+    # now, at launch, as agy reads it.
+    settings = None
+    if "--settings" in args:
+        value = args[args.index("--settings") + 1]
+        if value.lstrip().startswith("{{"):
+            settings = json.loads(value)
+        else:
+            with open(value) as fh:
+                settings = json.load(fh)
     with open(record, "w") as fh:
-        json.dump({{"argv": args, "cwd": os.getcwd()}}, fh)
+        json.dump({{"argv": args, "cwd": os.getcwd(), "settings": settings}}, fh)
 mode = os.environ.get("FAKE_AGY_MODE", "ok")
 pidfile = os.environ.get("FAKE_AGY_PIDFILE")
 if mode in ("ok", "denied", "autodeny", "toolerror", "tools", "noise", "noresult",
-            "json", "badjson"):
+            "json", "badjson", "deep"):
     tools = os.environ.get("FAKE_AGY_TOOLS", "run_command,search_web").split(",")
     emit("init", {{"cwd": os.getcwd(), "tools": tools, "permission_mode": "request-review"}})
 if mode == "ok":
@@ -155,6 +165,13 @@ elif mode == "json":
     result(json.dumps({{"answer": "ok", "count": 2}}))
 elif mode == "badjson":
     result("not json")
+elif mode == "deep":
+    # Written by hand: json.dumps itself would recurse too deeply.
+    depth = 10000000
+    print('{{"event": "step_update", "step_update": {{"step_index": 1, "state": "DONE", '
+          '"tool_name": "read_file", "tool_info": {{"parameters": {{"Path": "/w/f", "n": '
+          + "[" * depth + "]" * depth + "}}}}}}}}", flush=True)
+    result("fake answer")
 elif mode == "fail":
     print("boom", file=sys.stderr)
     sys.exit(7)

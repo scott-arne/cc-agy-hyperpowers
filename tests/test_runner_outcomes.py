@@ -297,3 +297,10 @@ def test_prune_skips_group_writable_cache_root() -> None:
     fsafe.cache_root().chmod(0o770)
     assert runner.prune_runs() == 0
     assert run_dir.exists()
+
+
+def test_deeply_nested_schema_output_is_error(tmp_path: Path) -> None:
+    depth = 10_000_000
+    lines = (ev_init(), ev_result('{"a": ' + "[" * depth + "]" * depth + "}"))
+    c = runner.classify(_result(tmp_path, lines=lines), schema=True, timeout_s=600)
+    assert (c.status, c.text) == ("error", None)

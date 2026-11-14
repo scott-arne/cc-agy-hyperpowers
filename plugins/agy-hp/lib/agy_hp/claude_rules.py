@@ -4,6 +4,11 @@ The union of every layer's deny and ask rules can only add denies, so the
 order in which Claude layers its settings does not affect the result. A
 settings file that cannot be understood stops the run (fail closed),
 because the wrapper cannot know what it forbids.
+
+Claude can start below the git top level. The project layers are then read
+from both directories, and each project-relative Read spec is kept as
+written (resolved against the top level) and also anchored at the launch
+directory, where Claude resolves it.
 """
 
 from __future__ import annotations
@@ -13,6 +18,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+from agy_hp import translate
 
 MANAGED_ROOTS: dict[str, Path] = {
     "darwin": Path("/Library/Application Support/ClaudeCode"),
@@ -53,12 +60,19 @@ def default_managed_root() -> Optional[Path]:
     return MANAGED_ROOTS.get(sys.platform)
 
 
-def settings_files(project_root: Path, *, home: Path, managed_root: Optional[Path]) -> list[Path]:
+def settings_files(
+    project_root: Path,
+    *,
+    home: Path,
+    managed_root: Optional[Path],
+    launch_dir: Optional[Path] = None,
+) -> list[Path]:
     """List candidate settings files, managed first.
 
     :param project_root: Project root.
     :param home: Home directory.
     :param managed_root: Managed-settings directory, or ``None``.
+    :param launch_dir: Directory Claude started in, when it is not the root.
     :returns: Paths to check (some may not exist).
     """
     files: list[Path] = []
@@ -69,11 +83,12 @@ def settings_files(project_root: Path, *, home: Path, managed_root: Optional[Pat
             files.extend(sorted(drop_in.glob("*.json")))
         except OSError as exc:
             raise SettingsError(drop_in, "file", f"cannot be listed ({exc.strerror})") from exc
-    files += [
-        home / ".claude" / "settings.json",
-        project_root / ".claude" / "settings.json",
-        project_root / ".claude" / "settings.local.json",
-    ]
+    files.append(home / ".claude" / "settings.json")
+    roots = [project_root]
+    if launch_dir is not None and launch_dir != project_root:
+        roots.append(launch_dir)
+    for root in roots:
+        files += [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json"]
     return files
 
 
@@ -113,25 +128,48 @@ def _rules_from(path: Path, data: dict[str, object]) -> list[Rule]:
     return rules
 
 
+def _anchored(rule: Rule, launch_dir: Path) -> Optional[Rule]:
+    # A copy of a project-relative Read rule with its spec made absolute
+    # ("//<launch_dir>/<spec>"), or None for any other rule. Specs that can
+    # never resolve (empty, brace sets) stay as they are and fail closed.
+    parsed = translate.parse_rule(rule.text)
+    if parsed is None or parsed[0] != "Read":
+        return None
+    spec = parsed[1]
+    if not spec or "{" in spec or translate.is_any_depth(spec):
+        return None
+    if spec.startswith(("/", "~/")) or spec == "~":
+        return None
+    path = translate.resolve_read_specifier(
+        spec, settings_dir=rule.source.parent, project_root=launch_dir, home=launch_dir
+    )
+    return Rule(f"Read(/{path})", rule.kind, rule.source)
+
+
 def load_rules(
     project_root: Path,
     *,
     home: Optional[Path] = None,
     managed_root: Optional[Path] = None,
+    launch_dir: Optional[Path] = None,
 ) -> list[Rule]:
     """Return every deny, ask and sandbox denyRead rule across all layers.
 
     :param project_root: Project root.
     :param home: Home directory; defaults to ``Path.home()``.
     :param managed_root: Managed-settings directory; defaults to the platform's.
-    :returns: Rules in layer order.
+    :param launch_dir: Directory Claude started in. When it differs from
+        ``project_root``, its project layers are read too, and every
+        project-relative Read rule gains a copy anchored at it.
+    :returns: Rules in layer order, then the anchored copies.
     :raises SettingsError: If an existing file is unreadable, not a JSON
         object, or has a policy field of the wrong shape.
     """
     home_dir = Path.home() if home is None else home
     managed = default_managed_root() if managed_root is None else managed_root
     rules: list[Rule] = []
-    for path in settings_files(project_root, home=home_dir, managed_root=managed):
+    files = settings_files(project_root, home=home_dir, managed_root=managed, launch_dir=launch_dir)
+    for path in files:
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
@@ -145,4 +183,6 @@ def load_rules(
         if not isinstance(data, dict):
             raise SettingsError(path, "top level", "must be a JSON object")
         rules += _rules_from(path, {str(k): v for k, v in data.items()})
+    if launch_dir is not None and launch_dir != project_root:
+        rules += [a for r in rules if (a := _anchored(r, launch_dir)) is not None]
     return rules

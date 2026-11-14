@@ -96,3 +96,40 @@ def test_unreadable_file_fails_closed(layout: tuple[Path, Path, Path]) -> None:
 def test_default_managed_root() -> None:
     root = claude_rules.default_managed_root()
     assert root is None or root in claude_rules.MANAGED_ROOTS.values()
+
+
+def test_launch_dir_layers_and_relative_specs_are_added(
+    layout: tuple[Path, Path, Path],
+) -> None:
+    root, home, managed = layout
+    launch = root / "packages" / "foo"
+    u = _write(
+        home / ".claude" / "settings.json",
+        {"permissions": {"deny": ["Read(a/b)", "Read(.env)", "Read(//abs)", "Read(~/x)"]}},
+    )
+    p = _write(root / ".claude" / "settings.json", {"permissions": {"ask": ["Read(./top/*)"]}})
+    s = _write(launch / ".claude" / "settings.json", {"permissions": {"deny": ["Bash(x)"]}})
+    loc = _write(
+        launch / ".claude" / "settings.local.json",
+        {"sandbox": {"filesystem": {"denyRead": ["secrets"]}}},
+    )
+    rules = claude_rules.load_rules(root, home=home, managed_root=managed, launch_dir=launch)
+    assert rules == [
+        Rule("Read(a/b)", "deny", u),
+        Rule("Read(.env)", "deny", u),
+        Rule("Read(//abs)", "deny", u),
+        Rule("Read(~/x)", "deny", u),
+        Rule("Read(./top/*)", "ask", p),
+        Rule("Bash(x)", "deny", s),
+        Rule("Read(secrets)", "denyRead", loc),
+        # Only project-relative specs gain a copy anchored at the launch dir.
+        Rule(f"Read(/{launch}/a/b)", "deny", u),
+        Rule(f"Read(/{launch}/top/*)", "ask", p),
+    ]
+
+
+def test_launch_dir_equal_to_root_adds_nothing(layout: tuple[Path, Path, Path]) -> None:
+    root, home, managed = layout
+    _write(root / ".claude" / "settings.json", {"permissions": {"deny": ["Read(a/b)"]}})
+    rules = claude_rules.load_rules(root, home=home, managed_root=managed, launch_dir=root)
+    assert rules == _load(layout)

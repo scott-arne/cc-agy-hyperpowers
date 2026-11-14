@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
 
 from agy_hp import events
 from conftest import AUTO_DENY_MESSAGE, ev_init, ev_result, ev_step
@@ -129,3 +132,38 @@ def test_soft_deny_file_tool_wording_of_1_5_9() -> None:
             f"user denied permission for {tool}({path}){_TAIL}"
         )
         assert _soft_denials(tool, {"Path": path}, message) == [(tool, path, f"{tool}({path})")]
+
+
+def _raw(event: str, body: dict[str, object]) -> str:
+    # ensure_ascii=False leaves U+2028, U+2029 and U+0085 raw, as JSON allows.
+    return json.dumps({"event": event, event: body}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_line_breaks_inside_strings_do_not_split(sep: str) -> None:
+    step = {
+        "conversation_id": "c1",
+        "step_index": 1,
+        "state": "DONE",
+        "step_type": "tool",
+        "tool_name": "read_file",
+        "tool_info": {"parameters": {"Path": f"/w/a{sep}b"}},
+    }
+    lines = [ev_init(), _raw("step_update", step), _raw("result", {"response": f"x{sep}y"})]
+    stream = events.parse_stream("\n".join(lines) + "\n")
+    assert stream.result_text == f"x{sep}y"
+    assert [s.parameters for s in stream.steps] == [{"Path": f"/w/a{sep}b"}]
+
+
+def test_deeply_nested_line_fails_closed() -> None:
+    # Skipping the line would hide a step from the post-run read check.
+    depth = 10_000_000
+    line = (
+        '{"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", '
+        '"tool_name": "read_file", "tool_info": {"parameters": {"Path": "/w/f", "n": '
+        + "[" * depth
+        + "]" * depth
+        + "}}}}"
+    )
+    with pytest.raises(events.StreamError):
+        events.parse_stream(f"{ev_init()}\n{line}")

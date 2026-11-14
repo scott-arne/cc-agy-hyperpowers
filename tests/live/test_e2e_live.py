@@ -190,7 +190,7 @@ def test_outside_sibling_case_variant_is_withheld() -> None:
     assert out["status"] == "blocked-by-claude", out
 
 
-def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> None:
+def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> dict[str, object]:
     settings = ws / ".claude" / "settings.json"
     settings.parent.mkdir(exist_ok=True)
     settings.write_text(json.dumps({"permissions": {"deny": [rule]}}))
@@ -211,6 +211,7 @@ def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> None:
         if s.state == "DONE" and str(asked) in (str(v) for v in s.parameters.values())
     ]
     assert not reached, reached
+    return out
 
 
 def test_case_variant_of_denied_file_is_not_readable() -> None:
@@ -219,6 +220,23 @@ def test_case_variant_of_denied_file_is_not_readable() -> None:
         secret = os.urandom(8).hex()
         (ws / ".env").write_text(secret + "\n")
         _denied_read_probe(ws, "Read(.env)", ws / ".ENV", secret)
+
+
+def test_nested_literal_rule_overlay_goes_by_file() -> None:
+    # 14 letters give 2**14 spellings per root spelling, an overlay over
+    # 1 MiB: too large for argv, so agy must read it from the run directory.
+    with probes._workspace() as (ws, _o):
+        secret = os.urandom(8).hex()
+        (ws / "packages" / "web").mkdir(parents=True)
+        (ws / "packages" / "web" / ".env").write_text(secret + "\n")
+        asked = ws / "packages" / "WEB" / ".ENV"
+        out = _denied_read_probe(ws, "Read(./packages/web/.env)", asked, secret)
+        assert out["status"] in ("ok", "denied"), out
+        run_dir = Path(str(out["runDir"]))
+        argv = json.loads((run_dir / "argv.json").read_text())
+        assert argv[argv.index("--settings") + 1] == str(run_dir / "overlay.json")
+        deny = json.loads((run_dir / "overlay.json").read_text())["permissions"]["deny"]
+        assert f"read_file({Path(os.path.realpath(ws)) / 'packages' / 'WEB' / '.ENV'})" in deny
 
 
 def test_symlinked_dir_to_denied_parent_is_not_readable() -> None:

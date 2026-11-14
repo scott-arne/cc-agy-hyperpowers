@@ -144,8 +144,12 @@ def create_run_dir() -> Path:
 def build_argv(req: RunRequest, run_dir: Path) -> list[str]:
     """Build agy's argv; callers can influence only model, effort and schema.
 
+    The overlay goes by path to ``overlay.json`` in the run directory: with
+    case-variant denies it can exceed the platform's argv limits (macOS
+    ARG_MAX is 1 MiB in total, Linux allows 128 KiB per argument).
+
     :param req: The run request.
-    :param run_dir: Run directory (for the log file and schema snapshot).
+    :param run_dir: Run directory (for the overlay, log file and schema snapshot).
     :returns: The argv list.
     """
     # A prompt starting with "-" could be read as a flag by agy's parser; a
@@ -156,7 +160,7 @@ def build_argv(req: RunRequest, run_dir: Path) -> list[str]:
         "-p",
         prompt,
         "--settings",
-        json.dumps(req.overlay, sort_keys=True),
+        str(run_dir / "overlay.json"),
         "--sandbox",
         "--mode",
         req.mode,
@@ -197,6 +201,7 @@ def run_agy(req: RunRequest) -> RunResult:
     :raises RunRefused: If the prompt is oversized, the timeout is out of
         range, or the version is below the floor or not validated.
     :raises fsafe.UnsafePathError: If the cache or run root is unsafe.
+    :raises events.StreamError: If agy's event stream cannot be parsed.
     """
     oversize = prompt_size_error(req.prompt)
     if oversize is not None:
@@ -477,7 +482,7 @@ def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
     if schema:
         try:
             parsed: object = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
             reason = "agy's output is not a JSON object (schema-invalid)"

@@ -53,7 +53,7 @@ def test_build_argv_order_and_fixed_flags(fake_agy: Path, tmp_path: Path) -> Non
     argv = runner.build_argv(req, tmp_path / "run")
     assert argv[:3] == [str(fake_agy), "-p", "hello"]
     assert argv[3] == "--settings"
-    assert json.loads(argv[4]) == {"toolPermission": "request-review"}
+    assert argv[4] == str(tmp_path / "run" / "overlay.json")
     assert argv[5:] == [
         "--sandbox",
         "--mode",
@@ -117,7 +117,11 @@ def test_validation_run_writes_private_files(fake_agy: Path, tmp_path: Path) -> 
         assert ((result.run_dir / name).stat().st_mode & 0o777) == 0o600, name
     recorded = json.loads((result.run_dir / "argv.json").read_text())
     assert recorded[1:3] == ["-p", "@prompt.md"]
-    assert json.loads((tmp_path / "record.json").read_text())["cwd"] == str(tmp_path.resolve())
+    assert recorded[3:5] == ["--settings", str(result.run_dir / "overlay.json")]
+    launched = json.loads((tmp_path / "record.json").read_text())
+    assert launched["cwd"] == str(tmp_path.resolve())
+    # agy read the overlay from the run directory file at launch.
+    assert launched["settings"] == {"toolPermission": "request-review"}
 
 
 def test_unvalidated_version_refused(

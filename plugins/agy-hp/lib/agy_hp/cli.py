@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Callable, NoReturn, Optional
 from agy_hp import (
     claude_rules,
     contract,
+    events,
     expand,
     fsafe,
     gitdiff,
@@ -75,17 +76,28 @@ def _parser() -> _Parser:
     return parser
 
 
-def _project_root() -> Path:
-    start = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd())
-    return gitdiff.repo_root(start) or start.resolve()
+@dataclass(frozen=True)
+class _Project:
+    """Where agy runs (the git top level) and where Claude started."""
+
+    root: Path
+    launch_dir: Path
+
+    def rules(self) -> list[claude_rules.Rule]:
+        return claude_rules.load_rules(self.root, launch_dir=self.launch_dir)
+
+
+def _project() -> _Project:
+    start = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()).resolve()
+    return _Project(gitdiff.repo_root(start) or start, start)
 
 
 def _launch_check(
-    root: Path,
+    project: _Project,
 ) -> Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]:
     def check(agy: locate.Resolved, argv: Optional[Sequence[str]]) -> Optional[str]:
         try:
-            guards.check_launch(claude_rules.load_rules(root), agy, argv)
+            guards.check_launch(project.rules(), agy, argv)
         except claude_rules.SettingsError as exc:
             return f"Claude settings cannot be read: {exc}"
         except guards.Blocked as exc:
@@ -201,8 +213,9 @@ def _execute(
 ) -> tuple[runner.RunResult, Optional[bytes], _ReadGuard]:
     schema: Optional[bytes] = None
     _check_values(args)
-    root, home = _project_root(), Path.home()
-    rules = claude_rules.load_rules(root)
+    project, home = _project(), Path.home()
+    root = project.root
+    rules = project.rules()
     agy = locate.resolve_agy()
     result.agy_path = agy.path
     guards.check_launch(rules, agy)
@@ -247,6 +260,7 @@ _HANDLED = (
     guards.Blocked,
     guards.ReadRaced,
     fsafe.UnsafePathError,
+    events.StreamError,
     OSError,
 )
 
@@ -287,6 +301,16 @@ def _unlink_run_files(run_dir: Path) -> None:
             (run_dir / name).unlink()
 
 
+def _drop_run_output(result: contract.Result) -> None:
+    # A run that fails or is interrupted after agy may have started never
+    # finished the post-run read check, so nothing it produced is kept.
+    if result.run_dir is None:
+        return
+    result.result_path = None
+    with contextlib.suppress(OSError):
+        _unlink_run_files(Path(result.run_dir))
+
+
 def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Result) -> int:
     result.profile, result.model = args.profile, args.model
     try:
@@ -294,19 +318,12 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
     except _HANDLED as exc:
         if isinstance(exc, runner.RunRefused):
             result.agy_version = exc.version
+        _drop_run_output(result)
         status, reason = _error_outcome(exc)
         return _fail(result, status, reason, as_json)
-    classified = runner.classify(run, schema=schema is not None, timeout_s=args.timeout)
-    result.status = classified.status
-    result.reason = classified.reason
     result.agy_version = run.version
-    result.denials = classified.denials
-    result.tools_used = classified.tools_used
-    result.run_dir = str(run.run_dir)
-    result.result_path = str(run.run_dir / "result.md")
-    result.text = contract.inline_text(classified.text)
-    result.signal_received = classified.signal_received
-    full_text: Optional[str] = classified.text
+    _publish_run_dir(result, run.run_dir)
+    # The read check runs first so a failure while classifying cannot skip it.
     violating = readcheck.violations(
         run.stream,
         profile=args.profile,
@@ -314,6 +331,14 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
         denied=guard.denied,
         patterns=guard.patterns,
     )
+    classified = runner.classify(run, schema=schema is not None, timeout_s=args.timeout)
+    result.status = classified.status
+    result.reason = classified.reason
+    result.denials = classified.denials
+    result.tools_used = classified.tools_used
+    result.text = contract.inline_text(classified.text)
+    result.signal_received = classified.signal_received
+    full_text: Optional[str] = classified.text
     if violating:
         _withhold(result, run.run_dir, violating)
         full_text = None
@@ -327,9 +352,10 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
 
 
 def _overlay(args: argparse.Namespace) -> int:
-    root = _project_root()
+    project = _project()
+    root = project.root
     try:
-        rules = claude_rules.load_rules(root)
+        rules = project.rules()
     except claude_rules.SettingsError as exc:
         failed = contract.Result("error", profile=args.profile)
         return _fail(failed, "blocked-by-claude", f"Claude settings cannot be read: {exc}", True)
@@ -378,6 +404,14 @@ def _raise_signalled(signum: int, _frame: object) -> None:
     raise _Signalled(signum)
 
 
+def _finish_dropped(state: contract.Result) -> None:
+    _drop_run_output(state)
+    if state.run_dir is not None:
+        # The JSON line emitted afterwards still reports the outcome.
+        with contextlib.suppress(OSError, fsafe.UnsafePathError):
+            runner.write_result_json(Path(state.run_dir), contract.to_json(state))
+
+
 def main(argv: Sequence[str]) -> int:
     """Run one agy-hp command.
 
@@ -397,19 +431,15 @@ def main(argv: Sequence[str]) -> int:
             signal.signal(s, signal.SIG_IGN)
         state.status, state.signal_received, state.text = "interrupted", sig.signum, None
         state.reason = f"the wrapper received signal {sig.signum}"
-        if state.run_dir is not None:
-            # The signal can land after agy exited but before the post-run
-            # read check finished, so the files that could carry a denied
-            # read's content go unconditionally.
-            with contextlib.suppress(OSError):
-                _unlink_run_files(Path(state.run_dir))
-            # The JSON line below still reports the interruption.
-            with contextlib.suppress(OSError, fsafe.UnsafePathError):
-                runner.write_result_json(Path(state.run_dir), contract.to_json(state))
+        # The signal can land after agy exited but before the post-run read
+        # check finished, so the files that could carry a denied read's
+        # content go unconditionally.
+        _finish_dropped(state)
         return _emit(state, as_json)
     except Exception as exc:  # noqa: BLE001 - the JSON contract must hold on every path.
         state.status, state.text = "error", None
         state.reason = f"internal error: {type(exc).__name__}: {exc}"
+        _finish_dropped(state)
         return _emit(state, as_json)
     finally:
         for s, handler in previous.items():
@@ -430,11 +460,11 @@ def _dispatch(argv: Sequence[str], as_json: bool, state: contract.Result) -> int
     except UsageError as exc:
         return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
     if args.command == "preflight":
-        check = _launch_check(_project_root())
+        check = _launch_check(_project())
         print(json.dumps(locate.preflight(before_launch=lambda agy: check(agy, None))))
         return 0
     if args.command == "validate":
-        out = probes.validate_binary(before_launch=_launch_check(_project_root()))
+        out = probes.validate_binary(before_launch=_launch_check(_project()))
         print(json.dumps(out))
         return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
     if args.command == "overlay":

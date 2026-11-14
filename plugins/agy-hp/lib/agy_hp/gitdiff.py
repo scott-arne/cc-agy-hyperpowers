@@ -300,7 +300,14 @@ def build_review_diff(
     # a denied file saved before the content diff would slip through. Excluding
     # every denied tracked path binds the exclusion to the emitted diff.
     all_tracked = _split_z(_git(top, "ls-files", "-z"))
-    untracked = _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+    # A nested repository is listed as "sub/". Diffing /dev/null against a
+    # directory compares "sub/null", a path the Read check below never sees,
+    # so such entries are skipped.
+    untracked = [
+        p
+        for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+        if not p.endswith("/")
+    ]
     excluded = tuple(
         p for p in [*tracked, *untracked] if guards.path_matches(str(top / p), patterns)
     )

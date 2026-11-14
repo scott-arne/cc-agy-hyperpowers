@@ -388,3 +388,16 @@ def test_partial_clone_fails_closed_when_lazy_fetch_switch_is_ignored(
         gitdiff.build_review_diff(dst, "HEAD~1", [])
     assert info.value.status == "error"
     assert not marker.exists()
+
+
+def test_untracked_nested_repo_is_skipped(repo: Path) -> None:
+    # ls-files lists a nested repository as "sub/"; diffing /dev/null against
+    # a directory compares sub/null, a path the Read check never saw.
+    (repo / "a.txt").write_text("two\n")
+    sub = repo / "sub"
+    sub.mkdir()
+    _git(sub, "init", "-q")
+    (sub / "null").write_text("NESTED-SECRET\n")
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / "sub" / "null")])
+    assert "NESTED-SECRET" not in diff.text
+    assert "+two" in diff.text

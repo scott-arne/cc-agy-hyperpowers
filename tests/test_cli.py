@@ -10,7 +10,7 @@ from typing import Optional, cast
 
 import pytest
 
-from agy_hp import cli, events, expand, fsafe, guards, locate, readcheck, runner
+from agy_hp import cli, events, expand, fsafe, globmatch, guards, locate, readcheck, runner
 from conftest import DENY_MESSAGE, ev_init, ev_result, ev_step
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
@@ -135,7 +135,8 @@ def test_sealed_alias_and_inputs(project: Path, tmp_path: Path) -> None:
         argv = recorded(tmp_path)["argv"]
         assert isinstance(argv, list)
         assert f"### {note}\nNOTE-BODY" in argv[1]
-        overlay = json.loads(argv[argv.index("--settings") + 1])
+        overlay = recorded(tmp_path)["settings"]
+        assert isinstance(overlay, dict)
         sealed = "read_file(/)" in overlay["permissions"]["deny"]
         assert sealed is bool(extra)
         assert out["profile"] == ("sealed" if extra else "read-only")
@@ -158,9 +159,9 @@ def test_read_only_expands_read_globs(project: Path, tmp_path: Path) -> None:
     code, out = run_json("ask", "--format", "json", "--", "hi")
     assert (code, out["status"]) == (0, "ok")
     assert out["restricted"] == []
-    argv = recorded(tmp_path)["argv"]
-    assert isinstance(argv, list)
-    deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+    overlay = recorded(tmp_path)["settings"]
+    assert isinstance(overlay, dict)
+    deny = overlay["permissions"]["deny"]
     root = project.resolve()
     assert f"read_file({root / '.env'})" in deny
     assert f"read_file({root / 'a' / '.env'})" in deny
@@ -170,6 +171,31 @@ def test_read_only_expands_read_globs(project: Path, tmp_path: Path) -> None:
     # changes (record.json), so only the other rules must match exactly.
     preview_deny = preview["overlay"]["permissions"]["deny"]  # type: ignore[index]
     assert _not_complement(deny, root) == _not_complement(preview_deny, root)
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_nested_literal_read_rule_overlay_goes_by_file(project: Path, tmp_path: Path) -> None:
+    # 14 letters give 2**14 case spellings per root spelling; inline in argv
+    # that overlay is over 1 MiB, past macOS's ARG_MAX.
+    (project / "packages" / "web").mkdir(parents=True)
+    (project / "packages" / "web" / ".env").write_text("x")
+    settings(project, {"permissions": {"deny": ["Read(./packages/web/.env)"]}})
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (0, "ok"), out
+    data = recorded(tmp_path)
+    argv, overlay = data["argv"], data["settings"]
+    assert isinstance(argv, list)
+    assert isinstance(overlay, dict)
+    run_dir = Path(str(out["runDir"]))
+    assert argv[argv.index("--settings") + 1] == str(run_dir / "overlay.json")
+    assert ((run_dir / "overlay.json").stat().st_mode & 0o777) == 0o600
+    assert json.loads((run_dir / "overlay.json").read_text()) == overlay
+    deny = overlay["permissions"]["deny"]
+    root = project.resolve()
+    assert f"read_file({root / 'packages' / 'web' / '.env'})" in deny
+    if globmatch.CASE_INSENSITIVE:
+        assert f"read_file({root / 'PACKAGES' / 'Web' / '.ENV'})" in deny
+        assert len(deny) > 1 << 14
 
 
 def _not_complement(deny: list[str], root: Path) -> list[str]:
@@ -533,7 +559,7 @@ def test_sigint_after_run_withholds_run_files(
 
     monkeypatch.setattr(readcheck, "violations", interrupt)
     got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
-    assert (got, out["status"], out["text"]) == (130, "interrupted", None)
+    assert (got, out["status"], out["text"], out["resultPath"]) == (130, "interrupted", None, None)
     assert [p.name for p in run_dir.iterdir()] == ["result.json"]
 
 
@@ -728,3 +754,105 @@ def test_version_gate_refusal_reports_agy_version(
     assert (code, out["status"]) == (3, "not-ready")
     assert out["agyPath"]
     assert out["agyVersion"] == version
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_subdirectory_claude_settings_are_loaded(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude started in a package directory: its own settings, and relative
+    # specs resolved against it, must add denies on top of the top level's.
+    _init_repo(project)
+    # Short names keep the case variants well under the entry cap.
+    sub = project / "pk" / "fo"
+    (sub / "s").mkdir(parents=True)
+    (sub / "s" / "k").write_text("KEY")
+    (project / "s").mkdir()
+    (project / "s" / "t").write_text("TOP")
+    settings(sub, {"permissions": {"deny": ["Read(./s/**)"]}})
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(sub))
+    code, out = run_json("overlay")
+    assert code == 0
+    deny = out["overlay"]["permissions"]["deny"]  # type: ignore[index]
+    root = project.resolve()
+    assert out["restricted"] == []
+    # The walk denies the matched directory itself.
+    assert f"read_file({root / 'pk' / 'fo' / 's'})" in deny
+    # The same spec resolved against the top level is kept too.
+    assert f"read_file({root / 's'})" in deny
+    code, out = run_json("ask", "--format", "json", "--input", str(sub / "s" / "k"), "--", "hi")
+    assert (code, out["status"]) == (6, "blocked-by-claude"), out
+    assert not (tmp_path / "record.json").exists()
+    # agy's working directory stays the top level.
+    run_json("ask", "--format", "json", "--", "hi")
+    assert recorded(tmp_path)["cwd"] == str(root)
+
+
+CONTENT_FILES = ("result.md", "events.jsonl", "agy.log")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_unparseable_stream_drops_run_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "deep")
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["text"], out["resultPath"]) == (5, "error", None, None), out
+    run_dir = Path(str(out["runDir"]))
+    assert not any((run_dir / name).exists() for name in CONTENT_FILES)
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_exception_after_run_drops_run_files(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> runner.Classified:
+        msg = "classify failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(runner, "classify", boom)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["text"], out["resultPath"]) == (5, "error", None, None)
+    run_dir = Path(str(out["runDir"]))
+    assert not any((run_dir / name).exists() for name in CONTENT_FILES)
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "error"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_read_check_runs_before_classify(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A classify failure must not skip the check: it has already withheld.
+    order: list[str] = []
+    real_violations = readcheck.violations
+
+    def violations(*args: object, **kwargs: object) -> list[str]:
+        order.append("readcheck")
+        return real_violations(*args, **kwargs)  # type: ignore[arg-type]
+
+    def classify(*_args: object, **_kwargs: object) -> runner.Classified:
+        order.append("classify")
+        msg = "classify failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(readcheck, "violations", violations)
+    monkeypatch.setattr(runner, "classify", classify)
+    _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert order == ["readcheck", "classify"]
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_result_md_write_failure_drops_run_files(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_write = fsafe.write_new_file
+
+    def write(path: Path, data: bytes) -> None:
+        if path.name == "result.md":
+            msg = "disk full"
+            raise OSError(msg)
+        real_write(path, data)
+
+    monkeypatch.setattr(fsafe, "write_new_file", write)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["resultPath"]) == (5, "error", None)
+    run_dir = Path(str(out["runDir"]))
+    assert not any((run_dir / name).exists() for name in CONTENT_FILES)

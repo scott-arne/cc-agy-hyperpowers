@@ -35,6 +35,14 @@ SOFT_DENY_RE = re.compile(
 )
 
 
+class StreamError(Exception):
+    """An event line is valid JSON nested too deeply to parse.
+
+    It is raised rather than skipped: a skipped line could hide a completed
+    read from the post-run read check.
+    """
+
+
 @dataclass(frozen=True)
 class ToolStep:
     """The final state of one tool step."""
@@ -86,16 +94,22 @@ def parse_stream(text: str) -> Stream:
 
     :param text: Content of ``events.jsonl``.
     :returns: The parsed stream.
+    :raises StreamError: If a line nests too deeply for the JSON parser.
     """
     init_tools: Optional[frozenset[str]] = None
     steps: dict[tuple[str, int], ToolStep] = {}
     result_text: Optional[str] = None
     result_status: Optional[str] = None
-    for line in text.splitlines():
+    # Only "\n" ends an event: str.splitlines() also breaks on U+2028, U+2029
+    # and U+0085, which JSON allows raw inside strings.
+    for line in text.split("\n"):
         try:
             obj: object = json.loads(line)
         except ValueError:
             continue
+        except RecursionError as exc:
+            msg = "an agy event line is nested too deeply to check"
+            raise StreamError(msg) from exc
         if not isinstance(obj, dict):
             continue
         event = obj.get("event")
