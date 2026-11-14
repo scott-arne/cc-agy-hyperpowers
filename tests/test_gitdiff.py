@@ -144,18 +144,97 @@ def test_hostile_config_runs_no_helpers(repo: Path, tmp_path: Path) -> None:
     assert not marker.exists()
 
 
+def _helper(tmp_path: Path) -> tuple[Path, Path]:
+    marker = tmp_path / "marker"
+    helper = tmp_path / "helper.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    helper.chmod(0o755)
+    return helper, marker
+
+
+def test_driver_name_with_equals_is_disabled(repo: Path, tmp_path: Path) -> None:
+    helper, marker = _helper(tmp_path)
+    # git splits "-c key=value" at the first "=", so this name needs the
+    # environment route.
+    _git(repo, "config", "filter.a=b.clean", str(helper))
+    (repo / ".gitattributes").write_text("a.txt filter=a=b\n")
+    (repo / "a.txt").write_text("changed\n")
+    diff = gitdiff.build_review_diff(repo, None, [])
+    assert "+changed" in diff.text
+    assert not marker.exists()
+
+
+def test_inherited_git_config_env_cannot_readd_driver(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper, marker = _helper(tmp_path)
+    (repo / ".gitattributes").write_text("a.txt filter=env\n")
+    (repo / "a.txt").write_text("changed\n")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "filter.env.clean")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(helper))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'filter.env.clean={helper}'")
+    diff = gitdiff.build_review_diff(repo, None, [])
+    assert "+changed" in diff.text
+    assert not marker.exists()
+
+
+def test_dirty_submodule_filters_do_not_run(tmp_path: Path) -> None:
+    helper, marker = _helper(tmp_path)
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-q", "-b", "main")
+    _git(inner, "config", "user.email", "t@example.invalid")
+    _git(inner, "config", "user.name", "t")
+    (inner / "s.txt").write_text("old\n")
+    _git(inner, "add", "s.txt")
+    _git(inner, "commit", "-q", "-m", "s")
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    _git(outer, "init", "-q", "-b", "main")
+    _git(outer, "config", "user.email", "t@example.invalid")
+    _git(outer, "config", "user.name", "t")
+    (outer / "a.txt").write_text("one\n")
+    _git(outer, "add", "a.txt")
+    _git(outer, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "sm")
+    _git(outer, "commit", "-q", "-m", "sm")
+    modules = outer / ".git" / "modules" / "sm"
+    with (modules / "config").open("a") as f:
+        f.write(f'[filter "evil"]\n\tclean = {helper}\n')
+    (modules / "info").mkdir(exist_ok=True)
+    (modules / "info" / "attributes").write_text("s.txt filter=evil\n")
+    # Same size as the committed content, so git must read the file contents.
+    (outer / "sm" / "s.txt").write_text("new\n")
+    (outer / "a.txt").write_text("two\n")
+    diff = gitdiff.build_review_diff(outer, None, [])
+    assert "+two" in diff.text
+    assert not marker.exists()
+
+
+def test_subdirectory_root_still_excludes_restricted_paths(repo: Path) -> None:
+    (repo / "sub").mkdir()
+    (repo / "sub" / ".env").write_text("SECRET=1\n")
+    _git(repo, "add", "sub/.env")
+    _git(repo, "commit", "-q", "-m", "env")
+    (repo / "sub" / ".env").write_text("SECRET=2\n")
+    (repo / "a.txt").write_text("changed\n")
+    top = str(repo.resolve())
+    diff = gitdiff.build_review_diff(repo / "sub", None, [f"{top}/**/.env"])
+    assert "SECRET" not in diff.text
+    assert "+changed" in diff.text
+    assert diff.excluded == ("sub/.env",)
+
+
 def test_filter_overrides_cover_every_driver(repo: Path) -> None:
     _git(repo, "config", "filter.lfs.clean", "x")
     _git(repo, "config", "filter.a.b.process", "y")
-    opts = gitdiff.filter_overrides(repo)
-    for name in ("lfs", "a.b"):
-        for setting in (
-            f"filter.{name}.clean=",
-            f"filter.{name}.smudge=",
-            f"filter.{name}.process=",
-            f"filter.{name}.required=false",
-        ):
-            assert setting in opts
+    _git(repo, "config", "filter.a=b.clean", "z")
+    opts = dict(gitdiff.filter_overrides(repo))
+    for name in ("lfs", "a.b", "a=b"):
+        assert opts[f"filter.{name}.clean"] == ""
+        assert opts[f"filter.{name}.smudge"] == ""
+        assert opts[f"filter.{name}.process"] == ""
+        assert opts[f"filter.{name}.required"] == "false"
 
 
 def test_filter_overrides_empty_without_drivers(repo: Path) -> None:

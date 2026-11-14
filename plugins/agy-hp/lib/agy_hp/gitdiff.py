@@ -8,6 +8,7 @@ driver.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -23,15 +24,20 @@ GIT: tuple[str, ...] = ("git", "--no-pager", "-c", "core.fsmonitor=false")
 # --no-renames lists both sides of a rename or copy as separate paths, so a
 # restricted source path is excluded on its own instead of hiding behind the
 # destination name.
-SAFE_DIFF: tuple[str, ...] = ("--no-ext-diff", "--no-textconv", "--no-renames")
+# --ignore-submodules=all keeps git from entering a submodule, whose own
+# config and attributes (outside the superproject's overrides) could name
+# filter drivers.
+SAFE_DIFF: tuple[str, ...] = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--ignore-submodules=all",
+)
+# Named so the status strings are not bare literals in raise statements.
+_USAGE = "usage-error"
+_ERROR = "error"
 # Subsection names may contain dots ("filter.a.b.clean"), so the driver name
 # is everything between "filter." and the last dot.
-# Named so the status strings are not bare literals in raise statements.
-_USAGE = "usage-error"
-_ERROR = "error"
-# Named so the status strings are not bare literals in raise statements.
-_USAGE = "usage-error"
-_ERROR = "error"
 FILTER_KEYS_RE = r"^filter\..+\.(clean|smudge|process|required)$"
 
 
@@ -56,18 +62,45 @@ class ReviewDiff:
     excluded: tuple[str, ...]
 
 
-def _run(root: Path, *args: str, config: Sequence[str] = ()) -> subprocess.CompletedProcess[bytes]:
+def _child_env(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
+    # Inherited GIT_CONFIG_* entries are dropped so the caller's environment
+    # cannot re-add a filter driver or collide with the numbered entries below.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "GIT_CONFIG_PARAMETERS"
+        and not re.fullmatch(r"GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)", k)
+    }
+    if overrides:
+        # Unlike "-c key=value", the environment form accepts keys that
+        # contain "=".
+        env["GIT_CONFIG_COUNT"] = str(len(overrides))
+        for n, (key, value) in enumerate(overrides):
+            env[f"GIT_CONFIG_KEY_{n}"] = key
+            env[f"GIT_CONFIG_VALUE_{n}"] = value
+    return env
+
+
+def _run(
+    root: Path, *args: str, overrides: Sequence[tuple[str, str]] = ()
+) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        [*GIT, *config, *args],
+        [*GIT, *args],
         cwd=root,
+        env=_child_env(overrides),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
     )
 
 
-def _git(root: Path, *args: str, ok: tuple[int, ...] = (0,), config: Sequence[str] = ()) -> bytes:
-    proc = _run(root, *args, config=config)
+def _git(
+    root: Path,
+    *args: str,
+    ok: tuple[int, ...] = (0,),
+    overrides: Sequence[tuple[str, str]] = (),
+) -> bytes:
+    proc = _run(root, *args, overrides=overrides)
     if proc.returncode not in ok:
         detail = proc.stderr.decode("utf-8", "replace").strip()
         msg = f"git {args[0]} failed: {detail}"
@@ -79,37 +112,36 @@ def _split_z(raw: bytes) -> list[str]:
     return [p for p in raw.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
-def filter_overrides(root: Path) -> list[str]:
-    """Return ``-c`` options that disable every configured filter driver.
+def filter_overrides(root: Path) -> list[tuple[str, str]]:
+    """Return config entries that disable every configured filter driver.
 
     A clean or process filter runs whenever git reads a working-tree file
     for a diff; empty values disable the driver (verified against git with a
-    hostile ``.gitattributes``).
+    hostile ``.gitattributes``). The entries are passed through the
+    environment because a driver name may contain ``=``.
 
     :param root: Repository root.
-    :returns: Options to place before the git subcommand.
+    :returns: ``(key, value)`` pairs for ``GIT_CONFIG_KEY_n``/``VALUE_n``.
     """
     # `config --get-regexp` exits 1 when nothing matches.
-    raw = _git(root, "config", "--name-only", "--get-regexp", FILTER_KEYS_RE, ok=(0, 1))
+    raw = _git(root, "config", "--null", "--get-regexp", FILTER_KEYS_RE, ok=(0, 1))
+    # NUL ends each record; "\n" separates key from value. Config keys cannot
+    # contain a newline, so the first "\n" ends the key.
     # fullmatch, not match: "$" would accept a key with a trailing newline.
-    # Splitting on "\n" only keeps odd Unicode line breaks inside one key.
     keys = [
         key
-        for key in raw.decode("utf-8", "surrogateescape").split("\n")
+        for record in raw.decode("utf-8", "surrogateescape").split("\0")
+        for key in [record.split("\n", 1)[0]]
         if re.fullmatch(FILTER_KEYS_RE, key)
     ]
     names = dict.fromkeys(key[len("filter.") : key.rindex(".")] for key in keys)
-    options: list[str] = []
+    options: list[tuple[str, str]] = []
     for name in names:
         options += [
-            "-c",
-            f"filter.{name}.clean=",
-            "-c",
-            f"filter.{name}.smudge=",
-            "-c",
-            f"filter.{name}.process=",
-            "-c",
-            f"filter.{name}.required=false",
+            (f"filter.{name}.clean", ""),
+            (f"filter.{name}.smudge", ""),
+            (f"filter.{name}.process", ""),
+            (f"filter.{name}.required", "false"),
         ]
     return options
 
@@ -148,7 +180,10 @@ def build_review_diff(
     if patterns is None:
         msg = "a Claude Read rule is malformed, so review diffs are refused"
         raise guards.Blocked(msg)
-    if repo_root(root) is None:
+    # Paths from --name-only are relative to the top level, so everything
+    # below runs from there.
+    top = repo_root(root)
+    if top is None:
         msg = f"{root} is not a git repository"
         raise DiffError(_USAGE, msg)
     target = "HEAD"
@@ -156,28 +191,28 @@ def build_review_diff(
         if base.startswith("-"):
             msg = "--base must not start with '-'"
             raise DiffError(_USAGE, msg)
-        proc = _run(root, "merge-base", base, "HEAD")
+        proc = _run(top, "merge-base", base, "HEAD")
         if proc.returncode != 0:
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
         target = proc.stdout.decode().strip()
-    neutral = filter_overrides(root)
+    neutral = filter_overrides(top)
     tracked = _split_z(
-        _git(root, "diff", "--name-only", "-z", *SAFE_DIFF, target, "--", config=neutral)
+        _git(top, "diff", "--name-only", "-z", *SAFE_DIFF, target, "--", overrides=neutral)
     )
-    untracked = _split_z(_git(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    untracked = _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
     excluded = tuple(
-        p for p in [*tracked, *untracked] if guards.path_matches(str(root / p), patterns)
+        p for p in [*tracked, *untracked] if guards.path_matches(str(top / p), patterns)
     )
     exclude_specs = [f":(exclude,literal){p}" for p in tracked if p in excluded]
-    parts = [_git(root, "diff", *SAFE_DIFF, target, "--", ".", *exclude_specs, config=neutral)]
+    parts = [_git(top, "diff", *SAFE_DIFF, target, "--", ".", *exclude_specs, overrides=neutral)]
     for path in untracked:
         if path in excluded:
             continue
         # --no-index exits 1 when the files differ, which is the normal case here.
         parts.append(
             _git(
-                root,
+                top,
                 "diff",
                 "--no-index",
                 *SAFE_DIFF,
@@ -185,7 +220,7 @@ def build_review_diff(
                 "/dev/null",
                 path,
                 ok=(0, 1),
-                config=neutral,
+                overrides=neutral,
             )
         )
     text = b"".join(parts).decode("utf-8", "replace")
