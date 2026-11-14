@@ -27,6 +27,8 @@ TERM_GRACE_S = 5.0
 RUN_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 PROMPT_CAP_BYTES = 100 * 1024
 PRUNE_AGE_S = 7 * 86400
+# Kept well under PRUNE_AGE_S so pruning can never remove a live run.
+MAX_TIMEOUT_S: int = 86400
 # agy reports authentication failures as model errors (spec fact 6).
 AUTH_SIGNATURES: tuple[str, ...] = (
     "authentication required",
@@ -190,13 +192,16 @@ def run_agy(req: RunRequest) -> RunResult:
     :param req: The run request.
     :returns: The run result.
     :raises locate.LocateError: If the version cannot be read.
-    :raises RunRefused: If the prompt is oversized, or the version is below
-        the floor or not validated.
+    :raises RunRefused: If the prompt is oversized, the timeout is out of
+        range, or the version is below the floor or not validated.
     :raises fsafe.UnsafePathError: If the cache or run root is unsafe.
     """
     oversize = prompt_size_error(req.prompt)
     if oversize is not None:
         raise RunRefused("usage-error", oversize)  # noqa: EM101
+    bad_timeout = timeout_error(req.timeout_s)
+    if bad_timeout is not None:
+        raise RunRefused("usage-error", bad_timeout)  # noqa: EM101
     version = locate.read_version(req.agy.path)
     if not locate.meets_floor(version):
         msg = f"agy {version} is older than {locate.MIN_VERSION_TEXT}; run `agy update`"
@@ -413,6 +418,19 @@ def prompt_size_error(prompt: str) -> Optional[str]:
     return f"prompt is {size} bytes; the limit is {PROMPT_CAP_BYTES} bytes (100 KiB)"
 
 
+def timeout_error(timeout_s: int) -> Optional[str]:
+    """Return a reason if ``timeout_s`` is outside 1 to ``MAX_TIMEOUT_S``.
+
+    :param timeout_s: The requested timeout in seconds.
+    :returns: ``None`` when it is acceptable.
+    """
+    if timeout_s < 1:
+        return f"timeout is {timeout_s} s; it must be at least 1 s"
+    if timeout_s > MAX_TIMEOUT_S:
+        return f"timeout is {timeout_s} s; the limit is {MAX_TIMEOUT_S} s (24 h)"
+    return None
+
+
 def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
     result: RunResult, *, schema: bool, timeout_s: int
 ) -> Classified:
@@ -437,13 +455,14 @@ def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
         reason = f"the wrapper watchdog fired after {timeout_s + WATCHDOG_GRACE_S} s"
         return Classified("timeout", reason, None, [], None, used)
     if outcome.returncode != 0:
-        if outcome.elapsed_s >= timeout_s:
-            reason = f"agy's {timeout_s} s print timeout elapsed"
-            return Classified("timeout", reason, None, [], None, used)
+        # Auth is checked first: a late auth failure also exceeds the timeout.
         combined = f"{result.text}\n{result.stderr}\n{result.log_text}".lower()
         if any(sig in combined for sig in AUTH_SIGNATURES):
             reason = "agy reported an authentication or model problem; run `agy-hp preflight`"
             return Classified("not-ready", reason, None, [], None, used)
+        if outcome.elapsed_s >= timeout_s:
+            reason = f"agy's {timeout_s} s print timeout elapsed"
+            return Classified("timeout", reason, None, [], None, used)
         first = next((ln.strip() for ln in result.stderr.splitlines() if ln.strip()), "")
         return Classified(
             "error", f"agy exited {outcome.returncode}: {first}", None, [], None, used
@@ -488,6 +507,14 @@ def prune_runs(now: Optional[float] = None) -> int:
     :returns: Number of directories removed.
     """
     if not shutil.rmtree.avoids_symlink_attacks:
+        return 0
+    cache = fsafe.cache_root()
+    if not cache.exists() and not cache.is_symlink():
+        return 0
+    try:
+        # Same check the run path applies; it never creates an existing dir.
+        fsafe.ensure_private_dir(cache)
+    except fsafe.UnsafePathError:
         return 0
     root = runs_root()
     try:

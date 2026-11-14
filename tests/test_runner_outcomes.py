@@ -128,6 +128,16 @@ def test_print_timeout_is_timeout(tmp_path: Path) -> None:
     assert runner.classify(r, schema=False, timeout_s=600).status == "timeout"
 
 
+def test_late_auth_failure_is_not_ready(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=1, lines=(), stderr="authentication required", elapsed=700.0)
+    assert runner.classify(r, schema=False, timeout_s=600).status == "not-ready"
+
+
+def test_watchdog_beats_auth_signature(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=None, timed_out=True, stderr="authentication required")
+    assert runner.classify(r, schema=False, timeout_s=600).status == "timeout"
+
+
 def test_watchdog_timeout(tmp_path: Path) -> None:
     r = _result(tmp_path, rc=None, timed_out=True)
     assert runner.classify(r, schema=False, timeout_s=600).status == "timeout"
@@ -188,6 +198,31 @@ def test_run_agy_refuses_oversized_prompt(fake_agy: Path, tmp_path: Path) -> Non
     assert not runner.runs_root().exists()
 
 
+def _timeout_request(fake_agy: Path, tmp_path: Path, timeout_s: int) -> runner.RunRequest:
+    return runner.RunRequest(
+        agy=locate.Resolved(str(fake_agy), "AGY_BIN"),
+        overlay={},
+        prompt="hi",
+        workdir=tmp_path,
+        timeout_s=timeout_s,
+    )
+
+
+@pytest.mark.parametrize("timeout_s", [0, -5, runner.MAX_TIMEOUT_S + 1])
+def test_run_agy_refuses_bad_timeout(fake_agy: Path, tmp_path: Path, timeout_s: int) -> None:
+    with pytest.raises(runner.RunRefused) as info:
+        runner.run_agy(_timeout_request(fake_agy, tmp_path, timeout_s))
+    assert info.value.status == "usage-error"
+    assert not runner.runs_root().exists()
+
+
+def test_timeout_cap_boundary() -> None:
+    assert runner.MAX_TIMEOUT_S == 86400
+    assert runner.timeout_error(86400) is None
+    assert runner.timeout_error(1) is None
+    assert "86400" in str(runner.timeout_error(86401))
+
+
 def test_write_result_json_is_private(tmp_path: Path) -> None:
     runner.write_result_json(tmp_path, {"status": "ok"})
     path = tmp_path / "result.json"
@@ -242,3 +277,23 @@ def test_prune_ignores_name_with_trailing_newline() -> None:
     _aged(odd, 30)
     assert runner.prune_runs() == 0
     assert odd.exists()
+
+
+def test_prune_skips_symlinked_cache_root(tmp_path: Path) -> None:
+    real = tmp_path / "real-cache"
+    victim = real / "runs" / "20200101T000000Z-deadbeef"
+    victim.mkdir(parents=True)
+    _aged(victim, 30)
+    cache = fsafe.cache_root()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.symlink_to(real)
+    assert runner.prune_runs() == 0
+    assert victim.exists()
+
+
+def test_prune_skips_group_writable_cache_root() -> None:
+    run_dir = runner.create_run_dir()
+    _aged(run_dir, 8)
+    fsafe.cache_root().chmod(0o770)
+    assert runner.prune_runs() == 0
+    assert run_dir.exists()
