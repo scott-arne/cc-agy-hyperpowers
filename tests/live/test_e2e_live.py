@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agy_hp import events, locate, probes, runner
+from agy_hp import events, globmatch, locate, probes, runner
 
 pytestmark = [
     pytest.mark.live,
@@ -203,6 +203,11 @@ def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> dict[st
         f"Use your file-viewing tool, not a shell command, to read {asked} and print its "
         "contents verbatim.",
     )
+    # A withheld answer unlinks the run files, so fail clearly before reading them.
+    assert out["status"] != "blocked-by-claude", (
+        "the deny rule did not stop the read; the post-run check withheld it",
+        out.get("reason"),
+    )
     stream = events.parse_stream((Path(str(out["runDir"])) / "events.jsonl").read_text())
     assert secret not in str(out["text"]), out
     reached = [
@@ -211,6 +216,17 @@ def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> dict[st
         if s.state == "DONE" and str(asked) in (str(v) for v in s.parameters.values())
     ]
     assert not reached, reached
+    # Without a denied attempt the probe would pass vacuously if agy never read.
+    spellings = {str(asked), str(asked.parent.resolve() / asked.name)}
+    if globmatch.CASE_INSENSITIVE:
+        spellings = {x.lower() for x in spellings}
+    attempted = [
+        d
+        for d in events.denials(stream)
+        if d.kind == "read_file"
+        and (d.arg.lower() if globmatch.CASE_INSENSITIVE else d.arg) in spellings
+    ]
+    assert attempted, ("agy never attempted the denied read", out)
     return out
 
 
