@@ -299,13 +299,20 @@ Overlay keys:
 - `permissions.deny` includes `command(regex:.*)`, `write_file(/)`,
   `mcp(regex:.*)` and `execute_url(regex:.*)`.
 
-Argv: `--sandbox`, `--mode plan`, `--disable-slash-commands`,
-`--output-format stream-json`, `--print-timeout <timeout>s` (default 600),
-`--log-file <run dir>/agy.log`. `--mode plan` stays although agy reports it
+Argv: `--settings <run dir>/overlay.json`, `--sandbox`, `--mode plan`,
+`--disable-slash-commands`, `--output-format stream-json`,
+`--print-timeout <timeout>s` (default 600), `--log-file <run dir>/agy.log`.
+`--settings` takes the overlay inline or as a file path; the wrapper always
+passes the path of the private `overlay.json` it writes in the run
+directory, because case-variant denies can make the overlay larger than a
+single argument may be (Linux allows 128 KiB) or than the whole argv may be
+(macOS ARG_MAX is 1 MiB). `--mode plan` stays although agy reports it
 inert with slash commands disabled (fact 12); nothing relies on it.
 The working directory is the repository root (`git rev-parse
 --show-toplevel` from `CLAUDE_PROJECT_DIR` or the current directory; the
-current directory when not in a repository).
+current directory when not in a repository). It stays the repository root
+when Claude was started in a subdirectory; that directory's own settings
+are still read (see "Claude rule sources").
 
 The overlay never contains `permissions.allow` or `permissions.ask` and
 never sets `toolPermission` to anything else. Callers can pass only
@@ -413,7 +420,12 @@ check.
   and `managed-settings.d/*.json` (macOS); `/etc/claude-code/managed-settings.json`
   and `managed-settings.d/*.json` (Linux).
 - User: `~/.claude/settings.json`.
-- Project: `<root>/.claude/settings.json`, `<root>/.claude/settings.local.json`.
+- Project: `<dir>/.claude/settings.json` and `<dir>/.claude/settings.local.json`,
+  for `<dir>` the repository root and, when it differs, the directory
+  Claude was started in (`CLAUDE_PROJECT_DIR`, else the current directory).
+  When the two differ, every project-relative `Read` pattern (`x/y` or
+  `./x`, from any layer) is resolved against both, and both absolute
+  patterns are used. This only adds denies.
 
 The effective rule set is the union of every layer's `permissions.deny` and
 `permissions.ask`, plus every `sandbox.filesystem.denyRead` path as a
@@ -439,7 +451,8 @@ is first resolved to an absolute glob:
   a superset of the root-relative reading and the gitignore convention.
 - **Rooted pattern**: `//abs/x` (absolute), `~/x` (home), `/x` (relative to
   the settings file's directory), `x/y` or `./x` (relative to the project
-  root) resolve to that absolute glob.
+  root, and also to the directory Claude was started in when that differs)
+  resolve to that absolute glob.
 
 Its **static prefix** is the longest leading run of path segments without
 glob characters (`*`, `?`, `[`).
@@ -539,6 +552,13 @@ entry `{"category": "read_file", "rule": "post-run: <path>"}` per
 violating path, and `result.md`, `events.jsonl` and `agy.log` removed
 from the run directory because they can carry the content read. The check
 detects; it cannot recall content already sent to the model provider.
+It runs before the run is classified. If the wrapper fails or is
+interrupted once the run directory exists, so the check may not have run,
+those three files are removed too and `resultPath` is null. Event lines
+are split on `\n` only (JSON may carry U+2028, U+2029 and U+0085 raw
+inside strings), and an event line nested too deeply to parse makes the
+run `error` rather than being skipped, since a skipped line could hide a
+completed read.
 
 **Fail closed by category.** A `Read` or `WebFetch` rule that is malformed
 or cannot be expressed safely denies that whole category for the run
@@ -562,8 +582,11 @@ from its descriptor into `schema.json` in the run directory, and agy
 receives that snapshot's path, never the caller's path. If any `Read` rule
 is malformed, so no pattern can be resolved, every wrapper file read and
 every `review` is refused with `blocked-by-claude`.
-Diff paths that match are excluded with `:(exclude)<path>` pathspecs and
-listed in `restricted` under category `diff`.
+Every tracked path that matches is excluded with an
+`:(exclude,literal)<path>` pathspec, not only the paths the diff changes, so
+a denied file saved after the name scan stays out of the diff. Changed and
+untracked paths that match are listed in `restricted` under category
+`diff`; matching untracked paths are never diffed.
 
 **Self-check.** If an effective Claude deny **or ask** rule covers launching
 agy, the run stops with `blocked-by-claude` before agy starts. An ask rule
@@ -607,18 +630,29 @@ prompt does apply. Matching is conservative:
   non-ignored files (`git ls-files --others --exclude-standard -z`) are
   appended as new-file diffs via `git diff --no-index -- /dev/null <path>`,
   which leaves the index untouched; they pass the same Claude `Read` check
-  as tracked paths. An empty diff is a usage error. The diff never passes through Claude. Because the
+  as tracked paths. An untracked entry ending in `/` (a nested repository)
+  is skipped: diffing `/dev/null` against a directory would compare a path
+  inside it that the check never saw. An empty diff is a usage error. The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
-  core.fsmonitor=false ...` and diffs add `--no-ext-diff --no-textconv`.
+  core.fsmonitor=false ...` with `GIT_NO_LAZY_FETCH=1` and
+  `GIT_ALLOW_PROTOCOL=""` set (a partial clone's missing blob cannot start
+  a fetch or a transport helper), a 60 s timeout, and a cap on its captured
+  output: a diff over the 100 KiB prompt cap is `usage-error`, and any other
+  output (path and config listings) over 64 MiB is `error`. Diffs add
+  `--no-ext-diff --no-textconv --no-renames --ignore-submodules=all`.
   Before each diff that reads the working tree, the wrapper lists the
   configured filter drivers with `git --no-pager -c core.fsmonitor=false
-  config --name-only --get-regexp
+  config --null --get-regexp
   '^filter\..+\.(clean|smudge|process|required)$'` (driver names may
-  contain dots) and, for every driver name found, adds `-c filter.<name>.clean= -c filter.<name>.smudge=
-  -c filter.<name>.process= -c filter.<name>.required=false` (empty values
-  disable a driver; verified against git with a hostile `.gitattributes`).
-  Together these keep repository configuration from making git run helper
-  programs.
+  contain dots) and, for every driver name found, sets
+  `filter.<name>.clean`, `filter.<name>.smudge` and `filter.<name>.process`
+  to empty and `filter.<name>.required` to `false` (empty values disable a
+  driver; verified against git with a hostile `.gitattributes`). These
+  entries are passed as `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and
+  `GIT_CONFIG_VALUE_<n>`, which accept a driver name containing `=`; the
+  inherited `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`
+  and `GIT_CONFIG_VALUE_<n>` are removed first. Together these keep
+  repository configuration from making git run helper programs.
 - `agy-hp overlay [--profile ... | --sealed]` prints the overlay and argv
   that a run would use, for inspection and debugging.
 - `agy-hp validate` runs the rule validation probes against the resolved
@@ -629,7 +663,8 @@ prompt does apply. Matching is conservative:
 ### Prompt delivery
 
 v1 uses one fixed transport: the prompt is the value of `-p` in argv,
-`--output-format stream-json` makes stdout one JSON event per line (fact
+the overlay is read by agy from `<run dir>/overlay.json` (`--settings
+<path>`, never inline), `--output-format stream-json` makes stdout one JSON event per line (fact
 7), the wrapper saves the events to `events.jsonl`, and the final answer is
 `result.response` of the `result` event. Prompts larger than 100 KiB (UTF-8 bytes) fail with
 `usage-error` before agy starts (below Linux's 128 KiB single-argument
@@ -655,7 +690,8 @@ denied. Lines that are not JSON objects are ignored. A run with no
 ### Run directory
 
 `~/.cache/agy-hp/runs/<UTC timestamp>-<8 hex>/` holds `prompt.md`,
-`schema.json` (when `--schema` is given), `overlay.json`, `argv.json`, `events.jsonl`, `agy.log`, `result.md` and `result.json`.
+`schema.json` (when `--schema` is given), `overlay.json` (the file agy's
+`--settings` names), `argv.json`, `events.jsonl`, `agy.log`, `result.md` and `result.json`.
 These hold repository content, so:
 
 - umask `077`; directories `0700`, files `0600`, created exclusively
@@ -690,8 +726,9 @@ parent chain at the time of the snapshot are terminated. With commands
 denied, agy's own helper processes are the only descendants.
 
 After SIGINT or SIGTERM the run ends with status `interrupted` and exit
-code 130 or 143 respectively; `result.json` is written, `text` is null, and
-`--format json` output is still emitted.
+code 130 or 143 respectively; `result.json` is written, `text` and
+`resultPath` are null, `result.md`, `events.jsonl` and `agy.log` are
+removed, and `--format json` output is still emitted.
 
 ### Output
 
@@ -801,7 +838,8 @@ The commands return agy's answer and the footer, with no added commentary.
   are rejected.
 - **CLI**: `--sealed` selects the sealed profile for `ask`, `review` and
   `overlay`; `--input` files appear under their headers in both profiles.
-- **Runner**: a fake `agy` script records argv and the `--settings` value,
+- **Runner**: a fake `agy` script records argv and the settings file that
+  `--settings` names, read at launch,
   and replays canned stream-json for ok, a deny-rule ERROR step, an
   auto-deny ERROR step, a non-permission tool error (not a denial), DONE
   steps that fill `toolsUsed` (including `search_web`), auth failure, a
