@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, NoReturn, Optional
 
@@ -21,6 +22,7 @@ from agy_hp import (
     locate,
     overlay,
     probes,
+    readcheck,
     runner,
     translate,
 )
@@ -169,22 +171,34 @@ def _publish_run_dir(result: contract.Result, run_dir: Path) -> None:
     result.result_path = str(run_dir / "result.md")
 
 
+@dataclass(frozen=True)
+class _ReadGuard:
+    """What the post-run read check needs from the launch."""
+
+    root: Path
+    denied: frozenset[tuple[int, int]]
+    patterns: Optional[list[str]]
+
+
 def _expand_reads(
     translated: translate.Translated, root: Path, patterns: Optional[list[str]]
-) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+) -> tuple[tuple[str, ...], list[dict[str, str]], frozenset[tuple[int, int]]]:
     # Only the read-only profile calls this. With read_file(/) already denied
     # (bare Read or a fail-closed rule) there is nothing left to deny.
     # Otherwise the workspace complement is listed even without an expansion
     # glob, because agy's own workspace boundary has gaps (spec fact 14).
     if translate.READ_ALL in translated.deny:
-        return (), []
-    found = expand.launch_denies(root, translated.expand, patterns or ())
-    return found.deny_paths, [{"category": c, "rule": r} for c, r in found.restricted]
+        return (), [], frozenset()
+    found = expand.launch_denies(
+        root, translated.expand, patterns or (), literal=expand.literal_paths(translated.deny)
+    )
+    restricted = [{"category": c, "rule": r} for c, r in found.restricted]
+    return found.deny_paths, restricted, found.inodes
 
 
 def _execute(
     args: argparse.Namespace, result: contract.Result
-) -> tuple[runner.RunResult, Optional[bytes]]:
+) -> tuple[runner.RunResult, Optional[bytes], _ReadGuard]:
     schema: Optional[bytes] = None
     _check_values(args)
     root, home = _project_root(), Path.home()
@@ -203,9 +217,10 @@ def _execute(
         schema = _read_bounded(args.schema, patterns, runner.PROMPT_CAP_BYTES)
     translated = translate.translate(rules, project_root=root, home=home)
     expanded: tuple[str, ...] = ()
+    denied: frozenset[tuple[int, int]] = frozenset()
     restricted += [{"category": c, "rule": r} for c, r in translated.restricted]
     if args.profile == "read-only":
-        expanded, walk_restricted = _expand_reads(translated, root, patterns)
+        expanded, walk_restricted, denied = _expand_reads(translated, root, patterns)
         restricted += walk_restricted
     result.restricted = restricted
     request = runner.RunRequest(
@@ -220,7 +235,7 @@ def _execute(
         pre_launch=lambda argv: guards.check_launch(rules, agy, argv),
         on_run_dir=lambda run_dir: _publish_run_dir(result, run_dir),
     )
-    return runner.run_agy(request), schema
+    return runner.run_agy(request), schema, _ReadGuard(root, denied, patterns)
 
 
 _HANDLED = (
@@ -251,10 +266,27 @@ def _error_outcome(exc: Exception) -> tuple[str, str]:
     return "error", str(exc)
 
 
+def _withhold(result: contract.Result, run_dir: Path, violating: list[str]) -> None:
+    # The status overrides whatever the run itself ended in, because the
+    # content has already reached the model provider. The unlinked files are
+    # the ones that can carry that content.
+    result.status = "blocked-by-claude"
+    result.reason = f"agy read a path that policy forbids: {violating[0]}"
+    result.text = None
+    result.result_path = None
+    result.restricted = [
+        *result.restricted,
+        *({"category": "read_file", "rule": f"post-run: {p}"} for p in violating),
+    ]
+    for name in ("result.md", "events.jsonl", "agy.log"):
+        with contextlib.suppress(FileNotFoundError):
+            (run_dir / name).unlink()
+
+
 def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Result) -> int:
     result.profile, result.model = args.profile, args.model
     try:
-        run, schema = _execute(args, result)
+        run, schema, guard = _execute(args, result)
     except _HANDLED as exc:
         if isinstance(exc, runner.RunRefused):
             result.agy_version = exc.version
@@ -270,13 +302,24 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
     result.result_path = str(run.run_dir / "result.md")
     result.text = contract.inline_text(classified.text)
     result.signal_received = classified.signal_received
+    full_text: Optional[str] = classified.text
+    violating = readcheck.violations(
+        run.stream,
+        profile=args.profile,
+        root=guard.root,
+        denied=guard.denied,
+        patterns=guard.patterns,
+    )
+    if violating:
+        _withhold(result, run.run_dir, violating)
+        full_text = None
     try:
         runner.write_result_json(run.run_dir, contract.to_json(result))
     except (OSError, fsafe.UnsafePathError) as exc:
         result.status, result.text = "error", None
         result.reason = f"cannot write result.json: {exc}"
         return _emit(result, as_json)
-    return _emit(result, as_json, classified.text)
+    return _emit(result, as_json, full_text)
 
 
 def _overlay(args: argparse.Namespace) -> int:
@@ -292,7 +335,7 @@ def _overlay(args: argparse.Namespace) -> int:
     walk_restricted: list[dict[str, str]] = []
     if args.profile == "read-only":
         patterns = guards.read_patterns(rules, project_root=root, home=home)
-        expanded, walk_restricted = _expand_reads(translated, root, patterns)
+        expanded, walk_restricted, _inodes = _expand_reads(translated, root, patterns)
     ovl = overlay.build_overlay(args.profile, translated, expanded)
     try:
         agy = locate.resolve_agy()

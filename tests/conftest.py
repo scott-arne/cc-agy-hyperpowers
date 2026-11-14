@@ -138,7 +138,7 @@ elif mode == "toolerror":
 elif mode == "tools":
     step(1, "search_web", "ACTIVE", {{"query": "q"}})
     step(1, "search_web", "DONE", {{"query": "q"}})
-    step(2, "read_file", "DONE", {{"Path": "/w/f"}})
+    step(2, "read_file", "DONE", {{"Path": os.environ.get("FAKE_AGY_READ", "/w/f")}})
     result("fake answer")
 elif mode == "noise":
     print("Loaded cached credentials.")

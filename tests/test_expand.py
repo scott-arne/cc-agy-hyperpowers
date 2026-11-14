@@ -188,6 +188,7 @@ def test_launch_denies_merge_the_complement_and_the_walk(
 ) -> None:
     # A fixed complement keeps the test independent of other processes'
     # entries in the shared temporary directory.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", False)
     ws = _tree(tmp_path) / "a" / "ws"
     (ws / ".env").write_text("x")
     fixed = expand.Expansion(("/elsewhere/x",), None, 3)
@@ -239,3 +240,124 @@ def test_expansion_denies_decomposed_name_when_folding(
     (ws / "a" / "c" / "café.txt").write_text("x")
     got = _expand(ws, "/**/caf\u00e9.txt")
     assert str(ws / "a" / "c" / "café.txt") in got.paths
+
+
+def _stat_id(path: Path) -> tuple[int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def _launch(
+    ws: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    globs: tuple[str, ...] = (),
+    literal: tuple[str, ...] = (),
+    cap: int = expand.ENTRY_CAP,
+) -> expand.Expansion:
+    # A fixed empty complement keeps the counts independent of the host's directories.
+    monkeypatch.setattr(expand, "complement", lambda _root, **_kw: expand.Expansion((), None, 0))
+    return expand.launch_denies(ws, globs, globs, cap=cap, literal=literal)
+
+
+def _spellings(rel: str) -> set[str]:
+    letters = [i for i, c in enumerate(rel) if c.isascii() and c.isalpha()]
+    out = set()
+    for mask in range(1 << len(letters)):
+        chars = list(rel)
+        for bit, i in enumerate(letters):
+            if mask >> bit & 1:
+                chars[i] = chars[i].swapcase()
+        out.add("".join(chars))
+    return out
+
+
+def test_case_variants_of_a_literal_rule(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    got = _launch(ws, monkeypatch, literal=(str(ws / ".env"),))
+    spellings = _spellings(".env")
+    assert len(spellings) == 8
+    assert set(got.paths) == {str(ws / s) for s in spellings} - {str(ws / ".env")}
+    assert got.visited == 7
+
+
+def test_case_variants_of_a_matched_glob_vary_directory_letters(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    got = _launch(ws, monkeypatch, globs=("/**/.env",))
+    assert str(ws / "A" / "B" / ".ENV") in got.paths
+    assert str(ws / "a" / "B" / ".eNv") in got.paths
+    # a/b/.env has 5 ASCII letters: 31 new spellings, none of them the original.
+    assert str(ws / "a" / "b" / ".env") in got.paths
+    assert {p for p in got.paths if p.lower() == str(ws / "a" / "b" / ".env").lower()} == {
+        str(ws / s) for s in _spellings("a/b/.env")
+    }
+
+
+def test_case_variants_cover_both_root_spellings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    real = (tmp_path / "real").resolve()
+    real.mkdir()
+    (real / ".env").write_text("x")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    got = _launch(link, monkeypatch, globs=("/**/.env",))
+    for root in (str(link), str(real)):
+        assert f"{root}/.ENV" in got.paths
+        assert f"{root}/.eNv" in got.paths
+
+
+def test_case_variants_skipped_when_case_sensitive(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", False)
+    got = _launch(ws, monkeypatch, literal=(str(ws / ".env"),))
+    assert got.paths == ()
+
+
+def test_case_variants_ignore_paths_outside_the_workspace(
+    ws: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    got = _launch(ws, monkeypatch, literal=(str(tmp_path / "other" / ".env"),))
+    assert got.paths == ()
+
+
+def test_case_variant_cap_counts_new_entries(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    assert _launch(ws, monkeypatch, literal=(str(ws / ".env"),), cap=7).failure is None
+    got = _launch(ws, monkeypatch, literal=(str(ws / ".env"),), cap=6)
+    assert got.failure is not None
+    assert got.deny_paths == ("/",)
+
+
+def test_case_variant_cap_is_checked_before_generating(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    # 2**60 spellings: generating them would never finish.
+    got = _launch(ws, monkeypatch, literal=(str(ws / ("a" * 60)),))
+    assert got.failure is not None
+    assert "case variants" in got.failure
+    assert got.deny_paths == ("/",)
+
+
+def test_launch_denies_record_inodes_of_denied_files(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", False)
+    (ws / "link").symlink_to(ws / "notes.md")
+    got = _launch(ws, monkeypatch, globs=("/**/.env", "/link"), literal=(str(ws / "notes.md"),))
+    assert {_stat_id(ws / ".env"), _stat_id(ws / "a" / ".env"), _stat_id(ws / "notes.md")} <= (
+        got.inodes
+    )
+    # Directories are not recorded: only files can be read.
+    assert _stat_id(ws / "a") not in got.inodes
+
+
+def test_literal_paths_picks_exact_read_denies() -> None:
+    deny = ("read_file(/w/.env)", "read_file(/)", "read_file(regex:.*)", "read_url(x)", "x")
+    assert expand.literal_paths(deny) == ("/w/.env",)

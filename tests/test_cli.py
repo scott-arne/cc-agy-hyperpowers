@@ -275,8 +275,10 @@ def test_outcomes(
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
-def test_tools_used_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tools_used_reported(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (project / "note.txt").write_text("x")
     monkeypatch.setenv("FAKE_AGY_MODE", "tools")
+    monkeypatch.setenv("FAKE_AGY_READ", str(project / "note.txt"))
     code, out = run_json("ask", "--format", "json", "--", "hi")
     assert (code, out["status"]) == (0, "ok")
     assert out["toolsUsed"] == ["read_file", "search_web"]
@@ -287,6 +289,42 @@ def test_tools_used_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     assert (run_dir / "events.jsonl").is_file()
     assert (run_dir / "result.md").read_text() == "fake answer"
+
+
+@pytest.mark.usefixtures("fake_agy")
+@pytest.mark.parametrize(
+    ("args", "read", "deny"),
+    [
+        (("ask",), ".env", ["Read(.env)"]),
+        (("ask",), ".ENV", ["Read(.env)"]),
+        (("ask",), "/", []),
+        (("ask", "--sealed"), "note.txt", []),
+    ],
+)
+def test_post_run_read_check_withholds_the_answer(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+    read: str,
+    deny: list[str],
+) -> None:
+    (project / ".env").write_text("secret")
+    (project / "note.txt").write_text("x")
+    if deny:
+        settings(project, {"permissions": {"deny": deny}})
+    asked = read if read == "/" else str(project / read)
+    monkeypatch.setenv("FAKE_AGY_MODE", "tools")
+    monkeypatch.setenv("FAKE_AGY_READ", asked)
+    code, out = run_json(*args, "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (6, "blocked-by-claude"), out
+    assert out["text"] is None
+    assert asked in str(out["reason"])
+    restricted = cast("list[dict[str, str]]", out["restricted"])
+    assert restricted[-1] == {"category": "read_file", "rule": f"post-run: {asked}"}
+    run_dir = Path(str(out["runDir"]))
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "blocked-by-claude"
+    for name in ("result.md", "events.jsonl", "agy.log"):
+        assert not (run_dir / name).exists()
 
 
 @pytest.mark.usefixtures("fake_agy")

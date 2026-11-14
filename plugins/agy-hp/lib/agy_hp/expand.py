@@ -11,16 +11,21 @@ agy 1.5.8 also lets reads under temporary directories through despite
 ``allowNonWorkspaceAccess: false`` (spec fact 14), so :func:`complement`
 lists every entry beside the path from ``/`` to the workspace root and the
 ``read-only`` profile denies each one by its exact path.
+
+agy compares deny rules case-sensitively while APFS does not (spec fact 15),
+so :func:`launch_denies` also denies every ASCII case spelling of each
+in-workspace exact path.
 """
 
-# ruff: noqa: PTH100, PTH114
+# ruff: noqa: PTH100, PTH114, PTH116
 # The os.path forms are deliberate: Path.resolve() follows symlinks, and these
 # checks need both the spelled and the resolved path.
 from __future__ import annotations
 
 import os
 import posixpath
-from dataclasses import dataclass
+import stat
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 from agy_hp import globmatch
@@ -41,6 +46,9 @@ class Expansion:
     # Entries counted toward the cap, so the walk continues the complement's
     # count instead of starting its own.
     visited: int = 0
+    # (st_dev, st_ino) of denied files, for the post-run read check. Excluded
+    # from equality so the path list stays the comparable part.
+    inodes: frozenset[tuple[int, int]] = field(default=frozenset(), compare=False)
 
     @property
     def deny_paths(self) -> tuple[str, ...]:
@@ -64,6 +72,17 @@ def _inside(path: str, base: str) -> bool:
     return path == base or path.startswith(base.rstrip("/") + "/")
 
 
+def _note_inode(inodes: set[tuple[int, int]], path: str) -> None:
+    # A denied file that cannot be stat'ed is skipped: the post-run check's
+    # path and workspace rules still apply to it. Directories are not read.
+    try:
+        info = os.stat(path)
+    except OSError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        inodes.add((info.st_dev, info.st_ino))
+
+
 @dataclass(frozen=True)
 class _Scope:
     # Globs may be resolved against either spelling of a symlinked root, so
@@ -82,12 +101,15 @@ class _Scope:
     def covered(self, paths: Sequence[str]) -> bool:
         return any(globmatch.covers(g, p) for g in self.read_globs for p in paths)
 
-    def denies(self, rel: str) -> tuple[tuple[str, ...], bool]:
-        # Returns the paths to deny for one entry and whether to prune it.
+    def denies(self, rel: str, inodes: set[tuple[int, int]]) -> tuple[tuple[str, ...], bool]:
+        # Returns the paths to deny for one entry and whether to prune it;
+        # the inode of a denied entry (or its link target) goes into `inodes`.
         own = self.spellings(rel)
         entry = posixpath.join(self.real, rel)
         if not os.path.islink(entry):
             hit = self.matched(own)
+            if hit:
+                _note_inode(inodes, entry)
             return (own if hit else ()), hit
         target = os.path.realpath(entry)
         out: list[str] = []
@@ -95,6 +117,8 @@ class _Scope:
             out += own
         if self.matched(own) and _inside(target, self.real):
             out += self.spellings(os.path.relpath(target, self.real))
+        if out:
+            _note_inode(inodes, entry)
         return tuple(out), False
 
 
@@ -132,6 +156,7 @@ def expand(
         return Expansion(scope.spellings(""), None, counted)
     errors: list[OSError] = []
     found: set[str] = set()
+    inodes: set[tuple[int, int]] = set()
     visited = counted
     for top, dirs, files in os.walk(real, onerror=errors.append):
         rel_top = os.path.relpath(top, real)
@@ -141,7 +166,9 @@ def expand(
             if visited > cap:
                 msg = f"glob expansion: more than {cap} entries under {lexical}"
                 return Expansion((), msg, visited)
-            paths, prune = scope.denies(name if rel_top == "." else posixpath.join(rel_top, name))
+            paths, prune = scope.denies(
+                name if rel_top == "." else posixpath.join(rel_top, name), inodes
+            )
             found.update(paths)
             if prune:
                 pruned.add(name)
@@ -150,7 +177,7 @@ def expand(
         err = errors[0]
         msg = f"glob expansion: cannot read {err.filename}: {err.strerror}"
         return Expansion((), msg, visited)
-    return Expansion(tuple(sorted(found)), None, visited)
+    return Expansion(tuple(sorted(found)), None, visited, frozenset(inodes))
 
 
 def _lineage(path: str) -> list[str]:
@@ -204,25 +231,118 @@ def complement(root: Path, *, cap: int = ENTRY_CAP) -> Expansion:
     return Expansion(tuple(sorted(found)), None, visited)
 
 
+def literal_paths(deny: Sequence[str]) -> tuple[str, ...]:
+    """Pick the exact-path ``read_file`` denies out of translated agy denies.
+
+    :param deny: :attr:`translate.Translated.deny`.
+    :returns: The absolute paths, excluding ``read_file(/)`` and regex rules.
+    """
+    prefix = "read_file("
+    return tuple(
+        d[len(prefix) : -1]
+        for d in deny
+        if d.startswith(prefix + "/") and d.endswith(")") and d != "read_file(/)"
+    )
+
+
+def _case_spellings(rel: str) -> list[str]:
+    # Every ASCII case spelling of `rel` except `rel` itself.
+    letters = [i for i, c in enumerate(rel) if c.isascii() and c.isalpha()]
+    out = []
+    for mask in range(1, 1 << len(letters)):
+        chars = list(rel)
+        for bit, i in enumerate(letters):
+            if mask >> bit & 1:
+                chars[i] = chars[i].swapcase()
+        out.append("".join(chars))
+    return out
+
+
+def case_variants(
+    root: Path, paths: Sequence[str], *, cap: int = ENTRY_CAP, counted: int = 0
+) -> Expansion:
+    """Spell each in-workspace path in every other ASCII case.
+
+    Only the part below the workspace root varies, and each variant is
+    emitted under every spelling of the root (spelled and real). The count
+    of ``2**k`` spellings for ``k`` letters is checked against ``cap``
+    before any spelling is generated. Paths outside the workspace get none.
+
+    :param root: Workspace root.
+    :param paths: Exact paths already denied.
+    :param cap: Maximum entries to count before failing closed.
+    :param counted: Entries already counted toward ``cap``.
+    :returns: The new paths only, or a failure reason.
+    """
+    lexical = os.path.normpath(os.path.abspath(root))
+    roots = tuple(dict.fromkeys((lexical, os.path.realpath(root))))
+    known = set(paths)
+    rels: dict[str, None] = {}
+    for path in paths:
+        base = next((r for r in roots if _inside(path, r)), None)
+        if base is not None and path != base:
+            rels[path[len(base) :].lstrip("/")] = None
+    total = counted
+    for rel in rels:
+        letters = sum(c.isascii() and c.isalpha() for c in rel)
+        emitted = sum(posixpath.join(r, rel) in known for r in roots)
+        total += (1 << letters) * len(roots) - emitted
+        if total > cap:
+            return Expansion((), f"case variants: more than {cap} entries", total)
+    found = {
+        posixpath.join(r, spelling)
+        for rel in rels
+        for spelling in _case_spellings(rel)
+        for r in roots
+    }
+    # Under a root spelling no rule emitted, the original spelling is still new.
+    found.update(posixpath.join(r, rel) for rel in rels for r in roots)
+    return Expansion(tuple(sorted(found - known)), None, total)
+
+
 def launch_denies(
-    root: Path, expand_globs: Sequence[str], read_globs: Sequence[str], *, cap: int = ENTRY_CAP
+    root: Path,
+    expand_globs: Sequence[str],
+    read_globs: Sequence[str],
+    *,
+    cap: int = ENTRY_CAP,
+    literal: Sequence[str] = (),
 ) -> Expansion:
     """Return every exact-path ``read_file`` deny a ``read-only`` run needs.
 
     The workspace complement is always listed; the workspace walk runs only
-    when an expansion glob exists. Both count toward one ``cap``, and a
-    failure in either fails the ``read_file`` category closed.
+    when an expansion glob exists. Where file names are case-insensitive,
+    every in-workspace exact path (from the walk or ``literal``) also gets
+    one deny per other ASCII case spelling. All of it counts toward one
+    ``cap``, and a failure in any part fails the ``read_file`` category
+    closed.
 
     :param root: Workspace root.
     :param expand_globs: Globs from :attr:`translate.Translated.expand`.
     :param read_globs: Every effective Read glob (:func:`guards.read_patterns`).
     :param cap: Maximum entries to count before failing closed.
+    :param literal: Exact paths from literal Read rules
+        (:func:`literal_paths`); they are already denied, so only their case
+        variants and inodes are added here.
     :returns: Sorted, distinct paths, or a failure reason.
     """
     outside = complement(root, cap=cap)
-    if outside.failure is not None or not expand_globs:
+    if outside.failure is not None:
         return outside
-    inside = expand(root, expand_globs, read_globs, cap=cap, counted=outside.visited)
-    if inside.failure is not None:
-        return inside
-    return Expansion(tuple(sorted({*outside.paths, *inside.paths})), None, inside.visited)
+    inside = Expansion((), None, outside.visited)
+    if expand_globs:
+        inside = expand(root, expand_globs, read_globs, cap=cap, counted=outside.visited)
+        if inside.failure is not None:
+            return inside
+    inodes = set(inside.inodes)
+    for path in literal:
+        _note_inode(inodes, path)
+    paths = tuple(sorted({*outside.paths, *inside.paths}))
+    visited = inside.visited
+    if globmatch.CASE_INSENSITIVE:
+        extra = case_variants(root, [*inside.paths, *literal], cap=cap, counted=visited)
+        if extra.failure is not None:
+            return extra
+        paths = tuple(sorted({*paths, *extra.paths}))
+        visited = extra.visited
+    return Expansion(paths, None, visited, frozenset(inodes))
