@@ -127,6 +127,17 @@ timeout, and has no way to select the agy binary.
   does not enforce for temp directories (fact 14); and documenting the gap,
   which leaves every file outside the workspace that no Claude rule denies
   within reach of agy's reads.
+- **Case-variant denies and a post-run read check.** Chosen: where file
+  names are case-insensitive (darwin), the `read-only` profile also denies
+  every ASCII case spelling of each in-workspace exact-path deny, below the
+  workspace root; and after every run the wrapper checks each completed
+  read step by device and inode and withholds the answer when agy reached a
+  denied file or left the workspace (see "Case variants" and "Post-run read
+  check"). Rejected: denying every agy read on case-insensitive volumes,
+  which makes `read-only` unusable on macOS; enumerating spellings of
+  absolute paths outside the workspace, which grows as 2^n in the path
+  length; and wrapping agy in a Seatbelt profile, which needs its own
+  design and is deferred.
 
 ## Measured agy behaviour (agy 1.5.7, 1.5.8 and 1.5.9, spikes of 2026-11-12, 2026-11-13 and 2026-11-14)
 
@@ -200,6 +211,13 @@ timeout, and has no way to select the agy binary.
     one run in three). With the outside directory under `~/.cache`, two runs
     were denied by headless auto-deny (`user denied permission for
     read_file(...)`). Other exemptions cannot be ruled out.
+15. agy 1.5.9 matches `read_file` deny rules case-sensitively on a
+    case-insensitive volume (2026-11-14): with `read_file(<ws>/.env)` in
+    the overlay, a read of `<ws>/.ENV` reached `DONE` and the nonce
+    appeared in the answer; with a workspace under `/private/tmp`, a read
+    of the denied sibling `outside/` spelled `OUTSIDE/` did the same.
+    `/USERS/<user>/.cache/...` was denied only by headless soft-deny, not
+    by a rule.
 
 ## Architecture
 
@@ -373,7 +391,12 @@ them. What else remains in `read-only` is reading: agy can read any workspace fi
 Claude rule denies, and fetch any URL the user's agy settings allow and no
 Claude rule denies. Everything read is sent to the model provider, and a
 URL fetch can carry data in the URL itself. `sealed` has neither exposure
-and is the default for `review`, the hyperpowers gate path.
+and is the default for `review`, the hyperpowers gate path. On a
+case-insensitive volume, a file read through a spelling no deny covers (a
+Unicode normalization variant, or a case variant of a path outside the
+workspace, which only agy's headless soft-deny stops outside temp
+directories; fact 15) reaches the model provider before the post-run read
+check withholds the answer from Claude.
 
 The translated path-prefix denies and the exact-path denies from glob
 expansion and the workspace complement are covered by the opt-in live suite, not by the blocking gate, and the `read_url`
@@ -487,6 +510,35 @@ for the run (`read_file(/)`) with the reason in `restricted`.
 `allowNonWorkspaceAccess: false` stays in the ceiling as defense in depth.
 Residual: an entry another process creates beside an ancestor after launch
 is not denied for that run; agy itself cannot create one.
+
+**Case variants.** agy compares `read_file` deny rules with the path
+case-sensitively, while APFS resolves names case-insensitively (fact 15).
+When `globmatch.CASE_INSENSITIVE` is true, every exact-path deny the
+`read-only` profile emits for a path inside the workspace (translated
+literal `Read` rules and glob expansion) is followed by one deny for each
+other ASCII case spelling of its part below the workspace root; the
+workspace root keeps the spellings already emitted. A path whose relative
+part has k ASCII letters has 2^k spellings. The count is computed before
+any spelling is generated and counts toward the shared 200000-entry cap;
+exceeding it fails the `read_file` category closed for the run with the
+reason in `restricted`. Complement entries get no variants. Unicode
+normalization variants are not enumerated; the post-run check covers them.
+
+**Post-run read check.** After agy exits, and before any answer leaves the
+wrapper, every step that reached `DONE` for a tool classified
+`governed:read_file` is checked. Its path parameter is resolved with
+`os.stat` (following symlinks). The read violates policy when: the profile
+is `sealed`; the step has no path parameter or the path cannot be stat'ed;
+its device and inode equal those of a file the launch-time expansion or a
+literal `Read` rule denied; the resolved real path matches a translated
+Claude `Read` rule under the same case folding as the guards; or no
+directory on its real path has the device and inode of the workspace root.
+On any violation the run ends `blocked-by-claude` (exit 6) with
+`text: null`, a `reason` naming the first violating path, one `restricted`
+entry `{"category": "read_file", "rule": "post-run: <path>"}` per
+violating path, and `result.md`, `events.jsonl` and `agy.log` removed
+from the run directory because they can carry the content read. The check
+detects; it cannot recall content already sent to the model provider.
 
 **Fail closed by category.** A `Read` or `WebFetch` rule that is malformed
 or cannot be expressed safely denies that whole category for the run
@@ -661,7 +713,7 @@ code 130 or 143 respectively; `result.json` is written, `text` is null, and
   | `agyPath`, `agyVersion` | string or null | null when not resolved |
   | `denials` | array of `{"tool": string, "target": string}` | empty when none detected |
   | `toolsUsed` | array of string | sorted tool names whose steps completed; empty when none or when the failure precedes the run |
-  | `restricted` | array of `{"category": string, "rule": string}` | categories denied by fail-closed translation, and diff paths excluded under category `diff` |
+  | `restricted` | array of `{"category": string, "rule": string}` | categories denied by fail-closed translation, diff paths excluded under category `diff`, and post-run read check violations (`post-run: <path>` under `read_file`) |
   | `runDir`, `resultPath` | string or null | null when the failure precedes run-directory creation |
   | `text` | string or null | final answer when it is 8 KiB or smaller, otherwise null |
 
@@ -682,7 +734,7 @@ code 130 or 143 respectively; `result.json` is written, `text` is null, and
 | `not-installed`, `not-ready` | 3 | binary or python3 missing, Python older than 3.9, version not validated, or not authenticated; known auth signatures (fact 6) map to `not-ready` with a hint to run preflight |
 | `timeout` | 4 | `--print-timeout` or wrapper watchdog (timeout + 30 s) fired; process group terminated |
 | `error` | 5 | any other failure, including unsafe run root, no `result` event or empty answer, schema-invalid output |
-| `blocked-by-claude` | 6 | self-check refused the run, a Claude settings file was unreadable, or a wrapper-read file matched a Claude read rule |
+| `blocked-by-claude` | 6 | self-check refused the run, a Claude settings file was unreadable, a wrapper-read file matched a Claude read rule, or the post-run read check withheld the answer |
 | `interrupted` | 130 / 143 | the wrapper received SIGINT / SIGTERM; agy was terminated |
 
 ## Slash commands
