@@ -20,10 +20,11 @@ from agy_hp import events, fsafe, locate
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from types import FrameType
 
 WATCHDOG_GRACE_S = 30
 TERM_GRACE_S = 5.0
+# How long each wait for agy lasts before recorded signals are checked.
+WAIT_SLICE_S = 0.1
 RUN_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 PROMPT_CAP_BYTES = 100 * 1024
 PRUNE_AGE_S = 7 * 86400
@@ -58,15 +59,6 @@ class RunRefused(Exception):  # noqa: N818 - contract name, not an error suffix
         self.status = status
         self.reason = reason
         self.version = version
-
-
-class _Interrupted(BaseException):
-    """Raised from the signal handler so a blocking wait unwinds promptly."""
-
-    def __init__(self, signum: int) -> None:
-        """Remember which signal interrupted the wait."""
-        super().__init__(signum)
-        self.signum = signum
 
 
 @dataclass(frozen=True)
@@ -250,10 +242,6 @@ def run_agy(req: RunRequest) -> RunResult:
     )
 
 
-def _raise_interrupted(signum: int, _frame: Optional[FrameType]) -> None:
-    raise _Interrupted(signum)
-
-
 def _ignore_signals() -> None:
     # Termination is bounded (TERM_GRACE_S), so a second Ctrl-C must not
     # abandon a half-killed process tree.
@@ -271,9 +259,11 @@ def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -
     out_fd = os.open(run_dir / "events.jsonl", flags, 0o600)
     err_fd = os.open(run_dir / "stderr.txt", flags, 0o600)
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    # Until `proc` is bound a raised interrupt would orphan the child, so
-    # signals are only recorded while Popen runs. Blocking them instead
-    # (pthread_sigmask) would hand the blocked mask to agy.
+    # While agy may be running, signals are only recorded: a handler that
+    # raised could unwind past terminate_tree and orphan agy, whether it
+    # landed while Popen ran, as a timeout was being handled or as a second
+    # Ctrl-C. The wait is sliced so a recorded signal is acted on promptly.
+    # Blocking signals instead (pthread_sigmask) would hand the mask to agy.
     pending: list[int] = []
     start = time.monotonic()
     try:
@@ -287,26 +277,33 @@ def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -
             stderr=err_fd,
             start_new_session=True,
         )
-        try:
-            for sig in previous:
-                signal.signal(sig, _raise_interrupted)
-            if pending:
-                _raise_interrupted(pending[0], None)
-            returncode = proc.wait(timeout=watchdog_s)
-        except subprocess.TimeoutExpired:
-            _ignore_signals()
+        deadline = time.monotonic() + watchdog_s
+        while not pending and proc.returncode is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=min(WAIT_SLICE_S, remaining))
+        if not pending and proc.returncode is not None:
+            return ProcessOutcome(proc.returncode, False, None, time.monotonic() - start)
+        _ignore_signals()
+        # A signal recorded up to this point wins over the timeout; any later
+        # one is ignored like a second Ctrl-C.
+        received = pending[0] if pending else None
+        pending.clear()
+        # A reaped agy is not signalled: its PID and group id may be reused.
+        if proc.returncode is None:
             terminate_tree(proc)
-            return ProcessOutcome(proc.returncode, True, None, time.monotonic() - start)
-        except _Interrupted as exc:
-            _ignore_signals()
-            terminate_tree(proc)
-            return ProcessOutcome(proc.returncode, False, exc.signum, time.monotonic() - start)
-        return ProcessOutcome(returncode, False, None, time.monotonic() - start)
+        return ProcessOutcome(proc.returncode, received is None, received, time.monotonic() - start)
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
         os.close(out_fd)
         os.close(err_fd)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        # A signal no outcome reported (Popen raised, or agy had already
+        # exited) goes to the caller's own handler instead of being lost.
+        if pending:
+            signal.raise_signal(pending[0])
 
 
 def _normalize(lstart: str) -> str:

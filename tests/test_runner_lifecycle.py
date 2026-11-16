@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -245,8 +246,6 @@ def test_signal_while_popen_runs_terminates_child(
     outcome: runner.ProcessOutcome | None = None
     try:
         outcome = runner._run_process(["agy"], tmp_path, run_dir, 60.0)
-    except runner._Interrupted:
-        pass  # the escaped interrupt is the bug; the orphan check reports it
     finally:
         orphans = [c.pid for c in children if c.poll() is None]
         for child in children:
@@ -258,3 +257,122 @@ def test_signal_while_popen_runs_terminates_child(
     assert outcome.signal_received == signal.SIGINT
     assert len(children) == 1
     assert _all_gone([children[0].pid])
+
+
+def _fake_agy_popen(
+    monkeypatch: pytest.MonkeyPatch, children: list[subprocess.Popen[bytes]]
+) -> None:
+    # argv ["agy"] starts a real `sleep 30` with runner's kwargs; other calls
+    # (terminate_tree's `ps`) are delegated.
+    real_popen = subprocess.Popen
+
+    def popen(argv: list[str], **kw: object) -> subprocess.Popen[bytes]:
+        if argv != ["agy"]:
+            return real_popen(argv, **kw)  # type: ignore[call-overload, no-any-return]
+        children.append(real_popen(["sleep", "30"], **kw))  # type: ignore[call-overload]
+        return children[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+
+def _signal_on_first_ignore(monkeypatch: pytest.MonkeyPatch, sig: int) -> None:
+    # Delivers `sig` as the termination path starts, before signals are
+    # ignored: the window a signal landing during timeout handling, or a
+    # second Ctrl-C, hits.
+    real_ignore = runner._ignore_signals
+    sent: list[int] = []
+
+    def ignore() -> None:
+        if not sent:
+            sent.append(sig)
+            os.kill(os.getpid(), sig)
+        real_ignore()
+
+    monkeypatch.setattr(runner, "_ignore_signals", ignore)
+
+
+def _run_and_reap(
+    tmp_path: Path, children: list[subprocess.Popen[bytes]], watchdog_s: float
+) -> tuple[runner.ProcessOutcome | None, list[int]]:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome: runner.ProcessOutcome | None = None
+    try:
+        outcome = runner._run_process(["agy"], tmp_path, run_dir, watchdog_s)
+    except BaseException as exc:  # noqa: BLE001 - an escaped interrupt is the bug under test
+        print(f"escaped: {exc!r}")  # noqa: T201
+    finally:
+        orphans = [c.pid for c in children if c.poll() is None]
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    return outcome, orphans
+
+
+def test_signal_during_timeout_handling_terminates_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    children: list[subprocess.Popen[bytes]] = []
+    _fake_agy_popen(monkeypatch, children)
+    _signal_on_first_ignore(monkeypatch, signal.SIGINT)
+    outcome, orphans = _run_and_reap(tmp_path, children, 0.5)
+    assert orphans == []
+    assert outcome is not None
+    # A signal recorded before signals are ignored decides the outcome.
+    assert outcome.signal_received == signal.SIGINT
+    assert not outcome.timed_out
+    assert _all_gone([children[0].pid])
+
+
+def test_second_signal_while_handling_the_first_terminates_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    children: list[subprocess.Popen[bytes]] = []
+    _fake_agy_popen(monkeypatch, children)
+    _signal_on_first_ignore(monkeypatch, signal.SIGTERM)
+    first = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    first.start()
+    try:
+        outcome, orphans = _run_and_reap(tmp_path, children, 60.0)
+    finally:
+        first.cancel()
+    assert orphans == []
+    assert outcome is not None
+    assert outcome.signal_received == signal.SIGINT
+    assert not outcome.timed_out
+    assert _all_gone([children[0].pid])
+
+
+def test_plain_timeout_still_reports_timed_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    children: list[subprocess.Popen[bytes]] = []
+    _fake_agy_popen(monkeypatch, children)
+    outcome, orphans = _run_and_reap(tmp_path, children, 0.5)
+    assert orphans == []
+    assert outcome is not None
+    assert outcome.timed_out
+    assert outcome.signal_received is None
+
+
+def test_signal_while_failing_popen_is_redelivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No child exists when Popen raises, so the signal goes back to the
+    # caller's handler rather than being dropped.
+    def failing_popen(argv: list[str], **_kw: object) -> subprocess.Popen[bytes]:
+        os.kill(os.getpid(), signal.SIGINT)
+        raise OSError(errno.ENOEXEC, "Exec format error", argv[0])
+
+    seen: list[int] = []
+    monkeypatch.setattr(subprocess, "Popen", failing_popen)
+    previous = signal.signal(signal.SIGINT, lambda signum, _frame: seen.append(signum))
+    try:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        with pytest.raises(OSError, match="Exec format error"):
+            runner._run_process(["agy"], tmp_path, run_dir, 60.0)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert seen == [signal.SIGINT]

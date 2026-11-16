@@ -785,6 +785,16 @@ Guarantee: agy, its process group, and every descendant still in agy's
 parent chain at the time of the snapshot are terminated. With commands
 denied, agy's own helper processes are the only descendants.
 
+While agy may be running, SIGINT and SIGTERM are only recorded, never
+raised, so no window (agy starting, a timeout being handled, a second
+signal) can skip the termination; the wait is sliced at 0.1 s so a recorded
+signal is acted on promptly. A signal recorded before termination starts
+makes the run `interrupted` even when the timeout has also expired; later
+ones are ignored. A signal that no outcome reports (agy had already exited,
+or starting it failed) is re-raised to the CLI's own handler once the
+runner's handlers are restored, which also ends the run `interrupted`; an
+agy that has already exited and been reaped is not signalled.
+
 After SIGINT or SIGTERM the run ends with status `interrupted` and exit
 code 130 or 143 respectively; `result.json` is written, `text` and
 `resultPath` are null, `result.md`, `events.jsonl`, `agy.log` and
