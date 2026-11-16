@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import fnmatch
+import sys
+import unicodedata
 
 import pytest
 from hypothesis import given
@@ -96,3 +98,44 @@ def test_normalization_fold_keeps_metacharacters(monkeypatch: pytest.MonkeyPatch
     assert globmatch.match("/p/[a-c]x", "/p/Bx")
     assert globmatch.match("/p/*/x", "/p/a/x")
     assert globmatch.match("/p/*", "/p/a/x") is False
+
+
+def test_fold_keeps_one_character_wide(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Full case folding turns sharp s into "ss", so "?" and "[...]" stopped
+    # matching it; a per-character fold keeps the glob widths intact.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    assert globmatch.match("/p/a?b", "/p/a\u00dfb")
+    assert globmatch.match("/p/a?b", "/p/a\u1e9eb")
+    assert globmatch.match("/p/a[\u00df]b", "/p/a\u1e9eb")
+    assert globmatch.match("/p/a\u00dfb", "/p/A\u1e9eB")
+
+
+def test_fold_keeps_one_to_one_equivalences(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    assert globmatch.match("/x/\u03c2", "/x/\u03c3")
+    assert globmatch.match("/x/\u03c3", "/x/\u03a3")
+    assert globmatch.match("/x/?", "/x/\u03c2")
+
+
+def test_fold_keeps_character_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exhaustive rather than sampled: the few characters whose full folding
+    # widens them are too rare for random generation to find. U+0130 is the
+    # one character whose lowercase is also two characters wide, so it keeps
+    # that lowercase (see globmatch._fold_char).
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    widened = [
+        hex(cp)
+        for cp in range(sys.maxunicode + 1)
+        if not 0xD800 <= cp <= 0xDFFF
+        and len(globmatch.fold(chr(cp))) != len(unicodedata.normalize("NFC", chr(cp)))
+    ]
+    assert widened == ["0x130"]
+
+
+@given(st.text())
+def test_fold_is_idempotent_and_normalization_blind(text: str) -> None:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(globmatch, "CASE_INSENSITIVE", True)
+        folded = globmatch.fold(text)
+        assert globmatch.fold(folded) == folded
+        assert globmatch.fold(unicodedata.normalize("NFD", text)) == folded

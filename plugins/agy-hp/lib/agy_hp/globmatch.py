@@ -21,16 +21,32 @@ import unicodedata
 # over-denies, which is the intended fail-closed direction. APFS also
 # ignores Unicode normalization, so composed and decomposed spellings of one
 # name open the same file; both sides are folded to NFC, which keeps
-# ``?`` and ``[...]`` one accented character wide (NFD would split it). ``*``, ``?``, ``[``,
-# ``]`` and ``/`` are ASCII and unchanged by NFD and ``casefold``.
+# ``?`` and ``[...]`` one accented character wide (NFD would split it). ``*``,
+# ``?``, ``[``, ``]`` and ``/`` are ASCII and unchanged by NFC and folding.
 CASE_INSENSITIVE = sys.platform == "darwin"
 
 
+def _fold_char(char: str) -> str:
+    # Full case folding widens a few characters ("ß" becomes "ss"), which
+    # would stop ``?`` and ``[...]`` matching them; those take their
+    # lowercase instead, keeping every 1:1 fold such as final sigma to sigma.
+    # U+0130 alone is two characters wide in lowercase too.
+    folded = char.casefold()
+    return folded if len(folded) == 1 else char.lower()
+
+
 def fold(text: str) -> str:
-    """Fold ``text`` for comparison; the identity where names are case-sensitive."""
+    """Fold ``text`` for comparison; the identity where names are case-sensitive.
+
+    The text is composed before folding so each character is folded whole
+    (a decomposed Greek iota subscript folds differently from its composed
+    letter), and composed again afterwards because a lowercase base can
+    combine with a following mark that its uppercase form could not.
+    """
     if not CASE_INSENSITIVE:
         return text
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+    composed = unicodedata.normalize("NFC", text)
+    return unicodedata.normalize("NFC", "".join(map(_fold_char, composed)))
 
 
 def _segments(path: str) -> list[str]:
