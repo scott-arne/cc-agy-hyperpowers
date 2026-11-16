@@ -743,6 +743,20 @@ def test_inputs_are_capped_cumulatively(project: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("fake_agy")
+def test_spent_budget_names_the_next_input(project: Path, tmp_path: Path) -> None:
+    full = project / "full.md"
+    full.write_bytes(b"x" * runner.PROMPT_CAP_BYTES)
+    empty = project / "empty.txt"
+    empty.write_bytes(b"")
+    code, out = run_json(
+        "ask", "--format", "json", "--prompt-file", str(full), "--input", str(empty)
+    )
+    assert (code, out["status"]) == (2, "usage-error")
+    assert out["reason"] == f"the 100 KiB prompt budget is used up before {empty}"
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
 def test_fifo_input_is_usage_error_without_hanging(project: Path, tmp_path: Path) -> None:
     fifo = project / "pipe"
     os.mkfifo(fifo)

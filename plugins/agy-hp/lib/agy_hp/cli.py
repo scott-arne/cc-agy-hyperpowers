@@ -152,8 +152,13 @@ def _check_values(args: argparse.Namespace) -> None:
 
 def _read_bounded(path: str, patterns: Optional[list[str]], budget: int) -> bytes:
     """Read a wrapper input without exceeding the remaining prompt budget."""
+    if budget <= 0:
+        # open_checked would still accept an empty file here, and the
+        # oversized joined prompt would then fail with a less useful reason.
+        msg = f"the 100 KiB prompt budget is used up before {path}"
+        raise UsageError(msg)
     try:
-        return guards.open_checked(path, patterns, max_bytes=max(budget, 0))
+        return guards.open_checked(path, patterns, max_bytes=budget)
     except guards.Unreadable as exc:
         raise UsageError(str(exc)) from exc
 
