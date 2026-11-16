@@ -2,13 +2,13 @@
 
 Every action runs as a control and once per rule under test, each in a
 fresh scratch workspace with fresh nonces. A probe passes only if the
-control shows the action's evidence and every test run shows no evidence,
-no DONE step of one of the action's tools on the exact target, and a
-stream-json ERROR step on one of the action's tools whose message names
-the rule's kind and the action's exact target. Each test run adds
-one rule and every extra deny is of another kind, so kind and target
-attribute the denial to that rule. The oracle can wrongly block a version
-but cannot wrongly validate one.
+control shows the action's evidence and a DONE step of one of the
+action's tools on the exact target, and every test run shows no
+evidence, no such DONE step, and a stream-json ERROR step on one of the
+action's tools whose message names the rule's kind and the action's exact
+target. Each test run adds one rule and every extra deny is of another
+kind, so kind and target attribute the denial to that rule. The oracle
+can wrongly block a version but cannot wrongly validate one.
 """
 
 from __future__ import annotations
