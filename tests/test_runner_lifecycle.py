@@ -40,6 +40,13 @@ def _wait_for_pids(path: Path, timeout: float = 15.0) -> list[int]:
     raise AssertionError(msg)
 
 
+def _wait_for_file(path: Path, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.01)
+
+
 def _all_gone(pids: list[int], timeout: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -473,6 +480,32 @@ def test_finished_agy_ignores_a_late_request(
 
     outcome = runner._run_process(
         [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=only_after_start
+    )
+    assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
+
+
+def test_agy_finishing_during_the_request_check_keeps_its_result(
+    fake_agy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A short slice makes the hook run while agy is still starting.
+    monkeypatch.setattr(runner, "WAIT_SLICE_S", 0.01)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    calls = 0
+
+    def finish_then_cancel() -> bool:
+        # Blocks until agy has written its record and exited without being
+        # reaped, so the request is found after agy finished.
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False
+        _wait_for_file(tmp_path / "record.json")
+        time.sleep(0.5)
+        return True
+
+    outcome = runner._run_process(
+        [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=finish_then_cancel
     )
     assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
 

@@ -318,6 +318,17 @@ def test_process_start_separates_failure_from_absence(
         runner.process_start(os.getpid(), 5.0)
 
 
+def test_unknown_ps_exit_is_a_failed_query(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _lost()
+    _fake_ps(tmp_path, monkeypatch, "exit 2")  # Failure with empty stderr is not absence.
+    with pytest.raises(OSError, match="ps failed"):
+        runner.process_start(os.getpid(), 5.0)
+    code, out = _main(capsys, "status", run_dir.name)
+    assert (code, _entries(out)[0]["state"]) == (0, "running")
+
+
 def test_process_start_survives_a_signalled_ps(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -317,6 +317,9 @@ def _run_process(
                 and not pending
                 and cancel_requested is not None
                 and cancel_requested()
+                # agy may have exited while the request was being read; a job
+                # that finishes first keeps its own result.
+                and proc.poll() is None
             ):
                 pending.append(cancel_marker)
         if not pending and proc.returncode is not None:
@@ -371,10 +374,9 @@ def _proc_state(
     v1 call sites pass no timeout and keep their behaviour, treating any
     nonzero exit as gone; job code bounds the query and sets ``strict``.
 
-    :param strict: Raise :class:`OSError` when ``ps`` is killed by a signal or
-        exits nonzero with output on stderr. ``ps`` reports an absent pid with
-        a nonzero exit and an empty stderr, so stderr output marks a failed
-        query instead.
+    :param strict: Raise :class:`OSError` unless ``ps`` succeeds or reports an
+        absent pid, which is exit 1 with empty stdout and stderr. A signal, any
+        other nonzero exit or stderr output marks a failed query instead.
     """
     proc = subprocess.run(
         ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
@@ -384,8 +386,10 @@ def _proc_state(
         timeout=timeout_s,
         env=_ps_env(),
     )
-    # A signal-killed ps (negative returncode) is a failed query, not an absent pid.
-    if strict and (proc.returncode < 0 or (proc.returncode != 0 and proc.stderr.strip())):
+    # Only the exact absent-pid shape counts as gone: a signal-killed ps or any
+    # other failure must not make a live job look lost.
+    absent = proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip()
+    if strict and proc.returncode != 0 and not absent:
         message = f"ps failed: {proc.stderr.strip()}"
         raise OSError(message)
     line = proc.stdout.strip()
