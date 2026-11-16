@@ -132,6 +132,22 @@ def _reap(proc: subprocess.Popen[bytes]) -> Optional[str]:
     return None
 
 
+def _discard(run_dir: Path, proc: Optional[subprocess.Popen[bytes]], reason: str) -> str:
+    """Remove the record and reap the worker; return the reason with any notes."""
+    try:
+        (run_dir / jobs.JOB_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        reason = f"{reason}; cannot remove {jobs.JOB_FILE}: {exc}"
+    # Always reached, so the worker is reaped even when the record stays.
+    if proc is not None:
+        note = _reap(proc)
+        if note is not None:
+            reason = f"{reason}; {note}"
+    return reason
+
+
 def _close(fds: dict[str, int], *names: str) -> None:
     for name in names:
         fd = fds.pop(name, None)
@@ -201,12 +217,7 @@ def launch(argv: Sequence[str], command: str) -> Launched:
         reason = exc.reason if isinstance(exc, LaunchError) else f"cannot start the job: {exc}"
         # Closing go first lets a waiting worker see end-of-file and leave.
         _close(fds, "go_w", "go_r", "ready_r", "ready_w")
-        with contextlib.suppress(FileNotFoundError):
-            (run_dir / jobs.JOB_FILE).unlink()
-        if proc is not None:
-            note = _reap(proc)
-            if note is not None:
-                reason = f"{reason}; {note}"
+        reason = _discard(run_dir, proc, reason)
         raise LaunchError(reason, run_dir) from exc
     finally:
         _close(fds, "go_w", "go_r", "ready_r", "ready_w")

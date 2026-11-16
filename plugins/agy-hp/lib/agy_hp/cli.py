@@ -620,11 +620,23 @@ def _job_command(args: argparse.Namespace) -> int:
     return _cancel(records[0])
 
 
-def _check_job_args(args: argparse.Namespace) -> None:
+def _text_format_given(argv: Sequence[str]) -> bool:
+    """Report whether any ``--format text`` or ``--format=text`` precedes ``--``.
+
+    argparse keeps only the last ``--format``, so a repeated flag could hide
+    an explicit text request that the worker rewrite would then discard.
+    """
+    options = list(argv[: argv.index("--")] if "--" in argv else argv)
+    return "--format=text" in options or any(
+        flag == "--format" and value == "text" for flag, value in zip(options, options[1:])
+    )
+
+
+def _check_job_args(args: argparse.Namespace, argv: Sequence[str]) -> None:
     if args.background and (args.job is not None or args.job_fds is not None):
         msg = "--job and --job-fds are internal and cannot be combined with --background"
         raise UsageError(msg)
-    if args.background and args.format == "text":
+    if args.background and (args.format == "text" or _text_format_given(argv)):
         msg = "--background always prints JSON; drop --format text"
         raise UsageError(msg)
     if (args.job is None) != (args.job_fds is None):
@@ -748,7 +760,7 @@ def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
     if args.command in _JOB_COMMANDS:
         return _job_command(args)
     try:
-        _check_job_args(args)
+        _check_job_args(args, argv)
     except UsageError as exc:
         return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
     if args.background:

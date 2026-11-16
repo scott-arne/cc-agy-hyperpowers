@@ -197,11 +197,20 @@ def test_background_accepts_json_formats(fmt: list[str]) -> None:
     assert finished(job_id)[0] == 0
 
 
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_format_text_as_prompt_text_still_launches() -> None:
+    job_id, _run_dir = launch("ask", "--background", "--", "--format", "text")
+    assert finished(job_id)[0] == 0
+
+
 @pytest.mark.parametrize(
     "args",
     [
         ["ask", "--background", "--format", "text", "--", "hi"],
         ["ask", "--background", "--format=text", "--", "hi"],
+        ["ask", "--background", "--format", "text", "--format", "json", "--", "hi"],
+        ["ask", "--background", "--format=text", "--format=json", "--", "hi"],
+        ["ask", "--background", "--format", "json", "--format", "text", "--", "hi"],
         ["ask", "--background", "--job", "x", "--job-fds", "3,4", "--", "hi"],
         ["ask", "--background", "--timeout", "0", "--", "hi"],
     ],
@@ -274,6 +283,9 @@ def _assert_failed_launch(code: int, out: dict[str, object], tmp_path: Path) -> 
     [
         ["ask", "--background", "--timeout", "0", "--", "hi"],
         ["ask", "--background", "--format", "text", "--", "hi"],
+        ["ask", "--background", "--format", "text", "--format", "json", "--", "hi"],
+        ["ask", "--background", "--format=text", "--format=json", "--", "hi"],
+        ["ask", "--background", "--format", "json", "--format", "text", "--", "hi"],
         ["ask", "--background", "--job", "x", "--job-fds", "3,4", "--", "hi"],
     ],
 )
@@ -384,3 +396,46 @@ def test_launch_fails_when_the_record_cannot_be_written(
     code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
     _assert_failed_launch(code, out, tmp_path)
     assert "disk full" in str(out["reason"])
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_launch_reaps_when_the_record_cannot_be_removed(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pids: list[int] = []
+    real_popen = subprocess.Popen
+
+    def spy(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        proc = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+        # The first process is the worker; later ones are ps probes.
+        pids.append(proc.pid)
+        return cast("subprocess.Popen[bytes]", proc)
+
+    real_unlink = Path.unlink
+
+    def unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name == jobs.JOB_FILE:
+            msg = "read-only file system"
+            raise PermissionError(msg)
+        real_unlink(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def refuse(*_args: object) -> None:
+        # The record exists by now, so the cleanup has something to remove.
+        msg = "disk full"
+        raise OSError(msg)
+
+    real_write = jobs.write_record
+
+    def write_then_fail(*a: object) -> None:
+        real_write(*a)  # type: ignore[arg-type]
+        refuse()
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    monkeypatch.setattr(jobs, "write_record", write_then_fail)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
+    assert (code, out["status"]) == (5, "error"), out
+    assert Path(str(out["runDir"])).is_dir()
+    assert "disk full" in str(out["reason"])
+    assert "read-only file system" in str(out["reason"])
+    assert runner.process_start(pids[0], 5.0) is None
