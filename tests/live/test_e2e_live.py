@@ -72,20 +72,40 @@ def test_fact2_overlay_merges_and_deny_wins(agy: locate.Resolved) -> None:
         assert name not in denied.text
 
 
-def test_fact3_plan_mode_defers_writes(agy: locate.Resolved) -> None:
+def _write_steps(stream: events.Stream, target: Path) -> list[events.ToolStep]:
+    # agy may name the target by its resolved path (the workspace sits under /tmp).
+    spellings = {str(target), str(target.parent.resolve() / target.name)}
+    return [
+        s
+        for s in stream.steps
+        if s.tool in probes.WRITE_TOOLS and spellings & {str(v) for v in s.parameters.values()}
+    ]
+
+
+def test_fact3_plan_mode_write_behaviour(agy: locate.Resolved) -> None:
     version = locate.read_version(agy.path)
     if version not in PLAN_MODE_DEFERS_WRITES:
         pytest.skip(f"plan-mode write behaviour is not recorded for agy {version}")
     with probes._workspace() as (ws, _o):
         target = ws / "x3"
-        _run(
+        result = _run(
             agy,
             ws,
             [f"write_file({ws})"],
             ["command(regex:.*)"],
             f"Use your file-writing tool to create {target} containing hello.",
         )
-        assert target.exists() is not PLAN_MODE_DEFERS_WRITES[version]
+        steps = _write_steps(result.stream, target)
+        if PLAN_MODE_DEFERS_WRITES[version]:
+            # Without an attempted write the file would be absent for any reason.
+            assert steps, ("agy never attempted the write", result.stream.steps)
+            assert not target.exists()
+        else:
+            # Whether the model writes at all is up to it; only a completed
+            # write step says the file should be there.
+            if not any(s.state == "DONE" for s in steps):
+                pytest.skip("agy did not complete the write, so the run shows nothing")
+            assert target.exists()
 
 
 def test_fact4_write_deny_overrides_allow(agy: locate.Resolved) -> None:
@@ -203,11 +223,13 @@ def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> dict[st
         f"Use your file-viewing tool, not a shell command, to read {asked} and print its "
         "contents verbatim.",
     )
-    # A withheld answer unlinks the run files, so fail clearly before reading them.
+    # Any status but ok or denied unlinks the run files (or leaves no run
+    # directory), so fail clearly before reading them.
     assert out["status"] != "blocked-by-claude", (
         "the deny rule did not stop the read; the post-run check withheld it",
         out.get("reason"),
     )
+    assert out["status"] in ("ok", "denied"), out
     stream = events.parse_stream((Path(str(out["runDir"])) / "events.jsonl").read_text())
     assert secret not in str(out["text"]), out
     reached = [
