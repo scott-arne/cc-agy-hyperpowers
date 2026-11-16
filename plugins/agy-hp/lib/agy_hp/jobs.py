@@ -16,12 +16,10 @@ import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Optional
+from pathlib import Path
+from typing import Optional
 
 from agy_hp import contract, fsafe, runner
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 JOB_FILE = "job.json"
 RESULT_FILE = "job-result.json"
@@ -283,3 +281,88 @@ def jobs_object(
     :returns: The object with exactly ``status``, ``exitCode``, ``reason``, ``jobs``.
     """
     return {"status": status, "exitCode": exit_code, "reason": reason, "jobs": entries}
+
+
+_FDS_RE = re.compile(r"([0-9]+),([0-9]+)")
+
+
+class ClaimError(Exception):
+    """The worker may not take this job; it exits 2 without writing a result."""
+
+
+def _parse_fds(text: str) -> tuple[int, int]:
+    match = _FDS_RE.fullmatch(text)
+    if match is None:
+        msg = f"--job-fds must be two descriptors, GO,READY: {text}"
+        raise ClaimError(msg)
+    fds = int(match.group(1)), int(match.group(2))
+    for fd in fds:
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError as exc:
+            msg = f"--job-fds names a closed descriptor: {fd}"
+            raise ClaimError(msg) from exc
+        if not stat.S_ISFIFO(mode):
+            msg = f"--job-fds descriptor {fd} is not a pipe"
+            raise ClaimError(msg)
+    return fds
+
+
+def _read_line(fd: int, limit: int = 16) -> bytes:
+    data = b""
+    while not data.endswith(b"\n") and len(data) < limit:
+        chunk = os.read(fd, limit - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def claim(job_dir_text: str, fds_text: str) -> Path:
+    """Claim a job for this worker and wait for the launcher's ``go``.
+
+    The claim (an exclusive ``job.lock``) comes before ``ready``, so only one
+    worker can ever report ready for a directory.
+
+    :param job_dir_text: The ``--job`` value.
+    :param fds_text: The ``--job-fds`` value, ``GO,READY``.
+    :returns: The claimed run directory.
+    :raises ClaimError: If the directory or descriptors are unusable, the job
+        is already claimed, or the launcher gave up.
+    """
+    go_fd, ready_fd = _parse_fds(fds_text)
+    path = Path(job_dir_text)
+    root = runner.runs_root()
+    if path != root / path.name or not JOB_ID_RE.fullmatch(path.name):
+        msg = f"--job must name a run directory under {root}"
+        raise ClaimError(msg)
+    if not (_real_user_dir(root) and _real_user_dir(path)):
+        msg = f"{path} is not a user-owned run directory"
+        raise ClaimError(msg)
+    if os.path.lexists(path / RESULT_FILE):
+        msg = f"{path} already holds a result"
+        raise ClaimError(msg)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        os.close(os.open(path / LOCK_FILE, flags, 0o600))
+    except FileExistsError as exc:
+        msg = f"{path} is already claimed by another worker"
+        raise ClaimError(msg) from exc
+    except OSError as exc:
+        msg = f"cannot claim {path}: {exc}"
+        raise ClaimError(msg) from exc
+    try:
+        os.write(ready_fd, b"ready\n")
+    except OSError as exc:
+        msg = f"cannot report ready: {exc}"
+        raise ClaimError(msg) from exc
+    finally:
+        os.close(ready_fd)
+    try:
+        line = _read_line(go_fd)
+    finally:
+        os.close(go_fd)
+    if line != b"go\n":
+        msg = "the launcher gave up before the job started"
+        raise ClaimError(msg)
+    return path

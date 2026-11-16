@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
 import signal
@@ -49,6 +50,16 @@ _LIST_COMMANDS = ("status", "wait")
 _JOB_COMMANDS = ("status", "wait", "result", "cancel")
 CANCEL_WAIT_S = 15.0
 _SIGNALS = {signal.SIGINT, signal.SIGTERM}
+
+
+@dataclass
+class _JobSink:
+    """Where a job's worker writes its final object instead of stdout."""
+
+    path: Optional[Path] = None
+
+
+_JOB = _JobSink()
 _ALWAYS_JSON = ("preflight", "validate", "status", "wait", "result", "cancel")
 
 
@@ -95,6 +106,8 @@ def _parser() -> _Parser:
         sp.add_argument("--schema")
         sp.add_argument("--format", choices=("text", "json"), default="text")
         sp.add_argument("--input", action="append", default=[])
+        sp.add_argument("--job", help=argparse.SUPPRESS)
+        sp.add_argument("--job-fds", help=argparse.SUPPRESS)
         if name == "ask":
             sp.add_argument("--prompt-file")
             sp.add_argument("text", nargs="*")
@@ -150,6 +163,8 @@ def _print_final(payload: object) -> None:
 
 def _emit(result: contract.Result, as_json: bool, full_text: Optional[str] = None) -> int:
     _ignore_signals()
+    if _JOB.path is not None:
+        return _write_job_result(_JOB.path, result)
     if as_json:
         print(json.dumps(contract.to_json(result)))
     elif result.status in ("ok", "denied"):
@@ -165,6 +180,16 @@ def _fail(result: contract.Result, status: str, reason: str, as_json: bool) -> i
     result.status = status
     result.reason = reason
     return _emit(result, as_json)
+
+
+def _write_job_result(path: Path, result: contract.Result) -> int:
+    payload = (json.dumps(contract.to_json(result)) + "\n").encode()
+    try:
+        fsafe.atomic_write(path, payload)
+    except (OSError, fsafe.UnsafePathError) as exc:
+        # The job then reads as lost; job-stderr.txt keeps the cause.
+        print(f"[agy-hp] cannot write {path.name}: {exc}", file=sys.stderr)
+    return result.exit_code
 
 
 def _emit_any(command: str, result: contract.Result, as_json: bool) -> int:
@@ -277,7 +302,7 @@ def _expand_reads(
 
 
 def _execute(
-    args: argparse.Namespace, result: contract.Result
+    args: argparse.Namespace, result: contract.Result, job_dir: Optional[Path] = None
 ) -> tuple[runner.RunResult, Optional[bytes], _ReadGuard]:
     schema: Optional[bytes] = None
     _check_values(args)
@@ -317,6 +342,10 @@ def _execute(
         schema=schema,
         pre_launch=lambda argv: guards.check_launch(rules, agy, argv),
         on_run_dir=lambda run_dir: _publish_run_dir(result, run_dir),
+        run_dir=job_dir,
+        cancel_requested=(
+            None if job_dir is None else functools.partial(jobs.cancel_requested, job_dir)
+        ),
     )
     return runner.run_agy(request), schema, _ReadGuard(root, denied, patterns)
 
@@ -397,10 +426,15 @@ def _drop_run_output(result: contract.Result) -> None:
         _unlink_run_files(Path(result.run_dir))
 
 
-def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Result) -> int:
+def _run_command(
+    args: argparse.Namespace,
+    as_json: bool,
+    result: contract.Result,
+    job_dir: Optional[Path] = None,
+) -> int:
     result.profile, result.model = args.profile, args.model
     try:
-        run, schema, guard = _execute(args, result)
+        run, schema, guard = _execute(args, result, job_dir)
     except _HANDLED as exc:
         if isinstance(exc, runner.RunRefused):
             result.agy_version = exc.version
@@ -577,6 +611,34 @@ def _job_command(args: argparse.Namespace) -> int:
     return _cancel(records[0])
 
 
+def _check_job_args(args: argparse.Namespace) -> None:
+    if (args.job is None) != (args.job_fds is None):
+        msg = "--job and --job-fds go together"
+        raise UsageError(msg)
+
+
+def _worker(args: argparse.Namespace, state: contract.Result) -> int:
+    # Signals stay held from before "go" is read until the result sink and
+    # run directory are set, so an interrupt that arrives after "go" always
+    # ends up in job-result.json (spec "Worker").
+    claim_error: Optional[str] = None
+    job_dir: Optional[Path] = None
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+    try:
+        job_dir = jobs.claim(args.job, args.job_fds)
+        _JOB.path = job_dir / jobs.RESULT_FILE
+        _publish_run_dir(state, job_dir)
+    except jobs.ClaimError as exc:
+        claim_error = str(exc)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+    if claim_error is not None:
+        # Printed to job-stderr.txt; nothing is written into the job.
+        return _emit(contract.Result("usage-error", reason=claim_error), True)
+    assert job_dir is not None  # noqa: S101 - set whenever claim_error is None
+    return _run_command(args, True, state, job_dir)
+
+
 def main(argv: Sequence[str]) -> int:
     """Run one agy-hp command.
 
@@ -609,6 +671,7 @@ def main(argv: Sequence[str]) -> int:
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)
+        _JOB.path = None
 
 
 def _dispatch(  # noqa: PLR0911 - one early return per subcommand
@@ -639,4 +702,10 @@ def _dispatch(  # noqa: PLR0911 - one early return per subcommand
         return _overlay(args)
     if args.command in _JOB_COMMANDS:
         return _job_command(args)
+    try:
+        _check_job_args(args)
+    except UsageError as exc:
+        return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
+    if args.job is not None:
+        return _worker(args, state)
     return _run_command(args, as_json, state)
