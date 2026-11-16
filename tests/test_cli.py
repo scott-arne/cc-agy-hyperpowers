@@ -1062,3 +1062,68 @@ def test_review_diff_under_a_glob_named_root_fails_closed(
     assert out["status"] != "ok"
     assert code != 0
     assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_default_timeout_is_540(tmp_path: Path) -> None:
+    code, _out = run_json("ask", "--format", "json", "--", "hi")
+    assert code == 0
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    assert argv[argv.index("--print-timeout") + 1] == "540s"
+
+
+def test_review_defaults_to_540() -> None:
+    assert cli._parser().parse_args(["review"]).timeout == 540
+
+
+def test_timeout_help_names_the_caller_limit() -> None:
+    proc = run("ask", "--help")
+    assert proc.returncode == 0
+    text = " ".join(proc.stdout.split())
+    assert "default 540" in text
+    assert "600 s caller limit" in text
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_review_embeds_inputs_between_focus_and_diff(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    (project / "a.txt").write_text("two\n")
+    brief = tmp_path / "brief.md"
+    brief.write_text("BRIEF-BODY")
+    code, out = run_json("review", "--format", "json", "--focus", "naming", "--input", str(brief))
+    assert (code, out["status"]) == (0, "ok")
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    prompt = argv[1]
+    focus = prompt.index("Focus: naming")
+    embedded = prompt.index(f"### {brief}\nBRIEF-BODY")
+    assert focus < embedded < prompt.index("Diff:")
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_review_input_blocked_by_read_rule(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    (project / "a.txt").write_text("two\n")
+    # Ignored by git, so the secret reaches the wrapper only as an --input.
+    (project / ".git" / "info" / "exclude").write_text("secret.md\n")
+    secret = project / "secret.md"
+    secret.write_text("SECRET-BODY")
+    settings(project, {"permissions": {"deny": ["Read(./secret.md)"]}})
+    code, out = run_json("review", "--format", "json", "--input", str(secret))
+    assert (code, out["status"]) == (6, "blocked-by-claude")
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_review_prompt_cap_counts_inputs(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    (project / "a.txt").write_text("two\n")
+    big = tmp_path / "big.md"
+    big.write_text("x" * (100 * 1024))
+    code, out = run_json("review", "--format", "json", "--input", str(big))
+    assert (code, out["status"]) == (2, "usage-error")
+    reason = str(out["reason"])
+    assert "closer --base" in reason
+    assert "fewer or smaller --input files" in reason
+    assert not (tmp_path / "record.json").exists()

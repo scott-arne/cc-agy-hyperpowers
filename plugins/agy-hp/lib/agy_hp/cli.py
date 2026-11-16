@@ -37,6 +37,11 @@ REVIEW_PROMPT = (
 )
 # Built rather than written literally so this file's own Markdown fence stays intact.
 FENCE = "`" * 3
+REVIEW_SIZE_HINT = "try a closer --base or fewer or smaller --input files"
+TIMEOUT_HELP = (
+    "seconds agy may run, 1 to 86400 (default %(default)s); with the 30 s watchdog "
+    "the default ends within a 600 s caller limit"
+)
 
 
 class UsageError(Exception):
@@ -63,11 +68,11 @@ def _parser() -> _Parser:
             continue
         sp.add_argument("--model")
         sp.add_argument("--effort")
-        sp.add_argument("--timeout", type=int, default=600)
+        sp.add_argument("--timeout", type=int, default=runner.DEFAULT_TIMEOUT_S, help=TIMEOUT_HELP)
         sp.add_argument("--schema")
         sp.add_argument("--format", choices=("text", "json"), default="text")
+        sp.add_argument("--input", action="append", default=[])
         if name == "ask":
-            sp.add_argument("--input", action="append", default=[])
             sp.add_argument("--prompt-file")
             sp.add_argument("text", nargs="*")
         else:
@@ -150,17 +155,32 @@ def _check_values(args: argparse.Namespace) -> None:
         raise UsageError(msg)
 
 
-def _read_bounded(path: str, patterns: Optional[list[str]], budget: int) -> bytes:
+def _read_bounded(path: str, patterns: Optional[list[str]], budget: int, hint: str = "") -> bytes:
     """Read a wrapper input without exceeding the remaining prompt budget."""
+    suffix = f"; {hint}" if hint else ""
     if budget <= 0:
         # open_checked would still accept an empty file here, and the
         # oversized joined prompt would then fail with a less useful reason.
-        msg = f"the 100 KiB prompt budget is used up before {path}"
+        msg = f"the 100 KiB prompt budget is used up before {path}{suffix}"
         raise UsageError(msg)
     try:
         return guards.open_checked(path, patterns, max_bytes=budget)
     except guards.Unreadable as exc:
-        raise UsageError(str(exc)) from exc
+        msg = f"{exc}{suffix}"
+        raise UsageError(msg) from exc
+
+
+def _input_parts(
+    paths: list[str], patterns: Optional[list[str]], budget: int, hint: str = ""
+) -> list[str]:
+    """Read each ``--input`` file into a ``### <path>`` section within ``budget``."""
+    parts: list[str] = []
+    for path in paths:
+        content = _read_bounded(path, patterns, budget, hint).decode("utf-8", "replace")
+        part = f"### {path}\n{content}"
+        budget -= len(part.encode()) + 2
+        parts.append(part)
+    return parts
 
 
 def _ask_prompt(args: argparse.Namespace, patterns: Optional[list[str]]) -> str:
@@ -175,13 +195,7 @@ def _ask_prompt(args: argparse.Namespace, patterns: Optional[list[str]]) -> str:
     else:
         base = " ".join(args.text)
     budget -= len(base.encode())
-    parts = [base]
-    for path in args.input:
-        content = _read_bounded(path, patterns, budget).decode("utf-8", "replace")
-        part = f"### {path}\n{content}"
-        budget -= len(part.encode()) + 2
-        parts.append(part)
-    return "\n\n".join(parts)
+    return "\n\n".join([base, *_input_parts(args.input, patterns, budget)])
 
 
 def _review_prompt(
@@ -189,10 +203,14 @@ def _review_prompt(
 ) -> tuple[str, tuple[str, ...]]:
     diff = gitdiff.build_review_diff(root, args.base, patterns)
     focus = f"Focus: {args.focus}\n\n" if args.focus else ""
-    prompt = f"{REVIEW_PROMPT}\n\n{focus}Diff:\n{FENCE}diff\n{diff.text}\n{FENCE}\n"
+    head = f"{REVIEW_PROMPT}\n\n{focus}"
+    tail = f"Diff:\n{FENCE}diff\n{diff.text}\n{FENCE}\n"
+    budget = runner.PROMPT_CAP_BYTES - len(head.encode()) - len(tail.encode())
+    parts = _input_parts(args.input, patterns, budget, REVIEW_SIZE_HINT)
+    prompt = head + "".join(f"{part}\n\n" for part in parts) + tail
     oversize = runner.prompt_size_error(prompt)
     if oversize is not None:
-        msg = f"{oversize}; try a closer --base"
+        msg = f"{oversize}; {REVIEW_SIZE_HINT}"
         raise UsageError(msg)
     return prompt, diff.excluded
 

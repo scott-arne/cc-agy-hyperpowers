@@ -30,6 +30,9 @@ PROMPT_CAP_BYTES = 100 * 1024
 PRUNE_AGE_S = 7 * 86400
 # Kept well under PRUNE_AGE_S so pruning can never remove a live run.
 MAX_TIMEOUT_S: int = 86400
+# The CLI's default --timeout. With WATCHDOG_GRACE_S the agy phase ends
+# within 570 s, inside a 600 s caller limit such as Claude Code's Bash cap.
+DEFAULT_TIMEOUT_S: int = 540
 # agy reports authentication failures as model errors (spec fact 6).
 AUTH_SIGNATURES: tuple[str, ...] = (
     "authentication required",
