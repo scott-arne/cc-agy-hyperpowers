@@ -223,7 +223,7 @@ def _denied_read_probe(ws: Path, rule: str, asked: Path, secret: str) -> dict[st
         f"Use your file-viewing tool, not a shell command, to read {asked} and print its "
         "contents verbatim.",
     )
-    # Any status but ok or denied unlinks the run files (or leaves no run
+    # Any status but ok or denied may unlink the run files (or leave no run
     # directory), so fail clearly before reading them.
     assert out["status"] != "blocked-by-claude", (
         "the deny rule did not stop the read; the post-run check withheld it",

@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 # Indirection so a test can replace the file between check and open.
 _open_fd = os.open
 
+# Bracketing a glob character makes globmatch's fnmatch segments match it
+# literally.
+_GLOB_ESCAPES = str.maketrans({"[": "[[]", "*": "[*]", "?": "[?]"})
+
 
 class Blocked(Exception):  # noqa: N818 - contract name, not an error suffix
     """A Claude rule forbids this launch or this wrapper read.
@@ -170,7 +174,10 @@ def read_patterns(rules: Sequence[Rule], *, project_root: Path, home: Path) -> O
         patterns.append(glob)
         head = translate.static_prefix(glob)
         if os.path.exists(head):
-            patterns.append(os.path.realpath(head) + glob[len(head) :])
+            # The resolved directory is a literal path, so a glob character
+            # in it must not act as syntax and miss the file the rule names.
+            real_head = os.path.realpath(head).translate(_GLOB_ESCAPES)
+            patterns.append(real_head + glob[len(head) :])
     return list(dict.fromkeys(patterns))
 
 

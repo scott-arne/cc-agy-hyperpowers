@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional, cast
@@ -424,6 +425,9 @@ def test_contract_after_run(  # noqa: PLR0913, PLR0917
         proc = runner.ProcessOutcome(rc, bool(outcome.get("timed_out")), sig, elapsed)
         lines = outcome.get("lines", (ev_init(), ev_result("answer\n")))
         stream = events.parse_stream("\n".join(lines))  # type: ignore[arg-type]
+        # The real runner leaves these behind for the CLI to keep or drop.
+        for name in ("events.jsonl", "agy.log", "stderr.txt"):
+            (run_dir / name).write_text("content")
         return runner.RunResult(
             run_dir,
             "1.5.8",
@@ -442,6 +446,9 @@ def test_contract_after_run(  # noqa: PLR0913, PLR0917
     assert json.loads((run_dir / "result.json").read_text())["status"] == status
     if status not in ("ok", "denied"):
         assert out["text"] is None
+    if status == "interrupted":
+        assert out["resultPath"] is None
+        assert [p.name for p in run_dir.iterdir()] == ["result.json"]
 
 
 @pytest.mark.parametrize(
@@ -562,6 +569,33 @@ def test_sigint_after_run_withholds_run_files(
     got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
     assert (got, out["status"], out["text"], out["resultPath"]) == (130, "interrupted", None, None)
     assert [p.name for p in run_dir.iterdir()] == ["result.json"]
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_sigint_during_run_drops_run_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pidfile = tmp_path / "agy.pid"
+    monkeypatch.setenv("FAKE_AGY_MODE", "hang")
+    monkeypatch.setenv("FAKE_AGY_PIDFILE", str(pidfile))
+
+    def interrupt_when_agy_runs() -> None:
+        deadline = time.monotonic() + 20
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    sender = threading.Thread(target=interrupt_when_agy_runs, daemon=True)
+    sender.start()
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    sender.join(timeout=20)
+    assert pidfile.exists(), "agy never started"
+    assert (got, out["status"], out["text"], out["resultPath"]) == (130, "interrupted", None, None)
+    run_dir = Path(str(out["runDir"]))
+    assert not any((run_dir / name).exists() for name in CONTENT_FILES)
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "interrupted"
 
 
 @pytest.mark.usefixtures("fake_agy", "project")

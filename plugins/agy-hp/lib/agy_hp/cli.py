@@ -377,6 +377,10 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
     if violating:
         _withhold(result, run.run_dir, violating)
         full_text = None
+    elif classified.status == "interrupted":
+        # An interrupted run keeps no output, whichever handler saw the signal.
+        result.text = full_text = None
+        _drop_run_output(result)
     else:
         try:
             fsafe.write_new_file(run.run_dir / "result.md", run.text.encode())

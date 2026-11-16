@@ -157,6 +157,21 @@ def test_wrapper_read_symlink_both_ways(tmp_path: Path) -> None:
         guards.open_checked(str(secret), _patterns(tmp_path, f"Read(/{link})"))
 
 
+def test_wrapper_read_symlink_to_glob_named_dir(tmp_path: Path) -> None:
+    real = tmp_path / "a[b]"
+    lookalike = tmp_path / "ab"
+    for d in (real, lookalike):
+        d.mkdir()
+        (d / "secret").write_text("s")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    pats = _patterns(tmp_path, f"Read(/{link}/secret)")
+    with pytest.raises(guards.Blocked):
+        guards.open_checked(str(real / "secret"), pats)
+    # The resolved directory's brackets are literal, not a character class.
+    assert guards.open_checked(str(lookalike / "secret"), pats) == b"s"
+
+
 def test_wrapper_read_allows_unmatched(tmp_path: Path) -> None:
     ok = tmp_path / "proj" / "notes.md"
     ok.parent.mkdir()
