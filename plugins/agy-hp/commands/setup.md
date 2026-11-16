@@ -14,6 +14,6 @@ It prints one JSON line. Report to the user, briefly:
 - the agy binary (`agyPath`, `agyVersion`) and whether it came from `AGY_BIN` (`source`);
 - with `<shimPath>` replaced by the `shimPath` value, the exact entries to add to their Claude Code settings:
   - `permissions.allow`: `"Bash(<shimPath>:*)"`
-  - `sandbox.excludedCommands`: `"<shimPath>"`
+  - `sandbox.excludedCommands`: `"<shimPath> *"`
 
-Tell them the shim path contains the plugin version, so these entries must be re-added after a plugin update. If `status` is `not-ready` and the reason names `agy-hp validate`, tell them to run `"<shimPath>" validate` once, outside Claude's sandbox. Do not edit any settings file yourself.
+Tell them the entries hold the shim's absolute path, so they must be re-added whenever that path changes, for example after a plugin update when the plugin is installed from a versioned marketplace cache. If `status` is `not-ready` and the reason names `agy-hp validate`, tell them to run `"<shimPath>" validate` once, outside Claude's sandbox. Do not edit any settings file yourself.

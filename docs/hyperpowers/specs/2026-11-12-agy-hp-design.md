@@ -787,10 +787,12 @@ unless an allow rule matches; that is how the first `/agy-hp:setup` runs.
   from `AGY_BIN`; prints, with the shim's resolved absolute path
   substituted, the exact entries to add:
   - `permissions.allow`: `"Bash(<shim path>:*)"`
-  - `sandbox.excludedCommands`: `"<shim path>"`
+  - `sandbox.excludedCommands`: `"<shim path> *"`
 
-  It notes that the shim path contains the plugin version, so the entries
-  must be re-added after a plugin update. It does not edit any settings.
+  It notes that the entries hold the shim's absolute path, so they must be
+  re-added whenever that path changes, for example after a plugin update
+  when the plugin is installed from a versioned marketplace cache. It does
+  not edit any settings.
 - `/agy-hp:ask [--sealed] [--model M] <prompt>`: `read-only` by default;
   `--sealed` passes through unchanged as the CLI alias.
 - `/agy-hp:review [--base REF] [focus]`: `sealed` by default.
@@ -1032,8 +1034,9 @@ last run, so ordinary runs stay blocked until then.
   `result.response` a single JSON object, validate via a live run with a
   two-field schema.
 - Assumption: `sandbox.excludedCommands` accepts the bare shim path as an
-  entry that matches calls with arguments, validate via the manual
-  acceptance check.
+  entry that matches calls with arguments. Validated (manual acceptance,
+  2026-11-15): a bare path matches only the command with no arguments; the
+  entry is `<shim path> *`.
 - Assumption: Claude Code expands `${CLAUDE_PLUGIN_ROOT}` in command-file
   text before Claude composes the Bash call, so the call carries the literal
   shim path that permission and `excludedCommands` matching need (matching

@@ -23,4 +23,5 @@ def test_setup_prints_both_entries() -> None:
     body = (COMMANDS / "setup.md").read_text()
     assert "Bash(<shimPath>:*)" in body
     assert "sandbox.excludedCommands" in body
+    assert '"<shimPath> *"' in body
     assert "plugin update" in body
