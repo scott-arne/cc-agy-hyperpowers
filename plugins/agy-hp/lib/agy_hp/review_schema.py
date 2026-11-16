@@ -71,7 +71,9 @@ def _finding_problem(finding: object, path: str) -> Optional[str]:
     for key in FINDING_REQUIRED:
         if key not in finding:
             return f"missing key {key!r} at {path}"
-    extra = sorted(set(finding) - set(FINDING_ORDER))
+    # key=str: a direct caller's dict may mix key types, which plain sorted()
+    # cannot compare. String keys keep their usual order.
+    extra = sorted(set(finding) - set(FINDING_ORDER), key=str)
     if extra:
         return f"unexpected key {extra[0]!r} at {path}"
     for key in FINDING_ORDER:
@@ -96,7 +98,7 @@ def check(answer: object) -> Optional[str]:  # noqa: PLR0911 - one flat ordered 
     for key in TOP_KEYS:
         if key not in answer:
             return f"missing key {key!r} at $"
-    extra = sorted(set(answer) - set(TOP_KEYS))
+    extra = sorted(set(answer) - set(TOP_KEYS), key=str)
     if extra:
         return f"unexpected key {extra[0]!r} at $"
     verdict = answer["verdict"]

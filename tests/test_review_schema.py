@@ -142,3 +142,19 @@ def test_schema_uses_only_supported_keywords() -> None:
 
     assert keywords(review_schema.SCHEMA) <= allowed
     assert json.loads(review_schema.schema_bytes()) == review_schema.SCHEMA
+
+
+def test_mixed_key_types_report_an_unexpected_key() -> None:
+    # Direct callers may pass non-string keys; JSON never does.
+    answer: dict[object, object] = {
+        "verdict": "approve",
+        "findings": [],
+        "summary": "s",
+        1: "x",
+        "z": "y",
+    }
+    assert review_schema.check(answer) == "unexpected key 1 at $"
+    finding: dict[object, object] = dict(_finding().items())
+    finding.update({1: "x", "z": "y"})
+    nested = {"verdict": "approve", "findings": [finding], "summary": "s"}
+    assert review_schema.check(nested) == "unexpected key 1 at $.findings[0]"
