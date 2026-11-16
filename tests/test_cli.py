@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional, cast
@@ -588,6 +589,43 @@ def test_sigint_after_run_dir_created_keeps_contract(
     run_dir = Path(str(out["runDir"]))
     assert json.loads((run_dir / "result.json").read_text())["status"] == "interrupted"
     assert not (tmp_path / "record.json").exists(), "agy must not have started"
+
+
+class _SignalAfterLine:
+    """A stdout that sends SIGINT to this process right after the first full line."""
+
+    def __init__(self, stream: object) -> None:
+        self.stream = stream
+        self.fired = False
+
+    def write(self, text: str) -> int:
+        written = cast("int", self.stream.write(text))  # type: ignore[attr-defined]
+        if text.endswith("\n") and not self.fired:
+            self.fired = True
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(1)  # An installed handler raises during this sleep.
+        return written
+
+    def flush(self) -> None:
+        self.stream.flush()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("args", [["ask", "--format", "json", "--", "hi"], ["preflight"]])
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_signal_after_final_line_prints_nothing_more(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], args: list[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdout", _SignalAfterLine(sys.stdout))
+    old = os.umask(0o022)
+    os.umask(old)
+    try:
+        code = cli.main(args)
+    finally:
+        os.umask(old)
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1, lines
+    assert json.loads(lines[0])["status"] == "ok"
+    assert code == 0
 
 
 def _init_repo(project: Path) -> None:

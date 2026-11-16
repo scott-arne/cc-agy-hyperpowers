@@ -107,7 +107,21 @@ def _launch_check(
     return check
 
 
+def _ignore_signals() -> None:
+    # Called just before the final output: main's handler would otherwise
+    # turn a late SIGINT or SIGTERM into a second line and rewrite the run
+    # outcome the first line already reported.
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, signal.SIG_IGN)
+
+
+def _print_final(payload: object) -> None:
+    _ignore_signals()
+    print(json.dumps(payload))
+
+
 def _emit(result: contract.Result, as_json: bool, full_text: Optional[str] = None) -> int:
+    _ignore_signals()
     if as_json:
         print(json.dumps(contract.to_json(result)))
     elif result.status in ("ok", "denied"):
@@ -396,18 +410,16 @@ def _overlay(args: argparse.Namespace) -> int:
     except locate.LocateError:
         agy = locate.Resolved("agy", "PATH")
     preview = runner.RunRequest(agy=agy, overlay=ovl, prompt="<prompt>", workdir=root)
-    print(
-        json.dumps(
-            {
-                "profile": args.profile,
-                "overlay": ovl,
-                "argv": runner.build_argv(preview, Path("<run dir>")),
-                "restricted": [
-                    *({"category": c, "rule": r} for c, r in translated.restricted),
-                    *walk_restricted,
-                ],
-            }
-        )
+    _print_final(
+        {
+            "profile": args.profile,
+            "overlay": ovl,
+            "argv": runner.build_argv(preview, Path("<run dir>")),
+            "restricted": [
+                *({"category": c, "rule": r} for c, r in translated.restricted),
+                *walk_restricted,
+            ],
+        }
     )
     return 0
 
@@ -451,8 +463,7 @@ def main(argv: Sequence[str]) -> int:
         return _dispatch(argv, as_json, state)
     except _Signalled as sig:
         # Finish reporting; a second signal must not cut it short.
-        for s in previous:
-            signal.signal(s, signal.SIG_IGN)
+        _ignore_signals()
         state.status, state.signal_received, state.text = "interrupted", sig.signum, None
         state.reason = f"the wrapper received signal {sig.signum}"
         # The signal can land after agy exited but before the post-run read
@@ -485,11 +496,11 @@ def _dispatch(argv: Sequence[str], as_json: bool, state: contract.Result) -> int
         return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
     if args.command == "preflight":
         check = _launch_check(_project())
-        print(json.dumps(locate.preflight(before_launch=lambda agy: check(agy, None))))
+        _print_final(locate.preflight(before_launch=lambda agy: check(agy, None)))
         return 0
     if args.command == "validate":
         out = probes.validate_binary(before_launch=_launch_check(_project()))
-        print(json.dumps(out))
+        _print_final(out)
         return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
     if args.command == "overlay":
         return _overlay(args)

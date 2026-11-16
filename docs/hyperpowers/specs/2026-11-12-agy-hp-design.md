@@ -776,6 +776,10 @@ After SIGINT or SIGTERM the run ends with status `interrupted` and exit
 code 130 or 143 respectively; `result.json` is written, `text` and
 `resultPath` are null, `result.md`, `events.jsonl`, `agy.log` and
 `stderr.txt` are removed, and `--format json` output is still emitted.
+Once the wrapper starts printing its final output (the result line,
+answer and footer, or the preflight, validate or overlay JSON), SIGINT
+and SIGTERM are ignored, so a late signal cannot add a second line or
+replace the outcome already reported.
 
 ### Output
 
