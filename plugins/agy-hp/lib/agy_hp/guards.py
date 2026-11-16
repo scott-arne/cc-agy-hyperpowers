@@ -112,6 +112,9 @@ def check_launch(
         if rule.kind not in ("deny", "ask"):
             continue
         for glob in _bash_globs(rule.text):
+            # Case-sensitive on purpose: Claude Code matches Bash rules against the
+            # command string case-sensitively, so folding would refuse launches
+            # Claude itself would allow.
             if any(fnmatch.fnmatchcase(c, glob) for c in commands):
                 hint = ""
                 if rule.kind == "ask":
