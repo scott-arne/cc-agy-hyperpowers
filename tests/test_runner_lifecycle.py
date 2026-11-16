@@ -421,11 +421,60 @@ def test_cancel_during_run_terminates_the_tree(
     assert _all_gone(_wait_for_pids(pidfile))
 
 
-def test_finished_agy_ignores_a_late_request(fake_agy: Path, tmp_path: Path) -> None:
+def test_recorded_signal_wins_over_a_cancel_request(
+    fake_agy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "child-setsid")
+    pidfile = tmp_path / "pids"
+    monkeypatch.setenv("FAKE_AGY_PIDFILE", str(pidfile))
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    outcome = runner._run_process([str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=None)
-    assert (outcome.returncode, outcome.cancelled) == (0, False)
+    calls = 0
+
+    def sigint_then_cancel() -> bool:
+        # The first call is the pre-Popen check. Later, the signal lands while
+        # the request is being read, and the request is then found.
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return False
+        _wait_for_pids(pidfile)
+        os.kill(os.getpid(), signal.SIGINT)
+        return True
+
+    outcome = runner._run_process(
+        [str(fake_agy)], tmp_path, run_dir, 60.0, cancel_requested=sigint_then_cancel
+    )
+    assert (outcome.signal_received, outcome.cancelled, outcome.timed_out) == (
+        signal.SIGINT,
+        False,
+        False,
+    )
+    assert _all_gone(_wait_for_pids(pidfile))
+
+
+def test_finished_agy_ignores_a_late_request(
+    fake_agy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One long slice makes the wait return only when agy exits, so the request
+    # is first read after exit; with the default slice it could be read while
+    # the fake is still starting, which is a legitimate cancel.
+    monkeypatch.setattr(runner, "WAIT_SLICE_S", 30.0)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    calls = 0
+
+    def only_after_start() -> bool:
+        # False for the pre-Popen check, True for every later one, so only
+        # the returncode guard keeps the request from cancelling a finished run.
+        nonlocal calls
+        calls += 1
+        return calls > 1
+
+    outcome = runner._run_process(
+        [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=only_after_start
+    )
+    assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
 
 
 def test_run_agy_uses_a_given_run_dir(fake_agy: Path, tmp_path: Path) -> None:

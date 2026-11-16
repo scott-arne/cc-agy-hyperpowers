@@ -285,8 +285,12 @@ def _run_process(
     # landed while Popen ran, as a timeout was being handled or as a second
     # Ctrl-C. The wait is sliced so a recorded signal is acted on promptly.
     # Blocking signals instead (pthread_sigmask) would hand the mask to agy.
+    # A cancel request is recorded as a marker in the same list, so whichever
+    # of a signal and the request was appended first is pending[0]. Deciding
+    # that after the loop, not at append time, leaves no window in which a
+    # handler could run between a check and the append.
+    cancel_marker = -1
     pending: list[int] = []
-    cancelled = False
     start = time.monotonic()
     try:
         for sig in previous:
@@ -314,16 +318,15 @@ def _run_process(
                 and cancel_requested is not None
                 and cancel_requested()
             ):
-                cancelled = True
-                pending.append(signal.SIGTERM)
+                pending.append(cancel_marker)
         if not pending and proc.returncode is not None:
             return ProcessOutcome(proc.returncode, False, None, time.monotonic() - start)
         _ignore_signals()
         # A signal recorded up to this point wins over the timeout; any later
         # one is ignored like a second Ctrl-C.
-        # A cancel is only recorded while nothing is pending, so when
-        # ``cancelled`` is set its SIGTERM is pending[0].
-        received = pending[0] if pending else None
+        first = pending[0] if pending else None
+        cancelled = first == cancel_marker
+        received = signal.SIGTERM if cancelled else first
         pending.clear()
         # A reaped agy is not signalled: its PID and group id may be reused.
         if proc.returncode is None:
@@ -342,7 +345,8 @@ def _run_process(
             signal.signal(sig, handler)
         # A signal no outcome reported (Popen raised, or agy had already
         # exited) goes to the caller's own handler instead of being lost.
-        if pending:
+        # Only a real signal is re-raised, never the cancel marker.
+        if pending and pending[0] != cancel_marker:
             signal.raise_signal(pending[0])
 
 
