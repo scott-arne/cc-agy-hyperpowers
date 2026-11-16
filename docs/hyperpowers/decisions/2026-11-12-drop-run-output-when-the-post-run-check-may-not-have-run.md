@@ -8,9 +8,12 @@
 
 **Drop run output when the post-run check may not have run.** Chosen:
 after a late failure, an interrupt or a withheld answer, the wrapper
-unlinks `result.md`, `events.jsonl` and `agy.log` and sets `resultPath`
-to null. Rejected: keeping those files, which can hold content a deny
-rule covers.
+removes `result.md` (never written for a withheld answer),
+`events.jsonl`, `agy.log` and `stderr.txt` and sets `resultPath` to
+null; `stderr.txt` is included because it cannot be checked offline and
+may echo tool output. Rejected: keeping those files, which can hold
+content a deny rule covers; for diagnostics, `reason` already carries
+the first line of `stderr.txt` for an `error` run.
 
 ## What implementation changed
 
