@@ -584,7 +584,11 @@ content read. The check detects; it cannot recall content already sent to
 the model provider. It runs before the run is classified. If the wrapper
 fails or is interrupted once the run directory exists, so the check may
 not have run, `result.md` (if already written), `events.jsonl` and
-`agy.log` are removed too and `resultPath` is null. Event lines
+`agy.log` are removed too and `resultPath` is null. `result.json` is
+still written on these paths (a refusal by the launch self-check, an
+unparseable event stream, a failed `result.md` write, an interrupt or an
+internal error), so the run directory records the outcome the JSON line
+reports. Event lines
 are split on `\n` only (JSON may carry U+2028, U+2029 and U+0085 raw
 inside strings), and an event line nested too deeply to parse makes the
 run `error` rather than being skipped, since a skipped line could hide a

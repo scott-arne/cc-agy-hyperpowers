@@ -318,9 +318,9 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
     except _HANDLED as exc:
         if isinstance(exc, runner.RunRefused):
             result.agy_version = exc.version
-        _drop_run_output(result)
-        status, reason = _error_outcome(exc)
-        return _fail(result, status, reason, as_json)
+        result.status, result.reason = _error_outcome(exc)
+        _finish_dropped(result)
+        return _emit(result, as_json)
     result.agy_version = run.version
     _publish_run_dir(result, run.run_dir)
     # The read check runs first so a failure while classifying cannot skip it.

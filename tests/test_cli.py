@@ -798,6 +798,33 @@ def test_unparseable_stream_drops_run_files(monkeypatch: pytest.MonkeyPatch) -> 
     assert (code, out["status"], out["text"], out["resultPath"]) == (5, "error", None, None), out
     run_dir = Path(str(out["runDir"]))
     assert not any((run_dir / name).exists() for name in CONTENT_FILES)
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "error"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_pre_launch_block_writes_result_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_check = guards.check_launch
+
+    def block_at_pre_launch(
+        rules: object,
+        agy: locate.Resolved,
+        run_argv: Optional[list[str]] = None,
+        _env: object = None,
+    ) -> None:
+        real_check(rules, agy, run_argv)  # type: ignore[arg-type]
+        if run_argv is not None:
+            msg = "Bash(agy -p*) needs approval"
+            raise guards.Blocked(msg)
+
+    monkeypatch.setattr(guards, "check_launch", block_at_pre_launch)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["resultPath"]) == (6, "blocked-by-claude", None)
+    run_dir = Path(str(out["runDir"]))
+    saved = json.loads((run_dir / "result.json").read_text())
+    assert (saved["status"], saved["reason"]) == ("blocked-by-claude", out["reason"])
+    assert not (tmp_path / "record.json").exists(), "agy must not have started"
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
