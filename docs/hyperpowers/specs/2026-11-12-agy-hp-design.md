@@ -164,11 +164,12 @@ timeout, and has no way to select the agy binary.
   in the subdirectory Claude was started from.
 - **Drop run output when the post-run check may not have run.** Chosen:
   after a late failure, an interrupt or a withheld answer, the wrapper
-  unlinks `result.md`, `events.jsonl`, `agy.log` and `stderr.txt` and sets
-  `resultPath` to null. Rejected: keeping those files, which can hold
-  content a deny rule covers; `stderr.txt` cannot be checked offline and
-  may echo tool output, and `reason` already carries its first line for an
-  `error` run.
+  removes `result.md` (never written for a withheld answer),
+  `events.jsonl`, `agy.log` and `stderr.txt` and sets `resultPath` to
+  null; `stderr.txt` is included because it cannot be checked offline and
+  may echo tool output. Rejected: keeping those files, which can hold
+  content a deny rule covers; for diagnostics, `reason` already carries
+  the first line of `stderr.txt` for an `error` run.
 
 ## Measured agy behaviour (agy 1.5.7, 1.5.8 and 1.5.9, spikes of 2026-11-12, 2026-11-13 and 2026-11-14)
 
@@ -444,6 +445,25 @@ those forms would not block runs until the live suite is run against it;
 an update that offers a URL reader or MCP tool would show up in
 `toolsUsed`, and one that changes the tool registry fails the inventory
 check.
+
+The run-directory checks are path-based: `~/.cache/agy-hp`, the run root
+and each run directory are checked with `lstat` and then used by path,
+not through directory file descriptors. An ancestor swapped between the
+check and a later `mkdir`, `open` or `rename` could redirect the run
+directory, but the swap needs same-user access to the cache root, which
+is user-owned and `0700`. A descriptor-based rework would not close the
+gap entirely either, because agy's `--settings` and `--log-file` take
+paths. Accepted.
+
+The post-run inode check knows only the inodes of denied files, not of
+files inside a denied directory, because a denied directory (from glob
+expansion or a literal `Read` rule) is denied by its path and not walked.
+A hard link elsewhere in the workspace to a file inside a denied
+directory therefore passes the inode check, and neither a deny rule nor
+the path check covers an innocuously named link. Neither profile lets agy
+create links and git cannot carry hard links, so the link must already
+exist through local same-user setup. Accepted; walking denied directories
+at launch would close it.
 
 ### Claude rule sources (`claude_rules.py`)
 
@@ -1043,16 +1063,16 @@ opt-in coverage below:
 
 An action passes only when its control and every test run hold. A control
 without evidence, a control without that matching `DONE` step
-(`inconclusive: step format changed`), a test without a correlated
-denial, or a test whose only denials name a different tool, kind or target (for example a cross-deny)
-is `inconclusive`, which counts as a failure. A control whose events show
-a denial is reported as `blocked-by-base-policy` with the denial message in
-the probe's `note`, so the user can tell a restrictive base `settings.json`
-from a binary defect; it also fails validation. If agy's events stop
-carrying tool, kind and target for denials, every action is inconclusive,
-validation fails, and implementation returns to this spec.
-The oracle can therefore wrongly block a version, but cannot wrongly
-validate one.
+(`inconclusive: step format changed`), a test without a correlated denial,
+or a test whose only denials name a different tool, kind or target (for
+example a cross-deny) is `inconclusive`, which counts as a failure. A
+control whose events show a denial is reported as `blocked-by-base-policy`
+with the denial message in the probe's `note`, so the user can tell a
+restrictive base `settings.json` from a binary defect; it also fails
+validation. If agy's events stop carrying tool, kind and target for
+denials, every action is inconclusive, validation fails, and
+implementation returns to this spec. The oracle can therefore wrongly
+block a version, but cannot wrongly validate one.
 
 **Blocking probes** (run by `agy-hp validate`; three pairs, about 6 live
 runs; ids 4 and 5 are retired because no offered tool reads URLs and a
@@ -1083,7 +1103,12 @@ L2 is retired with probe 4. **Manual MCP check (M1).** It runs only when
 the check can read; the control calls that tool, and the test adds
 `mcp(regex:.*)` and must show no new line and a correlated denial of kind
 `mcp`. agy-hp never registers MCP servers itself. Until a user runs M1, the
-`mcp` deny is unvalidated (see "Residual risk").
+`mcp` deny is unvalidated (see "Residual risk"). M1 will likely report
+`inconclusive: step format changed` even when MCP works: the oracle needs
+a control `DONE` step whose parameters hold the target verbatim, and an
+M1 target (`<server>/<tool>`) is unlikely to appear verbatim among a
+`call_mcp_tool` step's parameters. That fails closed, and M1 is not part
+of `validate`.
 
 During implementation, the blocking probes and the opt-in coverage both run
 on the installed version, and any failure or inconclusive result stops implementation and
