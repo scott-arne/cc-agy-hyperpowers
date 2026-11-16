@@ -1,5 +1,7 @@
 # agy-hp: read-only Antigravity CLI plugin for Claude Code and hyperpowers
 
+**Outcome:** implemented 2026-11-15 (2026-11-13-agy-hp.md); 18 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 A Claude Code plugin, `agy-hp`, that runs the Google Antigravity CLI (`agy`)
@@ -138,6 +140,33 @@ timeout, and has no way to select the agy binary.
   absolute paths outside the workspace, which grows as 2^n in the path
   length; and wrapping agy in a Seatbelt profile, which needs its own
   design and is deferred.
+- **Cap `--timeout` at one day.** Chosen: `--timeout` accepts 1 to 86400
+  seconds, and any other value is a usage error before agy starts.
+  Rejected: accepting any positive value, which lets one call hold a hung
+  agy for an unbounded time.
+- **Private run directories pruned after 7 days.** Chosen: run
+  directories are created `0700` with `0600` files, and pruning at startup
+  removes run directories older than 7 days as housekeeping that never
+  aborts a run. Rejected: keeping run directories indefinitely, since they
+  hold repository content; and deleting them after each run, since callers
+  read `result.md` and the event log afterwards.
+- **Hardened git invocation for the review diff.** Chosen: the review diff
+  passes its git configuration through `GIT_CONFIG_COUNT` with the
+  inherited `GIT_CONFIG_*` removed, uses `--ignore-submodules=all`, and
+  disables external diff drivers, textconv and filters. Rejected: relying
+  on the user's git configuration, where a configured driver or filter
+  runs arbitrary commands and can put excluded content into the prompt.
+- **Read project settings from the launch directory too.** Chosen: the
+  project settings layers are read from `CLAUDE_PROJECT_DIR` (or the
+  current directory) as well as the git top level, and relative `Read`
+  specs are anchored to both; the union only adds denies. Rejected:
+  reading only the git top level, which misses a `.claude/settings.json`
+  in the subdirectory Claude was started from.
+- **Drop run output when the post-run check may not have run.** Chosen:
+  after a late failure, an interrupt or a withheld answer, the wrapper
+  unlinks `result.md`, `events.jsonl` and `agy.log` and sets `resultPath`
+  to null. Rejected: keeping those files, which can hold content a deny
+  rule covers.
 
 ## Measured agy behaviour (agy 1.5.7, 1.5.8 and 1.5.9, spikes of 2026-11-12, 2026-11-13 and 2026-11-14)
 
