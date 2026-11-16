@@ -7,7 +7,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from agy_hp import translate
+from agy_hp import globmatch, translate
 from agy_hp.claude_rules import Rule
 
 ROOT = Path("/proj")
@@ -226,3 +226,64 @@ def test_glob_characters_in_home_fail_closed_for_home_rules(tmp_path: Path) -> N
     out = translate.translate(rules, project_root=tmp_path / "proj", home=home)
     assert out.deny == ("read_file(/)",)
     assert out.restricted == tuple(("read_file", r.text) for r in rules)
+
+
+WS = Path("/tmp/ws")
+
+
+def _ws(*texts: str) -> translate.Translated:
+    rules = [Rule(t, "deny", SRC) for t in texts]
+    return translate.translate(rules, project_root=WS, home=HOME)
+
+
+@pytest.mark.parametrize(
+    ("rule", "deny"),
+    [
+        ("Read(//TMP/ws)", ("read_file(/TMP/ws)", "read_file(/tmp/ws)")),
+        ("Read(//tmp/WS)", ("read_file(/tmp/WS)", "read_file(/tmp/ws)")),
+        ("Read(//TMP)", ("read_file(/TMP)", "read_file(/tmp)")),
+        ("Read(//TMP/*)", ("read_file(/TMP)", "read_file(/tmp)")),
+        ("Read(//TMP/W*/x)", ("read_file(/TMP)", "read_file(/tmp)")),
+        ("Read(//TMP/WS/*)", ("read_file(/TMP/WS)", "read_file(/tmp/ws)")),
+    ],
+)
+def test_case_variant_root_or_ancestor_is_restricted_on_case_insensitive_volumes(
+    monkeypatch: pytest.MonkeyPatch, rule: str, deny: tuple[str, ...]
+) -> None:
+    # agy matches denies case-sensitively, so the workspace's own spelling
+    # must be denied too, as the correctly cased rule would be.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    out = _ws(rule)
+    assert out.deny == deny
+    assert out.restricted == (("read_file", rule),)
+    assert out.expand == ()
+
+
+def test_case_variant_inside_the_root_keeps_its_deny(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A deeper case-variant prefix stays a plain deny: launch-time case
+    # variants already widen it to every spelling below the root, and
+    # expanding it instead would narrow it.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    out = _ws("Read(//TMP/ws/src)", "Read(//TMP/ws/src/*.env)")
+    assert out.deny == ("read_file(/TMP/ws/src)",)
+    assert out.restricted == ()
+    assert out.expand == ()
+
+
+@pytest.mark.parametrize(
+    ("rule", "deny"),
+    [
+        ("Read(//TMP/ws)", "read_file(/TMP/ws)"),
+        ("Read(//TMP)", "read_file(/TMP)"),
+        ("Read(//TMP/*)", "read_file(/TMP)"),
+        ("Read(//TMP/WS/*)", "read_file(/TMP/WS)"),
+    ],
+)
+def test_case_variant_root_is_another_path_on_case_sensitive_volumes(
+    monkeypatch: pytest.MonkeyPatch, rule: str, deny: str
+) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", False)
+    out = _ws(rule)
+    assert out.deny == (deny,)
+    assert out.restricted == ()
+    assert out.expand == ()

@@ -520,6 +520,17 @@ glob characters (`*`, `?`, `[`).
 | project-relative or settings-relative, and the project root, launch directory or settings directory (the home directory for `~/x`) contains `*`, `?` or `[` | fail closed: `read_file(/)`, listed in `restricted` (the embedded directory name would otherwise act as glob syntax). Wrapper-side reads (`--input`, `--schema`, review diffs) are refused too, with "a Claude Read rule is malformed or uses braces, or resolves against a directory whose name contains a glob character (*, ? or [), so the wrapper reads no files" |
 | `Read` (bare) | `read_file(/)` |
 
+A path names the workspace root or an ancestor when its segments equal the
+root's leading segments under the guards' case folding (`globmatch.same`,
+either fold on case-insensitive volumes). agy matches denies
+case-sensitively (fact 15), so such a rule written in another case (for
+example `Read(//TMP/ws)` for workspace `/tmp/ws`) also emits the deny in
+the root's own spelling (`read_file(/tmp/ws)`) and is listed in
+`restricted`. The expansion row compares the static prefix exactly: a
+case-variant prefix equal to the root takes the ancestor row instead, and
+one inside the workspace stays a `read_file(<static prefix>)` deny, which
+the case-variant denies below widen to every ASCII spelling under the root.
+
 | Claude rule | agy deny |
 |---|---|
 | `WebFetch(domain:d)` | `read_url(d)` |

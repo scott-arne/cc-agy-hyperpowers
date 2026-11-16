@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+from agy_hp import globmatch
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
@@ -140,6 +142,21 @@ def _within(path: str, base: str) -> bool:
     return base in ("/", path) or path.startswith(base + "/")
 
 
+def _names_within(path: str, base: str) -> bool:
+    # Whole segments compared under the guards' case folding, so a
+    # differently cased rule still counts as naming the workspace or an
+    # ancestor of it ("/a/bc" is never inside "/a/b").
+    if base == "/":
+        return True
+    parts, head = path.split("/")[1:], base.split("/")[1:]
+    return len(parts) >= len(head) and all(map(globmatch.same, parts, head))
+
+
+def _spelled_as_root(path: str, root: str) -> str:
+    # The leading segments of `root` that `path` names (see _names_within).
+    return "/" if path == "/" else "/".join(root.split("/")[: path.count("/") + 1])
+
+
 def embeds_glob_chars(
     spec: str, *, settings_dir: Path, project_root: Path, home: Path
 ) -> Optional[str]:
@@ -171,7 +188,8 @@ def _classify_read(
     spec: Optional[str], rule: Rule, *, project_root: Path, home: Path
 ) -> tuple[str, str]:
     # Returns (outcome, value): "deny" a rule, "expand" a glob, "covers-root"
-    # (a prefix deny that also denies the whole workspace) or "fail" closed.
+    # (the path of a prefix deny that also denies the whole workspace) or
+    # "fail" closed.
     if spec is None:
         return "deny", READ_ALL
     if embeds_glob_chars(
@@ -183,11 +201,14 @@ def _classify_read(
         return "fail", rule.text
     prefix = static_prefix(glob)
     root = posixpath.normpath(str(project_root))
-    if prefix == glob:
-        return ("covers-root" if _within(root, glob) else "deny"), f"read_file({glob})"
-    if glob.startswith(ANY_PATH + "/") or _within(prefix, root):
+    # Expansion stays exact: a case-variant prefix inside the workspace is
+    # denied as a path, which launch-time case variants widen to every
+    # spelling below the root, while expanding it would narrow the deny.
+    if prefix != glob and (glob.startswith(ANY_PATH + "/") or _within(prefix, root)):
         return "expand", glob
-    return ("covers-root" if _within(root, prefix) else "deny"), f"read_file({prefix})"
+    if _names_within(root, prefix):
+        return "covers-root", prefix
+    return "deny", f"read_file({prefix})"
 
 
 def _classify_url(spec: Optional[str]) -> tuple[str, str]:
@@ -230,12 +251,17 @@ def translate(rules: Sequence[Rule], *, project_root: Path, home: Path) -> Trans
     restricted: list[tuple[str, str]] = []
     expand: list[str] = []
     failed: set[str] = set()
+    root = posixpath.normpath(str(project_root))
     for rule in rules:
         category, outcome, value = _classify(rule, project_root=project_root, home=home)
         if outcome == "expand":
             expand.append(value)
-        elif outcome in ("deny", "covers-root"):
+        elif outcome == "deny":
             deny.append(value)
+        elif outcome == "covers-root":
+            # agy matches denies case-sensitively, so a differently cased
+            # rule also denies the workspace's own spelling of that path.
+            deny += [f"read_file({value})", f"read_file({_spelled_as_root(value, root)})"]
         if outcome in ("fail", "covers-root"):
             restricted.append((category, rule.text))
         if outcome == "fail":
