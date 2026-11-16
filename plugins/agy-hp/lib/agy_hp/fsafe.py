@@ -76,13 +76,14 @@ def atomic_write(path: Path, data: bytes) -> None:
     tmp.replace(path)
 
 
-def read_private_file(path: Path) -> Optional[bytes]:
+def read_private_file(path: Path, max_bytes: Optional[int] = None) -> Optional[bytes]:
     """Read a regular, user-owned file whose mode grants nothing to others.
 
     :param path: File to read.
+    :param max_bytes: When set, refuse a file larger than this many bytes.
     :returns: The content, or ``None`` if the file does not exist.
     :raises UnsafePathError: If the file is a symlink, not regular, owned by
-        another user, or readable or writable by group or others.
+        another user, readable or writable by group or others, or too large.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -91,9 +92,18 @@ def read_private_file(path: Path) -> Optional[bytes]:
     except OSError as exc:
         msg = f"{path} is a symlink or cannot be opened"
         raise UnsafePathError(msg) from exc
+    too_large = f"{path} is larger than {max_bytes} bytes"
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             msg = f"{path} is not a private regular file"
             raise UnsafePathError(msg)
-        return fh.read()
+        if max_bytes is None:
+            return fh.read()
+        if st.st_size > max_bytes:
+            raise UnsafePathError(too_large)
+        # Read one byte past the limit: the file may have grown since fstat.
+        data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise UnsafePathError(too_large)
+        return data

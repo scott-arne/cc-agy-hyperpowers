@@ -17,9 +17,28 @@ STATUS_EXIT: dict[str, int] = {
     "timeout": 4,
     "error": 5,
     "blocked-by-claude": 6,
+    "running": 7,
 }
 SIGNAL_EXIT: dict[int, int] = {2: 130, 15: 143}
 TEXT_INLINE_MAX = 8 * 1024
+# Every key of the --format json object (spec "Output").
+CONTRACT_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "exitCode",
+        "reason",
+        "profile",
+        "model",
+        "agyPath",
+        "agyVersion",
+        "denials",
+        "toolsUsed",
+        "restricted",
+        "runDir",
+        "resultPath",
+        "text",
+    }
+)
 
 
 @dataclass

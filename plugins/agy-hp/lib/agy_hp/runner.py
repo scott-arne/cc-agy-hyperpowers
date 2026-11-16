@@ -313,19 +313,40 @@ def _normalize(lstart: str) -> str:
     return " ".join(lstart.split())
 
 
-def _proc_state(pid: int) -> Optional[tuple[str, str]]:
-    """Return ``(stat, lstart)`` for ``pid``, or ``None`` if it is gone."""
+def _proc_state(pid: int, timeout_s: Optional[float] = None) -> Optional[tuple[str, str]]:
+    """Return ``(stat, lstart)`` for ``pid``, or ``None`` if it is gone.
+
+    v1 call sites pass no timeout and keep their behaviour; job code bounds it.
+    """
     proc = subprocess.run(
         ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout_s,
     )
     line = proc.stdout.strip()
     if proc.returncode != 0 or not line:
         return None
     state, _, lstart = line.partition(" ")
     return state, _normalize(lstart)
+
+
+def process_start(pid: int, timeout_s: float) -> Optional[str]:
+    """Return ``pid``'s start time as ``ps`` reports it, or ``None`` if it is gone.
+
+    A zombie counts as gone: it can no longer act on a job.
+
+    :param pid: Process id.
+    :param timeout_s: Upper bound for the ``ps`` query.
+    :returns: The normalised start time, or ``None``.
+    :raises subprocess.TimeoutExpired: If ``ps`` does not finish in time.
+    :raises OSError: If ``ps`` cannot be started.
+    """
+    state = _proc_state(pid, timeout_s)
+    if state is None or state[0].startswith("Z"):
+        return None
+    return state[1]
 
 
 def _snapshot_tree(root: int) -> dict[int, str]:

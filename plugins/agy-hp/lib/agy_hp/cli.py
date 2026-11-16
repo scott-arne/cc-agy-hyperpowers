@@ -20,6 +20,7 @@ from agy_hp import (
     fsafe,
     gitdiff,
     guards,
+    jobs,
     locate,
     overlay,
     probes,
@@ -44,6 +45,10 @@ TIMEOUT_HELP = (
     "the default ends within a 600 s caller limit"
 )
 
+_LIST_COMMANDS = ("status", "wait")
+_JOB_COMMANDS = ("status", "wait", "result")
+_ALWAYS_JSON = ("preflight", "validate", "status", "wait", "result", "cancel")
+
 
 class UsageError(Exception):
     """Bad command-line arguments."""
@@ -60,6 +65,21 @@ def _parser() -> _Parser:
     for name in ("preflight", "validate"):
         sp = sub.add_parser(name, allow_abbrev=False)
         sp.add_argument("--format", choices=("text", "json"), default="json")
+    for name in _JOB_COMMANDS:
+        sp = sub.add_parser(name, allow_abbrev=False)
+        # Accepted and ignored: job commands always print JSON.
+        sp.add_argument("--format", choices=("text", "json"), default="json")
+        if name in _LIST_COMMANDS:
+            sp.add_argument("jobs", nargs="+")
+        else:
+            sp.add_argument("job")
+        if name == "wait":
+            sp.add_argument(
+                "--timeout",
+                type=int,
+                default=runner.DEFAULT_TIMEOUT_S,
+                help="seconds to wait, 1 to 86400 (default %(default)s)",
+            )
     for name, default in (("ask", "read-only"), ("review", "sealed"), ("overlay", "read-only")):
         sp = sub.add_parser(name, allow_abbrev=False)
         profile = sp.add_mutually_exclusive_group()
@@ -142,6 +162,14 @@ def _emit(result: contract.Result, as_json: bool, full_text: Optional[str] = Non
 def _fail(result: contract.Result, status: str, reason: str, as_json: bool) -> int:
     result.status = status
     result.reason = reason
+    return _emit(result, as_json)
+
+
+def _emit_any(command: str, result: contract.Result, as_json: bool) -> int:
+    """Emit ``result`` in the output shape of ``command``."""
+    if command in _LIST_COMMANDS:
+        _print_final(jobs.jobs_object(result.status, result.exit_code, result.reason, []))
+        return result.exit_code
     return _emit(result, as_json)
 
 
@@ -481,6 +509,41 @@ def _finish_dropped(state: contract.Result) -> None:
             runner.write_result_json(Path(state.run_dir), contract.to_json(state))
 
 
+def _print_jobs(
+    records: list[jobs.JobRecord], states: list[jobs.JobState], budget_reason: Optional[str]
+) -> int:
+    running = any(s.state == "running" for s in states)
+    status, reason = ("running", budget_reason) if running and budget_reason else ("ok", None)
+    code = contract.STATUS_EXIT[status]
+    entries = [jobs.list_entry(r, s) for r, s in zip(records, states)]
+    _print_final(jobs.jobs_object(status, code, reason, entries))
+    return code
+
+
+def _print_job_result(state: jobs.JobState) -> int:
+    _print_final(state.result)
+    code = state.result["exitCode"]
+    return code if isinstance(code, int) else contract.STATUS_EXIT["error"]
+
+
+def _job_command(args: argparse.Namespace) -> int:
+    ids: list[str] = args.jobs if args.command in _LIST_COMMANDS else [args.job]
+    if args.command == "wait" and not 1 <= args.timeout <= runner.MAX_TIMEOUT_S:
+        reason = f"--timeout must be between 1 and {runner.MAX_TIMEOUT_S} seconds"
+        return _emit_any(args.command, contract.Result("usage-error", reason=reason), True)
+    try:
+        records = [jobs.read_record(i) for i in ids]
+    except jobs.NoSuchJob as exc:
+        failed = contract.Result("usage-error", reason=str(exc))
+        return _emit_any(args.command, failed, True)
+    if args.command == "status":
+        return _print_jobs(records, [jobs.job_state(r) for r in records], None)
+    if args.command == "wait":
+        states = jobs.wait_all(records, args.timeout)
+        return _print_jobs(records, states, f"jobs still running after {args.timeout} s")
+    return _print_job_result(jobs.job_state(records[0]))
+
+
 def main(argv: Sequence[str]) -> int:
     """Run one agy-hp command.
 
@@ -488,8 +551,9 @@ def main(argv: Sequence[str]) -> int:
     :returns: The process exit code.
     """
     os.umask(0o077)
-    # preflight and validate always print JSON, even for their own usage errors.
-    as_json = contract.wants_json(argv) or (bool(argv) and argv[0] in ("preflight", "validate"))
+    command = argv[0] if argv else ""
+    # These always print JSON, even for their own usage errors.
+    as_json = contract.wants_json(argv) or command in _ALWAYS_JSON
     state = contract.Result("error")
     previous = {s: signal.signal(s, _raise_signalled) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -503,18 +567,20 @@ def main(argv: Sequence[str]) -> int:
         # check finished, so the files that could carry a denied read's
         # content go unconditionally.
         _finish_dropped(state)
-        return _emit(state, as_json)
+        return _emit_any(command, state, as_json)
     except Exception as exc:  # noqa: BLE001 - the JSON contract must hold on every path.
         state.status, state.text = "error", None
         state.reason = f"internal error: {type(exc).__name__}: {exc}"
         _finish_dropped(state)
-        return _emit(state, as_json)
+        return _emit_any(command, state, as_json)
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)
 
 
-def _dispatch(argv: Sequence[str], as_json: bool, state: contract.Result) -> int:
+def _dispatch(  # noqa: PLR0911 - one early return per subcommand
+    argv: Sequence[str], as_json: bool, state: contract.Result
+) -> int:
     if sys.version_info < (3, 9):  # noqa: UP036 - the shim runs whatever python3 is on PATH
         return _emit(
             contract.Result("not-ready", reason="agy-hp needs Python 3.9 or newer"), as_json
@@ -526,7 +592,8 @@ def _dispatch(argv: Sequence[str], as_json: bool, state: contract.Result) -> int
     try:
         args = _parser().parse_args(list(argv))
     except UsageError as exc:
-        return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
+        failed = contract.Result("usage-error", reason=str(exc))
+        return _emit_any(argv[0] if argv else "", failed, as_json)
     if args.command == "preflight":
         check = _launch_check(_project())
         _print_final(locate.preflight(before_launch=lambda agy: check(agy, None)))
@@ -537,4 +604,6 @@ def _dispatch(argv: Sequence[str], as_json: bool, state: contract.Result) -> int
         return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
     if args.command == "overlay":
         return _overlay(args)
+    if args.command in _JOB_COMMANDS:
+        return _job_command(args)
     return _run_command(args, as_json, state)
