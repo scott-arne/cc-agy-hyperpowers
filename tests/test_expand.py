@@ -63,6 +63,17 @@ def test_matching_symlink_denies_itself_and_its_workspace_target(ws: Path) -> No
     assert got.paths == (str(ws / "a" / "secret.pem"), str(ws / "config.txt"))
 
 
+def test_matching_symlink_denies_its_target_under_a_case_variant_root(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On APFS the link target may spell the root in another case and still lie inside it.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    (ws / "config.txt").write_text("x")
+    (ws / "a" / "secret.pem").symlink_to(ws.parent / ws.name.upper() / "config.txt")
+    got = _expand(ws, "/**/*.pem")
+    assert str(ws / "config.txt") in got.paths
+
+
 def test_symlink_to_covered_target_is_denied_by_its_own_path(ws: Path, tmp_path: Path) -> None:
     outside = tmp_path / "home" / ".ssh"
     outside.mkdir(parents=True)

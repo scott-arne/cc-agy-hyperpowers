@@ -68,10 +68,6 @@ class Expansion:
         return () if self.failure is None else (("read_file", self.failure),)
 
 
-def _inside(path: str, base: str) -> bool:
-    return path == base or path.startswith(base.rstrip("/") + "/")
-
-
 def _below(path: str, base: str) -> Optional[str]:
     # The part of `path` below `base`, matching the root under the guards'
     # case folding, or None when `path` is not inside `base`.
@@ -124,8 +120,11 @@ class _Scope:
         out: list[str] = []
         if self.matched(own) or self.covered(own) or self.covered((target,)):
             out += own
-        if self.matched(own) and _inside(target, self.real):
-            out += self.spellings(os.path.relpath(target, self.real))
+        # The target may spell the root in another case on APFS; matching the
+        # root under the guards' folding only ever adds denies.
+        inner = _below(target, self.real) if self.matched(own) else None
+        if inner is not None:
+            out += self.spellings(inner)
         if out:
             _note_inode(inodes, entry)
         return tuple(out), False
