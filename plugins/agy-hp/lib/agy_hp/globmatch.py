@@ -14,6 +14,7 @@ from __future__ import annotations
 import fnmatch
 import sys
 import unicodedata
+from typing import Callable
 
 # macOS volumes are usually case-insensitive and ``realpath`` does not
 # normalize case there, so a case variant of a denied path would slip past.
@@ -26,6 +27,11 @@ import unicodedata
 CASE_INSENSITIVE = sys.platform == "darwin"
 
 
+def _full_fold(text: str) -> str:
+    # APFS folds case fully, so "straße" and "strasse" name one file.
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 def _fold_char(char: str) -> str:
     # Full case folding widens a few characters ("ß" becomes "ss"), which
     # would stop ``?`` and ``[...]`` matching them; those take their
@@ -35,18 +41,32 @@ def _fold_char(char: str) -> str:
     return folded if len(folded) == 1 else char.lower()
 
 
-def fold(text: str) -> str:
-    """Fold ``text`` for comparison; the identity where names are case-sensitive.
-
-    The text is composed before folding so each character is folded whole
-    (a decomposed Greek iota subscript folds differently from its composed
-    letter), and composed again afterwards because a lowercase base can
-    combine with a following mark that its uppercase form could not.
-    """
-    if not CASE_INSENSITIVE:
-        return text
+def _simple_fold(text: str) -> str:
+    # Composed before folding so each character is folded whole (a
+    # decomposed Greek iota subscript folds differently from its composed
+    # letter), and composed again afterwards because a lowercase base can
+    # combine with a following mark that its uppercase form could not.
     composed = unicodedata.normalize("NFC", text)
     return unicodedata.normalize("NFC", "".join(map(_fold_char, composed)))
+
+
+def _folds() -> tuple[Callable[[str], str], ...]:
+    # Neither fold alone is wide enough: the full fold matches what APFS
+    # treats as one name, the simple fold keeps wildcards one character
+    # wide. A name or glob matches when it does under either, so no deny is
+    # narrower than under the full fold.
+    return (_full_fold, _simple_fold) if CASE_INSENSITIVE else (str,)
+
+
+def same(a: str, b: str) -> bool:
+    """Return whether two path segments name the same entry.
+
+    :param a: One segment.
+    :param b: The other segment.
+    :returns: ``True`` when they are equal under either case fold, or
+        exactly equal where names are case-sensitive.
+    """
+    return any(fold(a) == fold(b) for fold in _folds())
 
 
 def _segments(path: str) -> list[str]:
@@ -54,11 +74,12 @@ def _segments(path: str) -> list[str]:
 
 
 def _reachable(glob: str, path: str) -> list[bool]:
-    # reach[j] is True when the glob matches the first j segments of path;
-    # a dynamic program keeps repeated `**` segments linear, not exponential.
-    parts = _segments(fold(path))
+    # reach[j] is True when the already folded glob matches the first j
+    # segments of path; a dynamic program keeps repeated `**` segments
+    # linear, not exponential.
+    parts = _segments(path)
     reach = [True] + [False] * len(parts)
-    for segment in _segments(fold(glob)):
+    for segment in _segments(glob):
         if segment == "**":
             for j in range(1, len(parts) + 1):
                 reach[j] = reach[j] or reach[j - 1]
@@ -69,6 +90,13 @@ def _reachable(glob: str, path: str) -> list[bool]:
     return reach
 
 
+def _reaches(glob: str, path: str) -> list[list[bool]]:
+    # One reach list per distinct folding of the pair; ASCII names fold the
+    # same way under both folds, so they are matched once.
+    pairs = dict.fromkeys((fold(glob), fold(path)) for fold in _folds())
+    return [_reachable(g, p) for g, p in pairs]
+
+
 def match(glob: str, path: str) -> bool:
     """Return whether ``glob`` matches ``path`` itself.
 
@@ -76,7 +104,7 @@ def match(glob: str, path: str) -> bool:
     :param path: A normalized absolute path.
     :returns: ``True`` on a match.
     """
-    return _reachable(glob, path)[-1]
+    return any(reach[-1] for reach in _reaches(glob, path))
 
 
 def covers(glob: str, path: str) -> bool:
@@ -89,4 +117,4 @@ def covers(glob: str, path: str) -> bool:
     :param path: A normalized absolute path.
     :returns: ``True`` when the path or an ancestor matches.
     """
-    return any(_reachable(glob, path))
+    return any(any(reach) for reach in _reaches(glob, path))

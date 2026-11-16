@@ -515,11 +515,16 @@ matches one character other than `/`; `[...]` is a character class within
 one segment with `fnmatch` rules. A path is **covered** by a glob when the
 glob matches the path itself or any of its ancestor directories, so a glob
 naming a directory covers its whole subtree. When
-`globmatch.CASE_INSENSITIVE` is true, both sides are folded first: composed
-to NFC, each character case-folded when its folding is one character and
-lowercased otherwise (so `?` still matches `ß`, and final sigma still equals
-sigma), then composed to NFC again. The fold keeps every character one
-character wide except U+0130, whose lowercase is two.
+`globmatch.CASE_INSENSITIVE` is true, the glob and the path are matched
+twice, each time with both sides folded the same way, and a match under
+either fold counts. The full fold is NFC, full case folding, then NFC, which
+is how APFS compares names (`straße` and `strasse` open the same file). The
+simple fold is NFC, each character case-folded when its folding is one
+character and lowercased otherwise, then NFC; it keeps every character one
+character wide except U+0130, whose lowercase is two, so `?` still matches
+`ß` and final sigma still equals sigma. A deny therefore never matches fewer
+paths than under the full fold alone. `expand._below`, which matches a path
+against the workspace root, accepts a root segment equal under either fold.
 
 **Launch-time expansion.** Glob expansion runs only for the `read-only`
 profile and only when at least one expansion glob exists (`sealed` already

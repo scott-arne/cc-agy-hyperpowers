@@ -117,25 +117,94 @@ def test_fold_keeps_one_to_one_equivalences(monkeypatch: pytest.MonkeyPatch) -> 
     assert globmatch.match("/x/?", "/x/\u03c2")
 
 
-def test_fold_keeps_character_width(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fold_never_narrows_full_case_folding(monkeypatch: pytest.MonkeyPatch) -> None:
+    # APFS folds case fully (a file created as "x\u00df" opens as "xss"), so a deny
+    # must still match wherever the full folds of both sides agree.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    assert globmatch.match("/p/stra\u00dfe", "/p/strasse")
+    assert globmatch.match("/p/strasse", "/p/STRA\u1e9eE")
+    assert globmatch.match("/p/STRASSE/**", "/p/stra\u00dfe/k")
+    assert globmatch.covers("/p/STRASSE", "/p/stra\u00dfe/k")
+    assert globmatch.match("/p/ff", "/p/\ufb00")
+    assert globmatch.match("/p/\u1f80", "/p/\u1f00\u03b9")
+
+
+@pytest.mark.parametrize("fold", [True, False])
+def test_same_name_under_either_fold(monkeypatch: pytest.MonkeyPatch, fold: bool) -> None:
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", fold)
+    assert globmatch.same("stra\u00dfe", "STRASSE") is fold
+    assert globmatch.same("\u03c2", "\u03a3") is fold
+    assert globmatch.same("caf\u00e9", "CAFE\u0301") is fold
+    assert globmatch.same("a", "a")
+    assert not globmatch.same("a", "b")
+
+
+def _full_fold(text: str) -> str:
+    # The fold before the per-character change; deny matching must never
+    # become narrower than it.
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+# Characters whose full and per-character folds differ, plus their partners.
+_folding_name = st.text(
+    alphabet="asSfiI\u00df\u1e9e\ufb00\u03c2\u03c3\u03a3\u0130\u0307e\u0301\u00e9\u1f80\u1f00\u03b9",
+    min_size=1,
+    max_size=4,
+)
+
+
+def _glob_spellings(segment: str) -> list[str]:
+    # Spellings of one path segment that the old full fold matched, mixed
+    # with wildcards, so most generated pairs exercise a real match.
+    return [
+        segment,
+        segment.upper(),
+        segment.lower(),
+        _full_fold(segment),
+        _full_fold(segment).upper(),
+        "*",
+        "?",
+        "**",
+        f"[{segment[0]}]{segment[1:]}",
+    ]
+
+
+@given(st.lists(_folding_name, max_size=4), st.data())
+def test_fold_matches_whatever_full_case_folding_matches(
+    path: list[str], data: st.DataObject
+) -> None:
+    glob = [data.draw(st.sampled_from(_glob_spellings(s))) for s in path]
+    glob += data.draw(st.lists(st.sampled_from(["**", "*", "?", "ss"]), max_size=1))
+    text_glob, text_path = "/" + "/".join(glob), "/" + "/".join(path)
+    with pytest.MonkeyPatch.context() as mp:
+        # With folding off, matching the pre-folded texts is the old behaviour.
+        mp.setattr(globmatch, "CASE_INSENSITIVE", False)
+        old_match = globmatch.match(_full_fold(text_glob), _full_fold(text_path))
+        old_covers = globmatch.covers(_full_fold(text_glob), _full_fold(text_path))
+        mp.setattr(globmatch, "CASE_INSENSITIVE", True)
+        assert globmatch.match(text_glob, text_path) or not old_match
+        assert globmatch.covers(text_glob, text_path) or not old_covers
+
+
+def test_fold_keeps_character_width() -> None:
     # Exhaustive rather than sampled: the few characters whose full folding
     # widens them are too rare for random generation to find. U+0130 is the
     # one character whose lowercase is also two characters wide, so it keeps
-    # that lowercase (see globmatch._fold_char).
-    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    # that lowercase (see globmatch._fold_char). The expected list follows the
+    # Unicode tables of the running Python (unicodedata.unidata_version), so a
+    # newer Unicode version may legitimately change it.
     widened = [
         hex(cp)
         for cp in range(sys.maxunicode + 1)
         if not 0xD800 <= cp <= 0xDFFF
-        and len(globmatch.fold(chr(cp))) != len(unicodedata.normalize("NFC", chr(cp)))
+        and len(globmatch._simple_fold(chr(cp))) != len(unicodedata.normalize("NFC", chr(cp)))
     ]
     assert widened == ["0x130"]
 
 
 @given(st.text())
 def test_fold_is_idempotent_and_normalization_blind(text: str) -> None:
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(globmatch, "CASE_INSENSITIVE", True)
-        folded = globmatch.fold(text)
-        assert globmatch.fold(folded) == folded
-        assert globmatch.fold(unicodedata.normalize("NFD", text)) == folded
+    for fold in (globmatch._simple_fold, globmatch._full_fold):
+        folded = fold(text)
+        assert fold(folded) == folded
+        assert fold(unicodedata.normalize("NFD", text)) == folded

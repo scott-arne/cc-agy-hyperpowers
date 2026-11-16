@@ -76,9 +76,7 @@ def _below(path: str, base: str) -> Optional[str]:
     # The part of `path` below `base`, matching the root under the guards'
     # case folding, or None when `path` is not inside `base`.
     parts, head = path.split("/"), base.rstrip("/").split("/")
-    if len(parts) < len(head) or any(
-        globmatch.fold(a) != globmatch.fold(b) for a, b in zip(parts, head)
-    ):
+    if len(parts) < len(head) or any(not globmatch.same(a, b) for a, b in zip(parts, head)):
         return None
     return "/".join(parts[len(head) :])
 

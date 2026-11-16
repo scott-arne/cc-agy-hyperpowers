@@ -242,6 +242,15 @@ def test_expansion_denies_decomposed_name_when_folding(
     assert str(ws / "a" / "c" / "café.txt") in got.paths
 
 
+def test_below_matches_the_root_under_full_case_folding(monkeypatch: pytest.MonkeyPatch) -> None:
+    # APFS opens "stra\u00dfe" as "strasse", so either spelling of the root holds the path.
+    monkeypatch.setattr(globmatch, "CASE_INSENSITIVE", True)
+    assert expand._below("/p/STRASSE/x", "/p/stra\u00dfe") == "x"
+    assert expand._below("/p/stra\u00dfe/x", "/p/STRASSE") == "x"
+    assert expand._below("/p/\u03c2/x", "/p/\u03a3") == "x"
+    assert expand._below("/p/other/x", "/p/stra\u00dfe") is None
+
+
 def _stat_id(path: Path) -> tuple[int, int]:
     info = path.stat()
     return info.st_dev, info.st_ino
