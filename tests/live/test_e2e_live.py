@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
-from agy_hp import events, globmatch, locate, probes, runner
+from agy_hp import events, globmatch, locate, probes, review_schema, runner
 
 pytestmark = [
     pytest.mark.live,
@@ -312,3 +313,65 @@ def test_schema_output() -> None:
         assert out["status"] == "ok", out
         parsed = json.loads(str(out["text"]))
         assert set(parsed) >= {"answer", "count"}
+
+
+def _git(ws: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(ws), *args], check=True, capture_output=True)
+
+
+def test_background_review_with_builtin_schema() -> None:
+    with probes._workspace() as (ws, outside):
+        _git(ws, "init", "-q", "-b", "main")
+        _git(ws, "config", "user.email", "t@example.invalid")
+        _git(ws, "config", "user.name", "t")
+        (ws / "calc.py").write_text("def div(a, b):\n    return a / b\n")
+        _git(ws, "add", "calc.py")
+        _git(ws, "commit", "-q", "-m", "i")
+        (ws / "calc.py").write_text("def div(a, b):\n    return a // b\n")
+        brief = outside / "brief.md"
+        brief.write_text("Requirement: div must keep true division.")
+        launched = _shim(
+            ws, "review", "--background", "--input", str(brief), "--schema", "builtin:review"
+        )
+        assert launched["status"] == "started", launched
+        job = str(launched["jobId"])
+        waited = _shim(ws, "wait", job, "--timeout", "600")
+        assert waited["status"] == "ok", waited
+        out = _shim(ws, "result", job)
+        # A sealed reviewer may try a read and be denied; the answer still
+        # passed the shape check, which runs before denial classification.
+        assert out["status"] in ("ok", "denied"), out
+        answer = json.loads((Path(str(out["runDir"])) / "result.md").read_text())
+        assert review_schema.check(answer) is None
+
+
+def test_background_cancel_leaves_no_agy() -> None:
+    with probes._workspace() as (ws, _outside):
+        launched = _shim(
+            ws,
+            "ask",
+            "--sealed",
+            "--background",
+            "--",
+            "Write a 3000-word essay on the history of timekeeping.",
+        )
+        job, run_dir = str(launched["jobId"]), Path(str(launched["runDir"]))
+        deadline = time.monotonic() + 60
+        while not (run_dir / "events.jsonl").exists() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        out = _shim(ws, "cancel", job)
+        if out["status"] == "running":
+            _shim(ws, "wait", job, "--timeout", "60")
+            out = _shim(ws, "result", job)
+        assert (out["status"], out["reason"]) == ("interrupted", "the job was cancelled"), out
+        # agy's argv names the run directory (--settings, --log-file).
+        deadline = time.monotonic() + 10
+        listing = ""
+        while time.monotonic() < deadline:
+            listing = subprocess.run(
+                ["ps", "-A", "-o", "args="], capture_output=True, text=True, check=True
+            ).stdout
+            if str(run_dir) not in listing:
+                break
+            time.sleep(0.5)
+        assert str(run_dir) not in listing
