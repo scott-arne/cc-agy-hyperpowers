@@ -291,6 +291,33 @@ def test_hung_ps_means_running(
     assert (code, _entries(out)[0]["state"]) == (0, "running")
 
 
+def _fake_ps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    fake = tmp_path / "bin" / "ps"
+    fake.parent.mkdir(parents=True)
+    fake.write_text(f"#!/bin/sh\n{body}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_failed_ps_means_running(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _lost()
+    _fake_ps(tmp_path, monkeypatch, "echo 'ps: Operation not permitted' >&2\nexit 1")
+    code, out = _main(capsys, "status", run_dir.name)
+    assert (code, _entries(out)[0]["state"]) == (0, "running")
+
+
+def test_process_start_separates_failure_from_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_ps(tmp_path, monkeypatch, "exit 1")  # What ps does for an absent pid.
+    assert runner.process_start(os.getpid(), 5.0) is None
+    _fake_ps(tmp_path / "failing", monkeypatch, "echo 'ps: Operation not permitted' >&2\nexit 1")
+    with pytest.raises(OSError, match="Operation not permitted"):
+        runner.process_start(os.getpid(), 5.0)
+
+
 def test_process_start_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = tmp_path / "bin" / "ps"
     fake.parent.mkdir()

@@ -313,10 +313,17 @@ def _normalize(lstart: str) -> str:
     return " ".join(lstart.split())
 
 
-def _proc_state(pid: int, timeout_s: Optional[float] = None) -> Optional[tuple[str, str]]:
+def _proc_state(
+    pid: int, timeout_s: Optional[float] = None, *, strict: bool = False
+) -> Optional[tuple[str, str]]:
     """Return ``(stat, lstart)`` for ``pid``, or ``None`` if it is gone.
 
-    v1 call sites pass no timeout and keep their behaviour; job code bounds it.
+    v1 call sites pass no timeout and keep their behaviour, treating any
+    nonzero exit as gone; job code bounds the query and sets ``strict``.
+
+    :param strict: Raise :class:`OSError` when ``ps`` exits nonzero with
+        output on stderr. ``ps`` reports an absent pid with a nonzero exit and
+        an empty stderr, so stderr output marks a failed query instead.
     """
     proc = subprocess.run(
         ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
@@ -325,6 +332,9 @@ def _proc_state(pid: int, timeout_s: Optional[float] = None) -> Optional[tuple[s
         check=False,
         timeout=timeout_s,
     )
+    if strict and proc.returncode != 0 and proc.stderr.strip():
+        message = f"ps failed: {proc.stderr.strip()}"
+        raise OSError(message)
     line = proc.stdout.strip()
     if proc.returncode != 0 or not line:
         return None
@@ -341,9 +351,10 @@ def process_start(pid: int, timeout_s: float) -> Optional[str]:
     :param timeout_s: Upper bound for the ``ps`` query.
     :returns: The normalised start time, or ``None``.
     :raises subprocess.TimeoutExpired: If ``ps`` does not finish in time.
-    :raises OSError: If ``ps`` cannot be started.
+    :raises OSError: If ``ps`` cannot be started or the query fails, which
+        is not the same as the pid being absent.
     """
-    state = _proc_state(pid, timeout_s)
+    state = _proc_state(pid, timeout_s, strict=True)
     if state is None or state[0].startswith("Z"):
         return None
     return state[1]
