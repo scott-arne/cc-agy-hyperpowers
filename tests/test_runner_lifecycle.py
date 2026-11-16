@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -508,6 +509,91 @@ def test_agy_finishing_during_the_request_check_keeps_its_result(
         [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=finish_then_cancel
     )
     assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
+
+
+def _failing_hook(succeed: int) -> Callable[[], bool]:
+    # Answers "no request" `succeed` times, then raises on every later call.
+    calls = 0
+
+    def hook() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls > succeed:
+            msg = "cannot read the request"
+            raise OSError(msg)
+        return False
+
+    return hook
+
+
+@pytest.mark.parametrize("succeed", [0, 1], ids=["before-start", "while-running"])
+def test_failing_cancel_hook_leaves_agy_to_the_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, succeed: int
+) -> None:
+    children: list[subprocess.Popen[bytes]] = []
+    _fake_agy_popen(monkeypatch, children)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome: runner.ProcessOutcome | None = None
+    try:
+        outcome = runner._run_process(
+            ["agy"], tmp_path, run_dir, 0.5, cancel_requested=_failing_hook(succeed)
+        )
+    finally:
+        orphans = [c.pid for c in children if c.poll() is None]
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    assert orphans == []
+    assert outcome is not None
+    assert (outcome.timed_out, outcome.cancelled, outcome.signal_received) == (True, False, None)
+    assert len(children) == 1
+    assert _all_gone([children[0].pid])
+
+
+def test_failing_cancel_hook_lets_agy_finish(
+    fake_agy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow")
+    monkeypatch.setenv("FAKE_AGY_SLEEP", "0.5")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome = runner._run_process(
+        [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=_failing_hook(0)
+    )
+    assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
+    assert (tmp_path / "record.json").exists()
+
+
+def test_signal_during_the_pre_start_check_wins_over_its_request(
+    fake_agy: Path, tmp_path: Path
+) -> None:
+    def signal_then_cancel() -> bool:
+        # The runner's recording handler is installed, so this is recorded
+        # before the request the hook then reports.
+        signal.raise_signal(signal.SIGINT)
+        return True
+
+    seen: list[int] = []
+    previous = signal.signal(signal.SIGINT, lambda signum, _frame: seen.append(signum))
+    try:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        outcome = runner._run_process(
+            [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=signal_then_cancel
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert (outcome.returncode, outcome.signal_received, outcome.cancelled) == (
+        None,
+        signal.SIGINT,
+        False,
+    )
+    assert not outcome.timed_out
+    # Reported in the outcome, so not raised again to the caller's handler.
+    assert seen == []
+    assert not (tmp_path / "record.json").exists()
 
 
 def test_run_agy_uses_a_given_run_dir(fake_agy: Path, tmp_path: Path) -> None:

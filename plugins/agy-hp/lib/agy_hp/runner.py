@@ -260,6 +260,42 @@ def _ignore_signals() -> None:
         signal.signal(sig, signal.SIG_IGN)
 
 
+# Recorded in _run_process's pending list in place of a signal number.
+_CANCEL_MARKER = -1
+
+
+def _settle(pending: list[int]) -> tuple[Optional[int], bool]:
+    """Decide what ended the run from the first recorded entry, then clear the list.
+
+    Signals are ignored first, so a later one cannot change the decision; it
+    is dropped like a second Ctrl-C.
+
+    :param pending: Recorded signals and cancel markers, in arrival order.
+    :returns: ``(signal_received, cancelled)``; ``(None, False)`` when nothing
+        was recorded, which means the watchdog fired.
+    """
+    _ignore_signals()
+    first = pending[0] if pending else None
+    pending.clear()
+    if first == _CANCEL_MARKER:
+        return signal.SIGTERM, True
+    return first, False
+
+
+def _cancel_asked(cancel_requested: Optional[Callable[[], bool]]) -> bool:
+    """Call the cancel hook; a hook that raises counts as no request.
+
+    An exception here would unwind past ``terminate_tree`` and orphan agy,
+    while agy left running is still bounded by the watchdog.
+    """
+    if cancel_requested is None:
+        return False
+    try:
+        return cancel_requested()
+    except Exception:  # noqa: BLE001 - any failure must leave agy under the watchdog
+        return False
+
+
 def _run_process(
     argv: list[str],
     cwd: Path,
@@ -274,7 +310,8 @@ def _run_process(
 
     A cancel request found before agy starts keeps it from starting; one found
     while it runs acts exactly like a SIGTERM recorded at that moment. Once agy
-    has exited, requests are no longer read.
+    has exited, requests are no longer read. A check that raises counts as
+    no request.
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     out_fd = os.open(run_dir / "events.jsonl", flags, 0o600)
@@ -289,14 +326,19 @@ def _run_process(
     # of a signal and the request was appended first is pending[0]. Deciding
     # that after the loop, not at append time, leaves no window in which a
     # handler could run between a check and the append.
-    cancel_marker = -1
     pending: list[int] = []
     start = time.monotonic()
     try:
         for sig in previous:
             signal.signal(sig, lambda signum, _frame: pending.append(signum))
-        if cancel_requested is not None and cancel_requested():
-            return ProcessOutcome(None, False, signal.SIGTERM, 0.0, cancelled=True)
+        if _cancel_asked(cancel_requested):
+            # The loop's rule applies before agy starts too: a signal recorded
+            # while the hook ran came first and is reported instead of the
+            # request. Either way agy never starts, and the signal is not
+            # raised again by the finally below.
+            pending.append(_CANCEL_MARKER)
+            received, cancelled = _settle(pending)
+            return ProcessOutcome(None, False, received, 0.0, cancelled=cancelled)
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -315,22 +357,16 @@ def _run_process(
             if (
                 proc.returncode is None
                 and not pending
-                and cancel_requested is not None
-                and cancel_requested()
+                and _cancel_asked(cancel_requested)
                 # agy may have exited while the request was being read; a job
                 # that finishes first keeps its own result.
                 and proc.poll() is None
             ):
-                pending.append(cancel_marker)
+                pending.append(_CANCEL_MARKER)
         if not pending and proc.returncode is not None:
             return ProcessOutcome(proc.returncode, False, None, time.monotonic() - start)
-        _ignore_signals()
-        # A signal recorded up to this point wins over the timeout; any later
-        # one is ignored like a second Ctrl-C.
-        first = pending[0] if pending else None
-        cancelled = first == cancel_marker
-        received = signal.SIGTERM if cancelled else first
-        pending.clear()
+        # A signal recorded up to this point wins over the timeout.
+        received, cancelled = _settle(pending)
         # A reaped agy is not signalled: its PID and group id may be reused.
         if proc.returncode is None:
             terminate_tree(proc)
@@ -349,7 +385,7 @@ def _run_process(
         # A signal no outcome reported (Popen raised, or agy had already
         # exited) goes to the caller's own handler instead of being lost.
         # Only a real signal is re-raised, never the cancel marker.
-        if pending and pending[0] != cancel_marker:
+        if pending and pending[0] != _CANCEL_MARKER:
             signal.raise_signal(pending[0])
 
 
