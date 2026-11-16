@@ -18,6 +18,7 @@ markers = ["live: needs a real agy binary, network and AGY_HP_LIVE=1 (run script
 target-version = "py39"
 line-length = 100
 src = ["plugins/agy-hp/lib", "tests"]
+# docs/ holds the spec and decision records, whose code blocks ruff must not rewrite.
 extend-exclude = ["docs"]
 
 [tool.ruff.lint]
@@ -40,7 +41,9 @@ keep-runtime-typing = true
 "plugins/agy-hp/lib/agy_hp/cli.py" = ["T201", "FBT001"]
 
 [tool.mypy]
-python_version = "3.9"
+# mypy no longer accepts 3.9. The 3.9 floor rests on ruff `target-version = "py39"`,
+# `requires-python` and the cli.py `sys.version_info` gate.
+python_version = "3.10"
 strict = true
 mypy_path = "plugins/agy-hp/lib:tests"
 files = ["plugins/agy-hp/lib", "tests"]
