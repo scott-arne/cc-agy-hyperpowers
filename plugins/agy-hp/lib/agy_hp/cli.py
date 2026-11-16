@@ -342,6 +342,14 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
     if violating:
         _withhold(result, run.run_dir, violating)
         full_text = None
+    else:
+        try:
+            fsafe.write_new_file(run.run_dir / "result.md", run.text.encode())
+        except (OSError, fsafe.UnsafePathError) as exc:
+            result.status, result.text = "error", None
+            result.reason = f"cannot write result.md: {exc}"
+            _finish_dropped(result)
+            return _emit(result, as_json)
     try:
         runner.write_result_json(run.run_dir, contract.to_json(result))
     except (OSError, fsafe.UnsafePathError) as exc:

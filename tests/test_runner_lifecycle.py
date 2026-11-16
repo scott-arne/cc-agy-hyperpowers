@@ -103,14 +103,14 @@ def test_validation_run_writes_private_files(fake_agy: Path, tmp_path: Path) -> 
     assert result.outcome.returncode == 0
     assert result.text == "fake answer"
     assert result.stream.init_tools == frozenset({"run_command", "search_web"})
-    assert (result.run_dir / "result.md").read_text() == "fake answer"
+    # result.md is the CLI's to write, after its post-run read check.
+    assert not (result.run_dir / "result.md").exists()
     names = (
         "prompt.md",
         "overlay.json",
         "argv.json",
         "schema.json",
         "events.jsonl",
-        "result.md",
         "stderr.txt",
     )
     for name in names:

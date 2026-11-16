@@ -578,12 +578,13 @@ directory on its real path has the device and inode of the workspace root.
 On any violation the run ends `blocked-by-claude` (exit 6) with
 `text: null`, a `reason` naming the first violating path, one `restricted`
 entry `{"category": "read_file", "rule": "post-run: <path>"}` per
-violating path, and `result.md`, `events.jsonl` and `agy.log` removed
-from the run directory because they can carry the content read. The check
-detects; it cannot recall content already sent to the model provider.
-It runs before the run is classified. If the wrapper fails or is
-interrupted once the run directory exists, so the check may not have run,
-those three files are removed too and `resultPath` is null. Event lines
+violating path, `result.md` never written, and `events.jsonl` and
+`agy.log` removed from the run directory because they can carry the
+content read. The check detects; it cannot recall content already sent to
+the model provider. It runs before the run is classified. If the wrapper
+fails or is interrupted once the run directory exists, so the check may
+not have run, `result.md` (if already written), `events.jsonl` and
+`agy.log` are removed too and `resultPath` is null. Event lines
 are split on `\n` only (JSON may carry U+2028, U+2029 and U+0085 raw
 inside strings), and an event line nested too deeply to parse makes the
 run `error` rather than being skipped, since a skipped line could hide a
@@ -720,7 +721,14 @@ denied. Lines that are not JSON objects are ignored. A run with no
 
 `~/.cache/agy-hp/runs/<UTC timestamp>-<8 hex>/` holds `prompt.md`,
 `schema.json` (when `--schema` is given), `overlay.json` (the file agy's
-`--settings` names), `argv.json`, `events.jsonl`, `agy.log`, `result.md` and `result.json`.
+`--settings` names), `argv.json`, `events.jsonl`, `stderr.txt`, `agy.log`,
+`result.md` and `result.json`. The runner and agy produce the files up
+to `agy.log` (agy writes that one itself). `result.md` (the plain final answer) is written by the CLI
+only after the post-run read check and classification, and never when
+the answer is withheld; validation runs from `probes.py` read the answer
+from the event stream and leave no `result.md`. If writing `result.md`
+fails, the run is `error`, the run output is dropped as after any late
+failure, and `agyVersion` and `toolsUsed` are still reported.
 These hold repository content, so:
 
 - umask `077`; directories `0700`, files `0600`, created exclusively

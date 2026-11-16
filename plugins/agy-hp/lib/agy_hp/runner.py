@@ -236,8 +236,8 @@ def run_agy(req: RunRequest) -> RunResult:
     outcome = _run_process(argv, req.workdir, run_dir, req.timeout_s + WATCHDOG_GRACE_S)
     stream = events.parse_stream(_read(run_dir / "events.jsonl"))
     text = stream.result_text or ""
-    # The plain answer sits next to the raw events for anyone reading the run directory.
-    fsafe.write_new_file(run_dir / "result.md", text.encode())
+    # result.md is left to the caller: the CLI writes it only after its
+    # post-run read check, so a withheld answer never reaches the disk.
     return RunResult(
         run_dir=run_dir,
         version=version,

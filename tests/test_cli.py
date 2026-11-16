@@ -839,10 +839,13 @@ def test_read_check_runs_before_classify(
     assert order == ["readcheck", "classify"]
 
 
-@pytest.mark.usefixtures("fake_agy", "project")
+@pytest.mark.usefixtures("fake_agy")
 def test_result_md_write_failure_drops_run_files(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    (project / "note.txt").write_text("x")
+    monkeypatch.setenv("FAKE_AGY_MODE", "tools")
+    monkeypatch.setenv("FAKE_AGY_READ", str(project / "note.txt"))
     real_write = fsafe.write_new_file
 
     def write(path: Path, data: bytes) -> None:
@@ -853,6 +856,33 @@ def test_result_md_write_failure_drops_run_files(
 
     monkeypatch.setattr(fsafe, "write_new_file", write)
     got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
-    assert (got, out["status"], out["resultPath"]) == (5, "error", None)
+    assert (got, out["status"], out["resultPath"], out["text"]) == (5, "error", None, None)
+    assert "result.md" in str(out["reason"])
+    # The failure no longer loses what the finished run already reported.
+    assert out["agyVersion"] == "1.5.8"
+    assert out["toolsUsed"] == ["read_file", "search_web"]
     run_dir = Path(str(out["runDir"]))
     assert not any((run_dir / name).exists() for name in CONTENT_FILES)
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "error"
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_withheld_answer_never_writes_result_md(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / ".env").write_text("secret")
+    settings(project, {"permissions": {"deny": ["Read(.env)"]}})
+    monkeypatch.setenv("FAKE_AGY_MODE", "tools")
+    monkeypatch.setenv("FAKE_AGY_READ", str(project / ".env"))
+    written: list[str] = []
+    real_write = fsafe.write_new_file
+
+    def write(path: Path, data: bytes) -> None:
+        written.append(path.name)
+        real_write(path, data)
+
+    monkeypatch.setattr(fsafe, "write_new_file", write)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"]) == (6, "blocked-by-claude")
+    assert "prompt.md" in written
+    assert "result.md" not in written
