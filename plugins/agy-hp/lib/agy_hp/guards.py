@@ -139,8 +139,9 @@ def read_patterns(rules: Sequence[Rule], *, project_root: Path, home: Path) -> O
     :param rules: Effective Claude rules.
     :param project_root: Project root.
     :param home: Home directory.
-    :returns: Globs, or ``None`` when any Read rule is malformed or uses a
-        brace set (every wrapper read is then refused).
+    :returns: Globs, or ``None`` when any Read rule is malformed, uses a
+        brace set, or resolves against a directory whose name contains a glob
+        character (every wrapper read is then refused).
     """
     patterns: list[str] = []
     for rule in rules:
@@ -155,6 +156,12 @@ def read_patterns(rules: Sequence[Rule], *, project_root: Path, home: Path) -> O
         if spec is None:
             patterns.append(translate.ANY_PATH)
             continue
+        # The embedded directory would match as a pattern, so the glob could
+        # miss the very file it names; refuse every wrapper read instead.
+        if translate.embeds_glob_chars(
+            spec, settings_dir=rule.source.parent, project_root=project_root, home=home
+        ):
+            return None
         glob = translate.read_glob(
             spec, settings_dir=rule.source.parent, project_root=project_root, home=home
         )
@@ -201,7 +208,11 @@ def open_checked(
         or is larger than the limit.
     """
     if patterns is None:
-        msg = "a Claude Read rule is malformed, so the wrapper reads no files"
+        msg = (
+            "a Claude Read rule is malformed or uses braces, or resolves against a "
+            "directory whose name contains a glob character (*, ? or [), "
+            "so the wrapper reads no files"
+        )
         raise Blocked(msg)
     # Resolve once: the same resolved path is checked, stat'ed and opened, so
     # a symlink retargeted after the check cannot substitute an unchecked file.

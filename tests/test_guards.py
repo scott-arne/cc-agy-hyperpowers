@@ -247,3 +247,27 @@ def test_wrapper_read_blocks_decomposed_name_when_folding(
     pats = _patterns(tmp_path, "Read(**/café.txt)")
     with pytest.raises(guards.Blocked):
         guards.open_checked(str(proj / "café.txt"), pats)
+
+
+@pytest.mark.parametrize("name", ["a[b]", "a*b", "a?b"])
+def test_relative_rule_under_a_glob_named_root_refuses_wrapper_reads(
+    tmp_path: Path, name: str
+) -> None:
+    root = tmp_path / name
+    src = root / ".claude" / "settings.json"
+    for text in ("Read(secrets/a)", "Read(./b)", "Read(/c)"):
+        rules = [Rule(text, "deny", src)]
+        assert guards.read_patterns(rules, project_root=root, home=tmp_path) is None
+
+
+def test_glob_named_root_leaves_absolute_and_any_depth_rules_usable(tmp_path: Path) -> None:
+    root = tmp_path / "a[b]"
+    src = root / ".claude" / "settings.json"
+    rules = [Rule(t, "deny", src) for t in ("Read(.env)", "Read(//etc/x)")]
+    assert guards.read_patterns(rules, project_root=root, home=tmp_path) is not None
+
+
+def test_refused_wrapper_read_message_names_glob_characters() -> None:
+    with pytest.raises(guards.Blocked) as info:
+        guards.open_checked("/x", None)
+    assert "glob character" in info.value.reason

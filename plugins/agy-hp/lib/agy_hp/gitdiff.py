@@ -264,7 +264,11 @@ def build_review_diff(
     :raises DiffError: Not a repository, bad base, empty diff, or git failure.
     """
     if patterns is None:
-        msg = "a Claude Read rule is malformed, so review diffs are refused"
+        msg = (
+            "a Claude Read rule is malformed or uses braces, or resolves against a "
+            "directory whose name contains a glob character (*, ? or [), "
+            "so review diffs are refused"
+        )
         raise guards.Blocked(msg)
     # Paths from --name-only are relative to the top level, so everything
     # below runs from there.

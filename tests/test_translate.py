@@ -217,3 +217,12 @@ def test_glob_characters_in_the_root_leave_other_rules_alone(tmp_path: Path) -> 
     assert out.deny == ("read_file(/etc/x)", "read_file(/home/u/k)")
     assert out.expand == ("/**/.env",)
     assert out.restricted == ()
+
+
+def test_glob_characters_in_home_fail_closed_for_home_rules(tmp_path: Path) -> None:
+    home = tmp_path / "h[o]me"
+    src = tmp_path / "proj" / ".claude" / "settings.json"
+    rules = [Rule(r, "deny", src) for r in ("Read(~/k)", "Read(~)")]
+    out = translate.translate(rules, project_root=tmp_path / "proj", home=home)
+    assert out.deny == ("read_file(/)",)
+    assert out.restricted == tuple(("read_file", r.text) for r in rules)

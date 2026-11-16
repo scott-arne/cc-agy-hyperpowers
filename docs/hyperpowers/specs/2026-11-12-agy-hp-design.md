@@ -492,12 +492,12 @@ glob characters (`*`, `?`, `[`).
 
 | Resolved `Read` glob | Result |
 |---|---|
-| no glob characters | `read_file(<absolute path>)` |
+| no glob characters | `read_file(<absolute path>)`; a literal path naming the workspace root or an ancestor of it denies the whole workspace, so the result lists the rule in `restricted` |
 | any-depth pattern | expansion glob (expanded inside the workspace at launch) |
 | rooted, static prefix equal to or inside the workspace root | expansion glob |
 | rooted, static prefix outside the workspace (including an ancestor of it) | `read_file(<static prefix>)`; when that prefix is an ancestor of the workspace root it denies the whole workspace, and the result lists the rule in `restricted` |
 | contains `{` (brace sets are not supported) | fail closed: `read_file(/)`, listed in `restricted` |
-| project-relative or settings-relative, and the project root, launch directory or settings directory contains `*`, `?` or `[` | fail closed: `read_file(/)`, listed in `restricted` (the embedded directory name would otherwise act as glob syntax) |
+| project-relative or settings-relative, and the project root, launch directory or settings directory (the home directory for `~/x`) contains `*`, `?` or `[` | fail closed: `read_file(/)`, listed in `restricted` (the embedded directory name would otherwise act as glob syntax). Wrapper-side reads (`--input`, `--schema`, review diffs) are refused too, with "a Claude Read rule is malformed or uses braces, or resolves against a directory whose name contains a glob character (*, ? or [), so the wrapper reads no files" |
 | `Read` (bare) | `read_file(/)` |
 
 | Claude rule | agy deny |

@@ -993,3 +993,38 @@ def test_withheld_answer_never_writes_result_md(
     assert (got, out["status"]) == (6, "blocked-by-claude")
     assert "prompt.md" in written
     assert "result.md" not in written
+
+
+@pytest.fixture
+def glob_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    proj = tmp_path / "a[b]"
+    proj.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj))
+    return proj
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_input_under_a_glob_named_root_fails_closed(glob_project: Path, tmp_path: Path) -> None:
+    (glob_project / "secrets").mkdir()
+    (glob_project / "secrets" / "a").write_text("SECRET-BODY")
+    settings(glob_project, {"permissions": {"deny": ["Read(secrets/a)"]}})
+    code, out = run_json(
+        "ask", "--format", "json", "--input", str(glob_project / "secrets" / "a"), "--", "hi"
+    )
+    assert code != 0
+    assert out["status"] != "ok"
+    assert "SECRET-BODY" not in json.dumps(out)
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_review_diff_under_a_glob_named_root_fails_closed(
+    glob_project: Path, tmp_path: Path
+) -> None:
+    _init_repo(glob_project)
+    settings(glob_project, {"permissions": {"deny": ["Read(./a.txt)"]}})
+    (glob_project / "a.txt").write_text("SECRET-BODY\n")
+    code, out = run_json("review", "--format", "json")
+    assert out["status"] != "ok"
+    assert code != 0
+    assert not (tmp_path / "record.json").exists()

@@ -65,9 +65,7 @@ def resolve_read_specifier(spec: str, *, settings_dir: Path, project_root: Path,
     :returns: The absolute glob, normalized.
     """
     if spec.startswith("//"):
-        # Stripping every leading slash keeps "///x" from normalizing to "//x",
-        # which agy's textual match would not equate with "/x".
-        path = "/" + spec.lstrip("/")
+        path = spec
     elif spec == "~" or spec.startswith("~/"):
         path = str(home) + spec[1:]
     elif spec.startswith("/"):
@@ -77,7 +75,8 @@ def resolve_read_specifier(spec: str, *, settings_dir: Path, project_root: Path,
     else:
         path = f"{project_root}/{spec}"
     resolved = posixpath.normpath(path)
-    # normpath keeps exactly two leading slashes (POSIX), so collapse them.
+    # normpath keeps exactly two leading slashes (POSIX) and agy's textual match
+    # would not equate "//x" with "/x", so collapse them for every branch.
     return "/" + resolved.lstrip("/")
 
 
@@ -141,14 +140,31 @@ def _within(path: str, base: str) -> bool:
     return base in ("/", path) or path.startswith(base + "/")
 
 
-def _embeds_glob_chars(spec: str, rule: Rule, project_root: Path) -> bool:
-    # Whether the resolved glob would embed a directory name containing glob
-    # characters, which would make that part of the path match as a pattern
-    # instead of as itself (fail open for the rule).
-    if spec.startswith(("//", "~")) or is_any_depth(spec):
-        return False
-    base = rule.source.parent if spec.startswith("/") else project_root
-    return any(c in str(base) for c in GLOB_CHARS)
+def embeds_glob_chars(
+    spec: str, *, settings_dir: Path, project_root: Path, home: Path
+) -> Optional[str]:
+    """Find a glob character in the directory a Read specifier resolves against.
+
+    Such a rule would match its own base directory as a pattern instead of
+    as itself, so it fails open unless the caller refuses it.
+
+    :param spec: The specifier.
+    :param settings_dir: Directory of the settings file the rule came from.
+    :param project_root: Project root.
+    :param home: Home directory.
+    :returns: The offending base directory, or ``None`` when the specifier
+        is absolute, any-depth or resolves against a directory without glob
+        characters.
+    """
+    if spec.startswith("//") or is_any_depth(spec):
+        return None
+    if spec == "~" or spec.startswith("~/"):
+        base = home
+    elif spec.startswith("/"):
+        base = settings_dir
+    else:
+        base = project_root
+    return str(base) if any(c in str(base) for c in GLOB_CHARS) else None
 
 
 def _classify_read(
@@ -158,7 +174,9 @@ def _classify_read(
     # (a prefix deny that also denies the whole workspace) or "fail" closed.
     if spec is None:
         return "deny", READ_ALL
-    if _embeds_glob_chars(spec, rule, project_root):
+    if embeds_glob_chars(
+        spec, settings_dir=rule.source.parent, project_root=project_root, home=home
+    ):
         return "fail", rule.text
     glob = read_glob(spec, settings_dir=rule.source.parent, project_root=project_root, home=home)
     if glob is None or glob == ANY_PATH:

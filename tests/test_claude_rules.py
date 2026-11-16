@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from agy_hp import claude_rules, translate
+from agy_hp import claude_rules, guards, translate
 from agy_hp.claude_rules import Rule
 
 if TYPE_CHECKING:
@@ -182,3 +182,13 @@ def test_only_json_files_in_the_drop_in_directory_are_read(
     d = _write(managed / "managed-settings.d" / "10.json", {"permissions": {"ask": ["WebFetch"]}})
     _write(managed / "managed-settings.d" / "20.txt", "ignored")
     assert _load(layout) == [Rule("WebFetch", "ask", d)]
+
+
+def test_glob_characters_in_the_launch_dir_refuse_wrapper_reads(
+    layout: tuple[Path, Path, Path],
+) -> None:
+    root, home, managed = layout
+    launch = root / "pk[g]"
+    _write(home / ".claude" / "settings.json", {"permissions": {"deny": ["Read(a/b)"]}})
+    rules = claude_rules.load_rules(root, home=home, managed_root=managed, launch_dir=launch)
+    assert guards.read_patterns(rules, project_root=root, home=home) is None
