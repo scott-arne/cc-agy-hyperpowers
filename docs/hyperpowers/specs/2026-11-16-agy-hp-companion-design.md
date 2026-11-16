@@ -1,5 +1,7 @@
 # agy-hp companion: detached jobs, review context and a review schema
 
+**Outcome:** implemented 2026-11-16 (2026-11-16-agy-hp-companion.md); 12 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 Make agy-hp usable as a review companion by any caller: a skill, a script,
@@ -95,6 +97,22 @@ safety, and the post-run read check.
   caller; rejected: one end-to-end deadline threaded through version
   detection, git and post-run work, which would change every phase's v1
   bounds when `--background` already gives callers a hard bound.
+- **A fixed environment for `ps`.** Chosen: every `ps` call runs with
+  `LC_ALL=C` and `TZ=UTC0`, so the launcher, the worker and later job
+  subcommands read the same `pidStart` string for one process. Rejected:
+  the caller's environment, where two processes with different locale or
+  time zone settings print different start times for the same process
+  and a live job reads as lost.
+- **A failed `ps` means running.** Chosen: only a `ps` exit of 1 with
+  empty output means the process is gone; any other failure (another exit
+  code, a signal death, or an OSError) leaves the job reading as running.
+  Rejected: treating every failed query as an absent process, which marks
+  a live job lost when `ps` itself fails.
+- **A malformed job id has its own reason.** Chosen: a job id that does
+  not match `<UTC timestamp>-<8 hex>` is rejected as `usage-error` with the
+  reason `not a job id: <id>` before any path is built from it. Rejected:
+  reporting it as `no such job: <id>`, which hides that the id could never
+  name a job.
 
 ## Detached jobs
 
@@ -234,7 +252,9 @@ is not an integer), `pidStart` (a non-empty string) and `createdAt` (a
 string). A job whose directory is missing, or whose `job.json` is missing,
 unreadable, rejected by the file checks or invalid, is not a job: every
 job subcommand reports it as `usage-error` with the reason `no such job:
-<id>` or `invalid job record: <id>`, and nothing is signalled.
+<id>` or `invalid job record: <id>`, and nothing is signalled. An id that
+does not match the job id pattern is reported the same way with the reason
+`not a job id: <id>`.
 
 `job-result.json` is valid when it is a JSON object holding every v1
 contract key, with `status` one of the v1 statuses and `exitCode` the
