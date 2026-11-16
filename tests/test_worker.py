@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import signal
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from agy_hp import cli, jobs, runner
+from agy_hp import cli, contract, jobs, runner
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
 
@@ -193,11 +198,24 @@ def test_worker_rejects_bad_job_dirs(tmp_path: Path, where: str) -> None:
     else:
         (run_dir / jobs.RESULT_FILE).write_text("{}")
     proc, go_w, ready_r = _worker(run_dir)
-    assert proc.wait(timeout=30) == 2
+    stdout, _stderr = proc.communicate(timeout=30)
+    assert proc.returncode == 2
     assert os.read(ready_r, 16) == b""
     os.close(go_w)
     os.close(ready_r)
     assert not (run_dir / jobs.LOCK_FILE).exists()
+    _assert_usage_error(stdout)
+
+
+def _assert_usage_error(stdout: str) -> None:
+    # The worker prints a claim failure (to job-stderr.txt in a real launch)
+    # as the full contract object.
+    lines = stdout.splitlines()
+    assert len(lines) == 1, lines
+    out = json.loads(lines[0])
+    assert set(out) == contract.CONTRACT_KEYS
+    assert (out["status"], out["exitCode"], out["runDir"]) == ("usage-error", 2, None)
+    assert out["reason"]
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
@@ -211,3 +229,86 @@ def test_job_flags_go_together(tmp_path: Path) -> None:
     out = json.loads(proc.stdout)
     assert (proc.returncode, out["status"]) == (2, "usage-error")
     assert not (tmp_path / "record.json").exists()
+
+
+@pytest.fixture
+def pipes() -> Iterator[list[int]]:
+    # go_r, go_w, ready_r, ready_w, then any descriptor a test opens itself.
+    fds = [*os.pipe(), *os.pipe()]
+    yield fds
+    for fd in fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _fds_text(kind: str, pipes: list[int], tmp_path: Path) -> str:
+    go_r, go_w, ready_r, ready_w = pipes[:4]
+    if kind == "closed":
+        closed_r, closed_w = os.pipe()
+        os.close(closed_r)
+        os.close(closed_w)
+        return f"{closed_r},{ready_w}"
+    if kind == "not-a-pipe":
+        pipes.append(os.open(tmp_path / "plain", os.O_RDWR | os.O_CREAT, 0o600))
+        return f"{go_r},{pipes[-1]}"
+    return {
+        "malformed": f"{go_r};{ready_w}",
+        "one-fd": str(go_r),
+        "same": f"{go_r},{go_r}",
+        "go-not-readable": f"{go_w},{ready_w}",
+        "ready-not-writable": f"{go_r},{ready_r}",
+    }[kind]
+
+
+FD_REJECTIONS = [
+    "malformed",
+    "one-fd",
+    "closed",
+    "not-a-pipe",
+    "same",
+    "go-not-readable",
+    "ready-not-writable",
+]
+
+
+@pytest.mark.parametrize("kind", FD_REJECTIONS)
+def test_bad_job_fds_are_rejected_before_the_claim(
+    pipes: list[int], tmp_path: Path, kind: str
+) -> None:
+    run_dir = runner.create_run_dir()
+    with pytest.raises(jobs.ClaimError, match="--job-fds"):
+        jobs.claim(str(run_dir), _fds_text(kind, pipes, tmp_path))
+    assert not (run_dir / jobs.LOCK_FILE).exists()
+
+
+@pytest.mark.parametrize("kind", ["same", "go-not-readable", "ready-not-writable"])
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_worker_prints_a_usage_error_for_misdirected_fds(
+    pipes: list[int], tmp_path: Path, kind: str
+) -> None:
+    run_dir = runner.create_run_dir()
+    fds = _fds_text(kind, pipes, tmp_path)
+    proc = subprocess.run(
+        [str(SHIM), "ask", "--format", "json", "--job", str(run_dir), "--job-fds", fds, "--", "hi"],
+        pass_fds=pipes,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 2
+    _assert_usage_error(proc.stdout)
+    assert not (run_dir / jobs.LOCK_FILE).exists()
+    assert not (tmp_path / "record.json").exists()
+
+
+def test_failed_go_read_is_a_claim_error(pipes: list[int], monkeypatch: pytest.MonkeyPatch) -> None:
+    go_r, _go_w, _ready_r, ready_w = pipes[:4]
+
+    def failing_read(_fd: int, _limit: int = 16) -> bytes:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(jobs, "_read_line", failing_read)
+    run_dir = runner.create_run_dir()
+    with pytest.raises(jobs.ClaimError, match="Input/output error"):
+        jobs.claim(str(run_dir), f"{go_r},{ready_w}")

@@ -8,6 +8,7 @@ stop by creating ``job.cancel`` (spec "Detached jobs").
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -284,6 +285,8 @@ def jobs_object(
 
 
 _FDS_RE = re.compile(r"([0-9]+),([0-9]+)")
+_READABLE = (os.O_RDONLY, os.O_RDWR)
+_WRITABLE = (os.O_WRONLY, os.O_RDWR)
 
 
 class ClaimError(Exception):
@@ -296,14 +299,24 @@ def _parse_fds(text: str) -> tuple[int, int]:
         msg = f"--job-fds must be two descriptors, GO,READY: {text}"
         raise ClaimError(msg)
     fds = int(match.group(1)), int(match.group(2))
-    for fd in fds:
+    if fds[0] == fds[1]:
+        msg = f"--job-fds names one descriptor for both GO and READY: {text}"
+        raise ClaimError(msg)
+    # Checked here, before job.lock exists, so a misdirected descriptor leaves
+    # the directory claimable by the launcher's real worker.
+    for fd, wanted, role in ((fds[0], _READABLE, "GO"), (fds[1], _WRITABLE, "READY")):
         try:
             mode = os.fstat(fd).st_mode
+            access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
         except OSError as exc:
             msg = f"--job-fds names a closed descriptor: {fd}"
             raise ClaimError(msg) from exc
         if not stat.S_ISFIFO(mode):
             msg = f"--job-fds descriptor {fd} is not a pipe"
+            raise ClaimError(msg)
+        if access not in wanted:
+            direction = "readable" if wanted is _READABLE else "writable"
+            msg = f"--job-fds {role} descriptor {fd} is not {direction}"
             raise ClaimError(msg)
     return fds
 
@@ -360,6 +373,9 @@ def claim(job_dir_text: str, fds_text: str) -> Path:
         os.close(ready_fd)
     try:
         line = _read_line(go_fd)
+    except OSError as exc:
+        msg = f"cannot read go: {exc}"
+        raise ClaimError(msg) from exc
     finally:
         os.close(go_fd)
     if line != b"go\n":
