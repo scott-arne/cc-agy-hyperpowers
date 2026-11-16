@@ -284,21 +284,37 @@ def _withhold(result: contract.Result, run_dir: Path, violating: list[str]) -> N
     # The status overrides whatever the run itself ended in, because the
     # content has already reached the model provider. The unlinked files are
     # the ones that can carry that content.
+    reason = f"agy read a path that policy forbids: {violating[0]}"
     result.status = "blocked-by-claude"
-    result.reason = f"agy read a path that policy forbids: {violating[0]}"
     result.text = None
     result.result_path = None
     result.restricted = [
         *result.restricted,
         *({"category": "read_file", "rule": f"post-run: {p}"} for p in violating),
     ]
-    _unlink_run_files(run_dir)
+    try:
+        _unlink_run_files(run_dir)
+    except OSError as exc:
+        # A leftover file must not turn the withheld answer into a generic
+        # error; the reason tells the caller something may remain.
+        reason += f"; run files could not all be removed: {exc}"
+    result.reason = reason
 
 
 def _unlink_run_files(run_dir: Path) -> None:
-    for name in ("result.md", "events.jsonl", "agy.log"):
-        with contextlib.suppress(FileNotFoundError):
+    # stderr.txt is included because agy's stderr cannot be checked offline
+    # and may echo tool output. Every file is tried even after one fails, so
+    # a single stubborn file does not spare the rest.
+    failure: Optional[OSError] = None
+    for name in ("result.md", "events.jsonl", "agy.log", "stderr.txt"):
+        try:
             (run_dir / name).unlink()
+        except FileNotFoundError:  # noqa: PERF203 - four unlinks; each must be tried
+            pass
+        except OSError as exc:
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 def _drop_run_output(result: contract.Result) -> None:

@@ -349,7 +349,7 @@ def test_post_run_read_check_withholds_the_answer(
     assert restricted[-1] == {"category": "read_file", "rule": f"post-run: {asked}"}
     run_dir = Path(str(out["runDir"]))
     assert json.loads((run_dir / "result.json").read_text())["status"] == "blocked-by-claude"
-    for name in ("result.md", "events.jsonl", "agy.log"):
+    for name in CONTENT_FILES:
         assert not (run_dir / name).exists()
 
 
@@ -544,7 +544,7 @@ def test_sigint_after_run_withholds_run_files(
 ) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir(mode=0o700)
-    for name in ("result.md", "events.jsonl", "agy.log"):
+    for name in CONTENT_FILES:
         (run_dir / name).write_text("secret")
     stream = events.parse_stream("\n".join((ev_init(), ev_result("answer\n"))))
     done = runner.RunResult(
@@ -788,7 +788,7 @@ def test_subdirectory_claude_settings_are_loaded(
     assert recorded(tmp_path)["cwd"] == str(root)
 
 
-CONTENT_FILES = ("result.md", "events.jsonl", "agy.log")
+CONTENT_FILES = ("result.md", "events.jsonl", "agy.log", "stderr.txt")
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
@@ -891,6 +891,34 @@ def test_result_md_write_failure_drops_run_files(
     run_dir = Path(str(out["runDir"]))
     assert not any((run_dir / name).exists() for name in CONTENT_FILES)
     assert json.loads((run_dir / "result.json").read_text())["status"] == "error"
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_withhold_unlink_failure_stays_blocked(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / ".env").write_text("secret")
+    settings(project, {"permissions": {"deny": ["Read(.env)"]}})
+    monkeypatch.setenv("FAKE_AGY_MODE", "tools")
+    monkeypatch.setenv("FAKE_AGY_READ", str(project / ".env"))
+    real_unlink = Path.unlink
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:  # noqa: FBT002
+        if self.name == "events.jsonl":
+            msg = "operation not permitted"
+            raise PermissionError(msg)
+        real_unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    got, out = _main_json(capsys, "ask", "--format", "json", "--", "hi")
+    assert (got, out["status"], out["text"]) == (6, "blocked-by-claude", None), out
+    reason = str(out["reason"])
+    assert reason.startswith("agy read a path that policy forbids: ")
+    assert "; run files could not all be removed: operation not permitted" in reason
+    run_dir = Path(str(out["runDir"]))
+    # One failed unlink must not spare the files after it.
+    assert [n for n in CONTENT_FILES if (run_dir / n).exists()] == ["events.jsonl"]
+    assert json.loads((run_dir / "result.json").read_text())["reason"] == reason
 
 
 @pytest.mark.usefixtures("fake_agy")

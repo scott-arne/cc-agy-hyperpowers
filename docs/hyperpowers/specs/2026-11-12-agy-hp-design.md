@@ -164,9 +164,11 @@ timeout, and has no way to select the agy binary.
   in the subdirectory Claude was started from.
 - **Drop run output when the post-run check may not have run.** Chosen:
   after a late failure, an interrupt or a withheld answer, the wrapper
-  unlinks `result.md`, `events.jsonl` and `agy.log` and sets `resultPath`
-  to null. Rejected: keeping those files, which can hold content a deny
-  rule covers.
+  unlinks `result.md`, `events.jsonl`, `agy.log` and `stderr.txt` and sets
+  `resultPath` to null. Rejected: keeping those files, which can hold
+  content a deny rule covers; `stderr.txt` cannot be checked offline and
+  may echo tool output, and `reason` already carries its first line for an
+  `error` run.
 
 ## Measured agy behaviour (agy 1.5.7, 1.5.8 and 1.5.9, spikes of 2026-11-12, 2026-11-13 and 2026-11-14)
 
@@ -578,13 +580,16 @@ directory on its real path has the device and inode of the workspace root.
 On any violation the run ends `blocked-by-claude` (exit 6) with
 `text: null`, a `reason` naming the first violating path, one `restricted`
 entry `{"category": "read_file", "rule": "post-run: <path>"}` per
-violating path, `result.md` never written, and `events.jsonl` and
-`agy.log` removed from the run directory because they can carry the
-content read. The check detects; it cannot recall content already sent to
-the model provider. It runs before the run is classified. If the wrapper
-fails or is interrupted once the run directory exists, so the check may
-not have run, `result.md` (if already written), `events.jsonl` and
-`agy.log` are removed too and `resultPath` is null. `result.json` is
+violating path, `result.md` never written, and `events.jsonl`, `agy.log`
+and `stderr.txt` removed from the run directory because they can carry
+the content read. If one of those files cannot be removed, the run stays
+`blocked-by-claude`, every other file is still removed, and `reason` ends
+with `; run files could not all be removed: <error>`. The check detects;
+it cannot recall content already sent to the model provider. It runs
+before the run is classified. If the wrapper fails or is interrupted once
+the run directory exists, so the check may not have run, `result.md` (if
+already written), `events.jsonl`, `agy.log` and `stderr.txt` are removed
+too and `resultPath` is null. `result.json` is
 still written on these paths (a refusal by the launch self-check, an
 unparseable event stream, a failed `result.md` write, an interrupt or an
 internal error), so the run directory records the outcome the JSON line
@@ -727,12 +732,13 @@ denied. Lines that are not JSON objects are ignored. A run with no
 `schema.json` (when `--schema` is given), `overlay.json` (the file agy's
 `--settings` names), `argv.json`, `events.jsonl`, `stderr.txt`, `agy.log`,
 `result.md` and `result.json`. The runner and agy produce the files up
-to `agy.log` (agy writes that one itself). `result.md` (the plain final answer) is written by the CLI
-only after the post-run read check and classification, and never when
-the answer is withheld; validation runs from `probes.py` read the answer
-from the event stream and leave no `result.md`. If writing `result.md`
-fails, the run is `error`, the run output is dropped as after any late
-failure, and `agyVersion` and `toolsUsed` are still reported.
+to `agy.log` (agy writes that one itself). `result.md` (the plain final
+answer) is written by the CLI only after the post-run read check and
+classification, and never when the answer is withheld; validation runs
+from `probes.py` read the answer from the event stream and leave no
+`result.md`. If writing `result.md` fails, the run is `error`, the run
+output is dropped as after any late failure, and `agyVersion` and
+`toolsUsed` are still reported.
 These hold repository content, so:
 
 - umask `077`; directories `0700`, files `0600`, created exclusively
@@ -768,8 +774,8 @@ denied, agy's own helper processes are the only descendants.
 
 After SIGINT or SIGTERM the run ends with status `interrupted` and exit
 code 130 or 143 respectively; `result.json` is written, `text` and
-`resultPath` are null, `result.md`, `events.jsonl` and `agy.log` are
-removed, and `--format json` output is still emitted.
+`resultPath` are null, `result.md`, `events.jsonl`, `agy.log` and
+`stderr.txt` are removed, and `--format json` output is still emitted.
 
 ### Output
 
