@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 import pytest
 
-from agy_hp import events, fsafe, locate, runner
+from agy_hp import events, fsafe, locate, review_schema, runner
 from conftest import AUTO_DENY_MESSAGE, DENY_MESSAGE, ev_init, ev_result, ev_step
 
 if TYPE_CHECKING:
@@ -304,3 +304,28 @@ def test_deeply_nested_schema_output_is_error(tmp_path: Path) -> None:
     lines = (ev_init(), ev_result('{"a": ' + "[" * depth + "]" * depth + "}"))
     c = runner.classify(_result(tmp_path, lines=lines), schema=True, timeout_s=600)
     assert (c.status, c.text) == ("error", None)
+
+
+def test_answer_check_reason_wins(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_result(json.dumps({"verdict": "approve"})))
+    c = runner.classify(
+        _result(tmp_path, lines=lines),
+        schema=True,
+        timeout_s=600,
+        answer_check=review_schema.reason,
+    )
+    assert (c.status, c.reason) == (
+        "error",
+        "answer does not match the review schema: missing key 'findings' at $",
+    )
+
+
+def test_answer_check_sees_unparseable_text(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_result("not json"))
+    c = runner.classify(
+        _result(tmp_path, lines=lines),
+        schema=True,
+        timeout_s=600,
+        answer_check=review_schema.reason,
+    )
+    assert c.reason == "answer does not match the review schema: not an object at $"

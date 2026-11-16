@@ -130,7 +130,7 @@ if record:
 mode = os.environ.get("FAKE_AGY_MODE", "ok")
 pidfile = os.environ.get("FAKE_AGY_PIDFILE")
 if mode in ("ok", "denied", "autodeny", "toolerror", "tools", "noise", "noresult",
-            "json", "badjson", "deep"):
+            "json", "badjson", "deep", "custom"):
     tools = os.environ.get("FAKE_AGY_TOOLS", "run_command,search_web").split(",")
     emit("init", {{"cwd": os.getcwd(), "tools": tools, "permission_mode": "request-review"}})
 if mode == "ok":
@@ -165,6 +165,8 @@ elif mode == "json":
     result(json.dumps({{"answer": "ok", "count": 2}}))
 elif mode == "badjson":
     result("not json")
+elif mode == "custom":
+    result(os.environ["FAKE_AGY_RESPONSE"])
 elif mode == "deep":
     # Written by hand: json.dumps itself would recurse too deeply.
     depth = 10000000

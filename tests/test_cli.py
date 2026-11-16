@@ -8,11 +8,22 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional, cast
+from typing import Any, Optional, cast
 
 import pytest
 
-from agy_hp import cli, events, expand, fsafe, globmatch, guards, locate, readcheck, runner
+from agy_hp import (
+    cli,
+    events,
+    expand,
+    fsafe,
+    globmatch,
+    guards,
+    locate,
+    readcheck,
+    review_schema,
+    runner,
+)
 from conftest import DENY_MESSAGE, ev_init, ev_result, ev_step
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
@@ -1127,3 +1138,64 @@ def test_review_prompt_cap_counts_inputs(project: Path, tmp_path: Path) -> None:
     assert "closer --base" in reason
     assert "fewer or smaller --input files" in reason
     assert not (tmp_path / "record.json").exists()
+
+
+GOOD_REVIEW: dict[str, Any] = {
+    "verdict": "needs-attention",
+    "findings": [
+        {
+            "severity": "high",
+            "title": "t",
+            "file": "a.py",
+            "line": 3,
+            "issue": "i",
+            "recommendation": "r",
+        },
+        {"severity": "low", "title": "t2", "issue": "i2", "recommendation": "r2"},
+    ],
+    "summary": "s",
+}
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_builtin_review_schema_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "custom")
+    monkeypatch.setenv("FAKE_AGY_RESPONSE", json.dumps(GOOD_REVIEW))
+    code, out = run_json(
+        "ask", "--sealed", "--format", "json", "--schema", "builtin:review", "--", "hi"
+    )
+    assert (code, out["status"]) == (0, "ok")
+    run_dir = Path(str(out["runDir"]))
+    assert json.loads((run_dir / "schema.json").read_text()) == review_schema.SCHEMA
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    assert argv[argv.index("--json-schema") + 1] == str(run_dir / "schema.json")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_builtin_review_schema_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = {**GOOD_REVIEW, "findings": [{**GOOD_REVIEW["findings"][0], "line": 0}]}
+    monkeypatch.setenv("FAKE_AGY_MODE", "custom")
+    monkeypatch.setenv("FAKE_AGY_RESPONSE", json.dumps(bad))
+    code, out = run_json(
+        "ask", "--sealed", "--format", "json", "--schema", "builtin:review", "--", "hi"
+    )
+    assert (code, out["status"]) == (5, "error")
+    assert out["reason"] == (
+        "answer does not match the review schema: less than 1 at $.findings[0].line"
+    )
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_builtin_name_with_dot_slash_is_a_path(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "builtin:review").write_text('{"type": "object"}')
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("FAKE_AGY_MODE", "json")
+    code, out = run_json(
+        "ask", "--sealed", "--format", "json", "--schema", "./builtin:review", "--", "hi"
+    )
+    assert (code, out["status"]) == (0, "ok")
+    snapshot = Path(str(out["runDir"])) / "schema.json"
+    assert json.loads(snapshot.read_text()) == {"type": "object"}

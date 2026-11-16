@@ -24,6 +24,7 @@ from agy_hp import (
     overlay,
     probes,
     readcheck,
+    review_schema,
     runner,
     translate,
 )
@@ -263,7 +264,9 @@ def _execute(
     else:
         prompt, excluded = _review_prompt(args, root, patterns)
         restricted += [{"category": "diff", "rule": p} for p in excluded]
-    if args.schema:
+    if args.schema == review_schema.NAME:
+        schema = review_schema.schema_bytes()
+    elif args.schema:
         schema = _read_bounded(args.schema, patterns, runner.PROMPT_CAP_BYTES)
     translated = translate.translate(rules, project_root=root, home=home)
     expanded: tuple[str, ...] = ()
@@ -384,7 +387,10 @@ def _run_command(args: argparse.Namespace, as_json: bool, result: contract.Resul
         denied=guard.denied,
         patterns=guard.patterns,
     )
-    classified = runner.classify(run, schema=schema is not None, timeout_s=args.timeout)
+    check = review_schema.reason if args.schema == review_schema.NAME else None
+    classified = runner.classify(
+        run, schema=schema is not None, timeout_s=args.timeout, answer_check=check
+    )
     result.status = classified.status
     result.reason = classified.reason
     result.denials = classified.denials

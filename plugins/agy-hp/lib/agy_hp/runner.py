@@ -446,8 +446,12 @@ def timeout_error(timeout_s: int) -> Optional[str]:
     return None
 
 
-def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
-    result: RunResult, *, schema: bool, timeout_s: int
+def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads clearest
+    result: RunResult,
+    *,
+    schema: bool,
+    timeout_s: int,
+    answer_check: Optional[Callable[[object], Optional[str]]] = None,
 ) -> Classified:
     """Map a finished run onto a contract status.
 
@@ -459,6 +463,9 @@ def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
     :param result: The run result.
     :param schema: Whether ``--schema`` was given.
     :param timeout_s: The run's ``--print-timeout`` in seconds.
+    :param answer_check: With ``schema``, called with the parsed answer (``None``
+        when it is not JSON); a returned reason makes the run ``error``. Without
+        it, the v1 rule applies: the answer must parse as a JSON object.
     :returns: The classification.
     """
     outcome = result.outcome
@@ -492,7 +499,11 @@ def classify(  # noqa: C901, PLR0911 - one flat decision ladder reads clearest
             parsed: object = json.loads(text)
         except (ValueError, RecursionError):
             parsed = None
-        if not isinstance(parsed, dict):
+        if answer_check is not None:
+            problem = answer_check(parsed)
+            if problem is not None:
+                return Classified("error", problem, None, [], None, used)
+        elif not isinstance(parsed, dict):
             reason = "agy's output is not a JSON object (schema-invalid)"
             return Classified("error", reason, None, [], None, used)
     denials = [{"tool": d.tool, "target": d.target} for d in events.denials(result.stream)]
