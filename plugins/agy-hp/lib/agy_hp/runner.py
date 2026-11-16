@@ -271,10 +271,14 @@ def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -
     out_fd = os.open(run_dir / "events.jsonl", flags, 0o600)
     err_fd = os.open(run_dir / "stderr.txt", flags, 0o600)
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    # Until `proc` is bound a raised interrupt would orphan the child, so
+    # signals are only recorded while Popen runs. Blocking them instead
+    # (pthread_sigmask) would hand the blocked mask to agy.
+    pending: list[int] = []
     start = time.monotonic()
     try:
         for sig in previous:
-            signal.signal(sig, _raise_interrupted)
+            signal.signal(sig, lambda signum, _frame: pending.append(signum))
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -284,6 +288,10 @@ def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -
             start_new_session=True,
         )
         try:
+            for sig in previous:
+                signal.signal(sig, _raise_interrupted)
+            if pending:
+                _raise_interrupted(pending[0], None)
             returncode = proc.wait(timeout=watchdog_s)
         except subprocess.TimeoutExpired:
             _ignore_signals()

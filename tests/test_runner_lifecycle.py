@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -217,3 +218,43 @@ def test_group_eperm_with_live_leader_raises(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(runner, "_killpg", _refuse_group)
     with pytest.raises(PermissionError):
         runner._signal_group(4242, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("when", ["before-start", "after-start"])
+def test_signal_while_popen_runs_terminates_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    # A signal can land while Popen is still in Python code, before `proc`
+    # is bound in _run_process; the child must not be left running.
+    real_popen = subprocess.Popen
+    children: list[subprocess.Popen[bytes]] = []
+
+    def popen_with_signal(argv: list[str], **kw: object) -> subprocess.Popen[bytes]:
+        if argv != ["agy"]:  # terminate_tree's own `ps` calls
+            return real_popen(argv, **kw)  # type: ignore[call-overload, no-any-return]
+        if when == "before-start":
+            os.kill(os.getpid(), signal.SIGINT)
+        children.append(real_popen(["sleep", "30"], **kw))  # type: ignore[call-overload]
+        if when == "after-start":
+            os.kill(os.getpid(), signal.SIGINT)
+        return children[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", popen_with_signal)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome: runner.ProcessOutcome | None = None
+    try:
+        outcome = runner._run_process(["agy"], tmp_path, run_dir, 60.0)
+    except runner._Interrupted:
+        pass  # the escaped interrupt is the bug; the orphan check reports it
+    finally:
+        orphans = [c.pid for c in children if c.poll() is None]
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    assert orphans == []
+    assert outcome is not None
+    assert outcome.signal_received == signal.SIGINT
+    assert len(children) == 1
+    assert _all_gone([children[0].pid])
