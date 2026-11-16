@@ -350,6 +350,15 @@ def _run_process(
             signal.raise_signal(pending[0])
 
 
+def _ps_env() -> dict[str, str]:
+    """Return an environment that makes ``ps`` print ``lstart`` identically everywhere.
+
+    A start time is stored by one process and compared by another, possibly under
+    a different locale or timezone, which would otherwise read as a lost job.
+    """
+    return {**os.environ, "LC_ALL": "C", "TZ": "UTC0"}
+
+
 def _normalize(lstart: str) -> str:
     return " ".join(lstart.split())
 
@@ -362,9 +371,10 @@ def _proc_state(
     v1 call sites pass no timeout and keep their behaviour, treating any
     nonzero exit as gone; job code bounds the query and sets ``strict``.
 
-    :param strict: Raise :class:`OSError` when ``ps`` exits nonzero with
-        output on stderr. ``ps`` reports an absent pid with a nonzero exit and
-        an empty stderr, so stderr output marks a failed query instead.
+    :param strict: Raise :class:`OSError` when ``ps`` is killed by a signal or
+        exits nonzero with output on stderr. ``ps`` reports an absent pid with
+        a nonzero exit and an empty stderr, so stderr output marks a failed
+        query instead.
     """
     proc = subprocess.run(
         ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
@@ -372,8 +382,10 @@ def _proc_state(
         text=True,
         check=False,
         timeout=timeout_s,
+        env=_ps_env(),
     )
-    if strict and proc.returncode != 0 and proc.stderr.strip():
+    # A signal-killed ps (negative returncode) is a failed query, not an absent pid.
+    if strict and (proc.returncode < 0 or (proc.returncode != 0 and proc.stderr.strip())):
         message = f"ps failed: {proc.stderr.strip()}"
         raise OSError(message)
     line = proc.stdout.strip()
@@ -408,6 +420,7 @@ def _snapshot_tree(root: int) -> dict[int, str]:
         capture_output=True,
         text=True,
         check=False,
+        env=_ps_env(),
     )
     children: dict[int, list[int]] = {}
     started: dict[int, str] = {}

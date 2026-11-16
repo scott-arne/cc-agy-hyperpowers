@@ -318,6 +318,29 @@ def test_process_start_separates_failure_from_absence(
         runner.process_start(os.getpid(), 5.0)
 
 
+def test_process_start_survives_a_signalled_ps(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _lost()
+    _fake_ps(tmp_path, monkeypatch, "kill -9 $$")
+    with pytest.raises(OSError, match="ps failed"):
+        runner.process_start(os.getpid(), 5.0)
+    code, out = _main(capsys, "status", run_dir.name)
+    assert (code, _entries(out)[0]["state"]) == (0, "running")
+
+
+def test_start_time_is_independent_of_locale_and_timezone(
+    sleeper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("LC_ALL", "C")
+    first = _start(sleeper.pid)
+    monkeypatch.setenv("TZ", "America/New_York")
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    assert _start(sleeper.pid) == first
+    assert runner._snapshot_tree(sleeper.pid)[sleeper.pid] == first
+
+
 def test_process_start_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = tmp_path / "bin" / "ps"
     fake.parent.mkdir()
