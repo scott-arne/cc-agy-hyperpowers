@@ -337,3 +337,149 @@ def test_read_private_file_size_limit(tmp_path: Path) -> None:
     assert fsafe.read_private_file(path, max_bytes=10) == b"x" * 10
     with pytest.raises(fsafe.UnsafePathError):
         fsafe.read_private_file(path, max_bytes=9)
+
+
+def test_cancel_creates_a_request_and_signals_nothing(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "CANCEL_WAIT_S", 0.5)
+    running = _running(sleeper)
+    code, out = _main(capsys, "cancel", running.name)
+    assert (code, out["status"]) == (7, "running")
+    assert set(out) == contract.CONTRACT_KEYS
+    assert (running / jobs.CANCEL_FILE).exists()
+    # The sleeper keeps the default SIGTERM action, so any signal would end it.
+    assert sleeper.poll() is None
+
+
+def test_cancel_twice_reuses_the_request(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "CANCEL_WAIT_S", 0.5)
+    running = _running(sleeper)
+    assert _main(capsys, "cancel", running.name)[0] == 7
+    assert _main(capsys, "cancel", running.name)[0] == 7
+
+
+def test_cancel_prints_the_result_the_worker_publishes(
+    sleeper: subprocess.Popen[bytes], capsys: pytest.CaptureFixture[str]
+) -> None:
+    running = _running(sleeper)
+
+    def worker() -> None:
+        deadline = time.monotonic() + 10
+        while not (running / jobs.CANCEL_FILE).exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        _store(running, "interrupted", 15)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    code, out = _main(capsys, "cancel", running.name)
+    thread.join(timeout=10)
+    assert (code, out["status"]) == (143, "interrupted")
+
+
+def test_cancel_on_finished_jobs_creates_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    done = _lost()
+    stored = _store(done)
+    assert _main(capsys, "cancel", done.name) == (0, stored)
+    lost = _lost()
+    code, out = _main(capsys, "cancel", lost.name)
+    assert (code, out["reason"]) == (5, jobs.LOST_REASON)
+    assert not (done / jobs.CANCEL_FILE).exists()
+    assert not (lost / jobs.CANCEL_FILE).exists()
+
+
+@pytest.mark.parametrize("change", [{"schema": 2}, {"pid": True}, {"extra": 1}])
+def test_cancel_refuses_invalid_records(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, object],
+) -> None:
+    run_dir = runner.create_run_dir()
+    record = {**_valid_record(run_dir, sleeper.pid, _start(sleeper.pid)), **change}
+    fsafe.write_new_file(run_dir / jobs.JOB_FILE, json.dumps(record).encode())
+    code, out = _main(capsys, "cancel", run_dir.name)
+    assert (code, out["reason"]) == (2, f"invalid job record: {run_dir.name}")
+    assert set(out) == contract.CONTRACT_KEYS
+    assert not (run_dir / jobs.CANCEL_FILE).exists()
+    assert sleeper.poll() is None
+
+
+def test_interrupt_before_commit_leaves_the_job(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    running = _running(sleeper)
+    real = jobs.job_state
+
+    def interrupting(record: jobs.JobRecord, ps_timeout_s: float = 5.0) -> jobs.JobState:
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)  # The handler raises during this sleep.
+        return real(record, ps_timeout_s)
+
+    monkeypatch.setattr(jobs, "job_state", interrupting)
+    code, out = _main(capsys, "cancel", running.name)
+    assert (code, out["status"], out["reason"]) == (
+        130,
+        "interrupted",
+        "the wrapper received signal 2",
+    )
+    assert not (running / jobs.CANCEL_FILE).exists()
+
+
+def test_interrupt_after_commit_names_the_request(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    running = _running(sleeper)
+
+    def interrupting(_records: list[jobs.JobRecord], _budget: float) -> list[jobs.JobState]:
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)
+        msg = "not reached"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(jobs, "wait_all", interrupting)
+    code, out = _main(capsys, "cancel", running.name)
+    assert (code, out["status"]) == (130, "interrupted")
+    assert out["reason"] == (
+        f"cancel was requested for job {running.name}; it may still be terminating"
+    )
+    assert out["runDir"] == str(running)
+    assert (running / jobs.CANCEL_FILE).exists()
+
+
+def test_interrupt_before_printing_names_the_request(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "CANCEL_WAIT_S", 0.5)
+    running = _running(sleeper)
+    real = cli._print_job_result
+
+    def interrupting(state: jobs.JobState) -> int:
+        # After wait_all returned, before the final line is printed.
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+        return real(state)
+
+    monkeypatch.setattr(cli, "_print_job_result", interrupting)
+    code, out = _main(capsys, "cancel", running.name)
+    assert (code, out["status"]) == (143, "interrupted")
+    assert out["reason"] == (
+        f"cancel was requested for job {running.name}; it may still be terminating"
+    )
+
+
+def test_any_entry_named_job_cancel_counts(tmp_path: Path) -> None:
+    assert not jobs.cancel_requested(tmp_path)
+    (tmp_path / jobs.CANCEL_FILE).symlink_to(tmp_path / "missing")
+    assert jobs.cancel_requested(tmp_path)

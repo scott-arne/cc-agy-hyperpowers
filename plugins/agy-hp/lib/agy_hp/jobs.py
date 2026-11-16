@@ -2,7 +2,8 @@
 
 A job is its run directory. The launcher writes ``job.json`` once the worker
 is ready, and the worker writes ``job-result.json`` when it finishes; that
-file's presence is what makes a job done (spec "Detached jobs").
+file's presence is what makes a job done, and ``cancel`` asks the worker to
+stop by creating ``job.cancel`` (spec "Detached jobs").
 """
 
 from __future__ import annotations
@@ -232,6 +233,31 @@ def wait_all(records: list[JobRecord], budget_s: float) -> list[JobState]:
         if all(s.state != "running" for s in states) or remaining <= 0:
             return states
         time.sleep(min(POLL_S, remaining))
+
+
+def request_cancel(record: JobRecord) -> None:
+    """Create ``job.cancel``; an existing entry means it was already requested.
+
+    Nothing here signals a process: the worker, which owns agy, acts on the
+    file (spec decision "Cancel by request file").
+
+    :param record: The job.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(record.run_dir / CANCEL_FILE, flags, 0o600)
+    except FileExistsError:
+        return
+    os.close(fd)
+
+
+def cancel_requested(run_dir: Path) -> bool:
+    """Report whether a cancel was requested; any entry by that name counts.
+
+    :param run_dir: The job's run directory.
+    :returns: ``True`` when ``job.cancel`` exists, even as a dangling symlink.
+    """
+    return os.path.lexists(run_dir / CANCEL_FILE)
 
 
 def list_entry(record: JobRecord, state: JobState) -> dict[str, object]:

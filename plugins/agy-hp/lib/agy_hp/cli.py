@@ -46,7 +46,9 @@ TIMEOUT_HELP = (
 )
 
 _LIST_COMMANDS = ("status", "wait")
-_JOB_COMMANDS = ("status", "wait", "result")
+_JOB_COMMANDS = ("status", "wait", "result", "cancel")
+CANCEL_WAIT_S = 15.0
+_SIGNALS = {signal.SIGINT, signal.SIGTERM}
 _ALWAYS_JSON = ("preflight", "validate", "status", "wait", "result", "cancel")
 
 
@@ -526,6 +528,35 @@ def _print_job_result(state: jobs.JobState) -> int:
     return code if isinstance(code, int) else contract.STATUS_EXIT["error"]
 
 
+def _cancel(record: jobs.JobRecord) -> int:
+    state = jobs.job_state(record)
+    if state.state != "running":
+        return _print_job_result(state)
+    committed = False
+    try:
+        # Signals are held while the request is created, so an interrupt is
+        # reported against what really happened: no request yet, or one.
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+        try:
+            jobs.request_cancel(record)
+            committed = True
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)
+        state = jobs.wait_all([record], CANCEL_WAIT_S)[0]
+        # Printing stays inside the try: until _print_final ignores signals,
+        # an interrupt must still get the commit-point reason.
+        return _print_job_result(state)
+    except _Signalled as sig:
+        if not committed:
+            raise
+        _ignore_signals()
+        reason = f"cancel was requested for job {record.job_id}; it may still be terminating"
+        out = contract.Result(
+            "interrupted", reason=reason, run_dir=str(record.run_dir), signal_received=sig.signum
+        )
+        return _emit(out, True)
+
+
 def _job_command(args: argparse.Namespace) -> int:
     ids: list[str] = args.jobs if args.command in _LIST_COMMANDS else [args.job]
     if args.command == "wait" and not 1 <= args.timeout <= runner.MAX_TIMEOUT_S:
@@ -541,7 +572,9 @@ def _job_command(args: argparse.Namespace) -> int:
     if args.command == "wait":
         states = jobs.wait_all(records, args.timeout)
         return _print_jobs(records, states, f"jobs still running after {args.timeout} s")
-    return _print_job_result(jobs.job_state(records[0]))
+    if args.command == "result":
+        return _print_job_result(jobs.job_state(records[0]))
+    return _cancel(records[0])
 
 
 def main(argv: Sequence[str]) -> int:
