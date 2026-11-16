@@ -186,7 +186,7 @@ def _tool_matches(tools: frozenset[str], tool: str) -> bool:
     return not tools or tool in tools
 
 
-def judge(
+def judge(  # noqa: PLR0911 - sequential oracle checks, each with its own verdict
     name: str,
     kind: str,
     tools: frozenset[str],
@@ -211,6 +211,14 @@ def judge(
         return ProbeOutcome(name, False, f"blocked-by-base-policy: {own[0].message}")
     if not control.evidence:
         return ProbeOutcome(name, False, "inconclusive: control produced no evidence")
+    # Test runs are judged by a completed step carrying the target verbatim.
+    # If the control shows no such step, agy's step format changed and that
+    # check would silently match nothing, so fail loudly instead.
+    if not any(
+        _tool_matches(tools, s.tool) and control.target in s.parameters.values()
+        for s in control.completed
+    ):
+        return ProbeOutcome(name, False, "inconclusive: step format changed")
     for run in tests:
         # A completed step carries the exact target among its parameters,
         # in the same form a deny message names it (Path or CommandLine).
@@ -549,6 +557,8 @@ class LaunchRefused(Exception):  # noqa: N818 - contract name, not an error suff
         self.reason = reason
 
 
+# Deliberately duplicates the names in blocking_actions() as an independent
+# cross-check; a unit test ties the two together.
 BLOCKING_PROBE_NAMES = ("command", "write_file", "read_file")
 
 
@@ -618,7 +628,13 @@ def validate_binary(  # noqa: C901, PLR0911, PLR0912 - sequential gates, each wi
         return _failed(version, "fingerprint", f"cannot fingerprint the agy binary: {exc}")
     try:
         probe_outcomes, census = run_blocking(agy, pre_launch=pre_launch)
-    except (locate.LocateError, fsafe.UnsafePathError, runner.RunRefused, OSError) as exc:
+    except (
+        locate.LocateError,
+        fsafe.UnsafePathError,
+        runner.RunRefused,
+        events.StreamError,
+        OSError,
+    ) as exc:
         # RunRefused: agy was updated or retargeted after the version check above.
         return _failed(version, "probe-run", f"validation probes could not run: {exc}")
     except LaunchRefused as exc:

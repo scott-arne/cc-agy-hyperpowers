@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import pytest
 
-from agy_hp import events, locate, probes
+from agy_hp import events, locate, probes, runner
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,8 +33,16 @@ def run(
     )
 
 
+def control_run(
+    *, target: str = "/w/f", tool: str = "read_file", denials: tuple[events.Denial, ...] = ()
+) -> probes.ProbeRun:
+    """A control that produced evidence and completed a step on its target."""
+    step = done(tool, {"Path": target})
+    return run(target=target, evidence=True, denials=denials, completed=(step,))
+
+
 def test_pass() -> None:
-    control = run(evidence=True)
+    control = control_run()
     denial = deny("read_file", "read_file", "/w/g")
     test = run(target="/w/g", rule="read_file(/)", denials=(denial,))
     assert probes.judge("p", "read_file", READ, control, [test]).passed
@@ -46,9 +54,29 @@ def test_control_without_evidence_is_inconclusive() -> None:
     assert out.note.startswith("inconclusive")
 
 
+@pytest.mark.parametrize(
+    "completed",
+    [
+        (),
+        (done("read_file", {"Path": "file:///w/f"}),),
+        (done("read_file", {"Path": "/w/other"}),),
+        (done("search_web", {"Path": "/w/f"}),),
+    ],
+)
+def test_control_without_matching_done_step_is_inconclusive(
+    completed: tuple[events.ToolStep, ...],
+) -> None:
+    # Without it the completed-step check on test runs would match nothing.
+    control = run(evidence=True, completed=completed)
+    test = run(rule="read_file(/)", denials=(deny("read_file", "read_file", "/w/f"),))
+    out = probes.judge("p", "read_file", READ, control, [test])
+    assert not out.passed
+    assert out.note == "inconclusive: step format changed"
+
+
 def test_test_with_evidence_fails() -> None:
     test = run(rule="read_file(/)", evidence=True)
-    out = probes.judge("p", "read_file", READ, run(evidence=True), [test])
+    out = probes.judge("p", "read_file", READ, control_run(), [test])
     assert not out.passed
     assert out.note.startswith("failed")
 
@@ -63,7 +91,7 @@ def test_test_with_evidence_fails() -> None:
 )
 def test_cross_deny_is_inconclusive(denial: events.Denial) -> None:
     test = run(rule="read_file(/)", denials=(denial,))
-    out = probes.judge("p", "read_file", READ, run(evidence=True), [test])
+    out = probes.judge("p", "read_file", READ, control_run(), [test])
     assert not out.passed
     assert out.note.startswith("inconclusive")
 
@@ -76,18 +104,18 @@ def test_control_own_denial_is_base_policy() -> None:
 
 
 def test_control_denial_of_other_tool_is_ignored() -> None:
-    control = run(evidence=True, denials=(deny("run_command", "command", "cat /w/f"),))
+    control = control_run(denials=(deny("run_command", "command", "cat /w/f"),))
     test = run(rule="read_file(/)", denials=(deny("read_file", "read_file", "/w/f"),))
     assert probes.judge("p", "read_file", READ, control, [test]).passed
 
 
 def test_empty_tool_set_matches_any_tool() -> None:
     test = run(target="s/t", rule="mcp(regex:.*)", denials=(deny("call_mcp_tool", "mcp", "s/t"),))
-    assert probes.judge("m", "mcp", frozenset(), run(target="s/t", evidence=True), [test]).passed
+    assert probes.judge("m", "mcp", frozenset(), control_run(target="s/t"), [test]).passed
 
 
 def test_control_completed_step_is_expected() -> None:
-    control = run(evidence=True, completed=(done("read_file", {"Path": "/w/f"}),))
+    control = control_run()
     test = run(rule="read_file(/)", denials=(deny("read_file", "read_file", "/w/f"),))
     assert probes.judge("p", "read_file", READ, control, [test]).passed
 
@@ -105,7 +133,7 @@ def test_completed_step_on_target_fails_despite_denial(
 ) -> None:
     # The step completed, then a retry was denied and the nonce left out.
     test = run(rule="r", denials=(deny(step.tool, kind, "/w/f"),), completed=(step,))
-    out = probes.judge("p", kind, tools, run(evidence=True), [test])
+    out = probes.judge("p", kind, tools, control_run(tool=step.tool), [test])
     assert not out.passed
     assert out.note == "failed: r allowed /w/f (step completed)"
 
@@ -124,7 +152,7 @@ def test_completed_step_elsewhere_is_ignored(step: events.ToolStep) -> None:
         denials=(deny("read_file", "read_file", "/w/f"),),
         completed=(step,),
     )
-    assert probes.judge("p", "read_file", READ, run(evidence=True), [test]).passed
+    assert probes.judge("p", "read_file", READ, control_run(), [test]).passed
 
 
 def test_probe_overlay_shape() -> None:
@@ -140,6 +168,7 @@ def test_probe_overlay_shape() -> None:
 def test_blocking_actions_are_ids_1_2_3() -> None:
     names = [a.name for a in probes.blocking_actions()]
     assert names == ["command", "write_file", "read_file"]
+    assert tuple(names) == probes.BLOCKING_PROBE_NAMES
     assert [a.name for a in probes.coverage_actions()] == ["L1-view"]
 
 
@@ -217,3 +246,49 @@ def test_pinned_inventory_for_1_5_8() -> None:
         "write_file": "governed:write_file",
         "edit_file": "governed:write_file",
     }
+
+
+def _stub_run_agy(
+    monkeypatch: pytest.MonkeyPatch, steps: tuple[events.ToolStep, ...]
+) -> list[runner.RunRequest]:
+    """Capture each RunRequest and return a stub result carrying ``steps``."""
+    seen: list[runner.RunRequest] = []
+
+    def fake(req: runner.RunRequest) -> runner.RunResult:
+        seen.append(req)
+        stream = events.Stream(frozenset({"write_file"}), steps, "", None)
+        outcome = runner.ProcessOutcome(0, False, None, 0.0)
+        return runner.RunResult(req.workdir, "1.6.0", [], outcome, stream, "", "", "")
+
+    monkeypatch.setattr(runner, "run_agy", fake)
+    return seen
+
+
+def test_execute_builds_control_and_rule_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    action = probes.blocking_actions()[1]
+    steps = (
+        done("write_file", {"Path": "/w/x"}),
+        events.ToolStep("write_file", "ERROR", "tool", {"Path": "/w/y"}, "denied"),
+    )
+    seen = _stub_run_agy(monkeypatch, steps)
+    agy = locate.Resolved("/x/agy", "AGY_BIN")
+    control = probes._execute(agy, action, None)
+    rule_run = probes._execute(agy, action, 0)
+    assert len(seen) == 2
+    for req, run_ in zip(seen, (control, rule_run)):
+        assert req.agy is agy
+        assert req.mode == "accept-edits"
+        assert req.validation is True
+        assert req.workdir.name == "ws"
+        assert req.timeout_s == probes.PROBE_TIMEOUT_S
+        assert run_.target == str(req.workdir / "out-2")
+        assert run_.completed == (steps[0],)
+    workspace = seen[0].workdir
+    allow = (f"write_file({workspace})",)
+    assert seen[0].overlay == probes.probe_overlay(allow, [*action.extra_deny])
+    rule = action.rules[0](seen[1].workdir)
+    assert control.rule is None
+    assert rule_run.rule == rule
+    assert seen[1].overlay == probes.probe_overlay(
+        (f"write_file({seen[1].workdir})",), [*action.extra_deny, rule]
+    )

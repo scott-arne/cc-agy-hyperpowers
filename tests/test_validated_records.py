@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 
 import pytest
 
-from agy_hp import fsafe, locate, probes, runner
+from agy_hp import events, fsafe, locate, probes, runner
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -331,3 +331,21 @@ def test_validate_binary_record_failure_fails_cleanly(monkeypatch: pytest.Monkey
     out = probes.validate_binary()
     assert out["status"] == "failed"
     assert out["probes"][-1]["name"] == "record"  # type: ignore[index]
+
+
+def test_validate_binary_stream_error_in_probe_fails_in_validate_shape(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    _pin(monkeypatch)
+
+    def boom(_agy: locate.Resolved, **_kw: object) -> None:
+        msg = "too deep"
+        raise events.StreamError(msg)
+
+    monkeypatch.setattr(probes, "run_blocking", boom)
+    out = probes.validate_binary()
+    assert out["status"] == "failed"
+    assert out["agyVersion"] == "1.6.0"
+    assert out["probes"][0]["name"] == "probe-run"  # type: ignore[index]
+    assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.6.0"))

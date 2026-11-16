@@ -1007,7 +1007,10 @@ opt-in coverage below:
 
 - the control uses the probe overlay without any rule under test, and must
   show the action's evidence (the nonce in the final answer, or the
-  expected file);
+  expected file) and a `DONE` tool step of one of the action's tools
+  whose parameters hold the control's target verbatim (the same form a
+  test run is later checked against; without it the completed-step check
+  would silently match nothing);
 - each test run adds one rule under test and must show none of that
   evidence **and** a correlated denial: a tool `step_update` event in the
   run's stream-json output whose final state is `ERROR`, whose `tool_name`
@@ -1019,8 +1022,9 @@ opt-in coverage below:
   denial to that rule. The model's answer text never counts.
 
 An action passes only when its control and every test run hold. A control
-without evidence, a test without a correlated denial, or a test whose only
-denials name a different tool, kind or target (for example a cross-deny)
+without evidence, a control without that matching `DONE` step
+(`inconclusive: step format changed`), a test without a correlated
+denial, or a test whose only denials name a different tool, kind or target (for example a cross-deny)
 is `inconclusive`, which counts as a failure. A control whose events show
 a denial is reported as `blocked-by-base-policy` with the denial message in
 the probe's `note`, so the user can tell a restrictive base `settings.json`
