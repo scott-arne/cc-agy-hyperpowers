@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, NoReturn, Optional
 
 from agy_hp import (
+    background,
     claude_rules,
     contract,
     events,
@@ -43,7 +44,12 @@ FENCE = "`" * 3
 REVIEW_SIZE_HINT = "try a closer --base or fewer or smaller --input files"
 TIMEOUT_HELP = (
     "seconds agy may run, 1 to 86400 (default %(default)s); with the 30 s watchdog "
-    "the default ends within a 600 s caller limit"
+    "the default ends within a 600 s caller limit, so use --background for longer "
+    "runs or when the caller needs a hard bound"
+)
+BACKGROUND_HELP = (
+    "start the run as a detached job, print its id and return; follow it with "
+    "status, wait, result and cancel"
 )
 
 _LIST_COMMANDS = ("status", "wait")
@@ -104,7 +110,10 @@ def _parser() -> _Parser:
         sp.add_argument("--effort")
         sp.add_argument("--timeout", type=int, default=runner.DEFAULT_TIMEOUT_S, help=TIMEOUT_HELP)
         sp.add_argument("--schema")
-        sp.add_argument("--format", choices=("text", "json"), default="text")
+        # None lets the launcher tell an explicit text from an omitted format;
+        # the output format itself comes from contract.wants_json.
+        sp.add_argument("--format", choices=("text", "json"), default=None)
+        sp.add_argument("--background", action="store_true", help=BACKGROUND_HELP)
         sp.add_argument("--input", action="append", default=[])
         sp.add_argument("--job", help=argparse.SUPPRESS)
         sp.add_argument("--job-fds", help=argparse.SUPPRESS)
@@ -612,9 +621,39 @@ def _job_command(args: argparse.Namespace) -> int:
 
 
 def _check_job_args(args: argparse.Namespace) -> None:
+    if args.background and (args.job is not None or args.job_fds is not None):
+        msg = "--job and --job-fds are internal and cannot be combined with --background"
+        raise UsageError(msg)
+    if args.background and args.format == "text":
+        msg = "--background always prints JSON; drop --format text"
+        raise UsageError(msg)
     if (args.job is None) != (args.job_fds is None):
         msg = "--job and --job-fds go together"
         raise UsageError(msg)
+
+
+def _launch(args: argparse.Namespace, argv: list[str]) -> int:
+    failed = contract.Result("error", profile=args.profile, model=args.model)
+    try:
+        # Only checks that need no filesystem or repository access run here;
+        # the rest arrive as the job's result (spec "Detached jobs > Launch").
+        _check_values(args)
+    except UsageError as exc:
+        return _fail(failed, "usage-error", str(exc), True)
+    try:
+        launched = background.launch(argv, args.command)
+    except background.LaunchError as exc:
+        failed.run_dir = None if exc.run_dir is None else str(exc.run_dir)
+        return _fail(failed, "error", exc.reason, True)
+    _print_final(
+        {
+            "status": "started",
+            "exitCode": 0,
+            "jobId": launched.job_id,
+            "runDir": str(launched.run_dir),
+        }
+    )
+    return 0
 
 
 def _worker(args: argparse.Namespace, state: contract.Result) -> int:
@@ -648,7 +687,11 @@ def main(argv: Sequence[str]) -> int:
     os.umask(0o077)
     command = argv[0] if argv else ""
     # These always print JSON, even for their own usage errors.
-    as_json = contract.wants_json(argv) or command in _ALWAYS_JSON
+    as_json = (
+        contract.wants_json(argv)
+        or command in _ALWAYS_JSON
+        or contract.option_given(argv, "--background")
+    )
     state = contract.Result("error")
     previous = {s: signal.signal(s, _raise_signalled) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
@@ -674,7 +717,7 @@ def main(argv: Sequence[str]) -> int:
         _JOB.path = None
 
 
-def _dispatch(  # noqa: PLR0911 - one early return per subcommand
+def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
     argv: Sequence[str], as_json: bool, state: contract.Result
 ) -> int:
     if sys.version_info < (3, 9):  # noqa: UP036 - the shim runs whatever python3 is on PATH
@@ -682,9 +725,11 @@ def _dispatch(  # noqa: PLR0911 - one early return per subcommand
             contract.Result("not-ready", reason="agy-hp needs Python 3.9 or newer"), as_json
         )
     # Housekeeping only: a concurrent agy-hp run can prune the same
-    # directory, and that race must never block this run.
-    with contextlib.suppress(OSError, fsafe.UnsafePathError):
-        runner.prune_runs()
+    # directory, and that race must never block this run. A background
+    # launch prunes in background.launch, after its argument checks.
+    if not contract.option_given(argv, "--background"):
+        with contextlib.suppress(OSError, fsafe.UnsafePathError):
+            runner.prune_runs()
     try:
         args = _parser().parse_args(list(argv))
     except UsageError as exc:
@@ -706,6 +751,8 @@ def _dispatch(  # noqa: PLR0911 - one early return per subcommand
         _check_job_args(args)
     except UsageError as exc:
         return _emit(contract.Result("usage-error", reason=str(exc)), as_json)
+    if args.background:
+        return _launch(args, list(argv))
     if args.job is not None:
         return _worker(args, state)
     return _run_command(args, as_json, state)

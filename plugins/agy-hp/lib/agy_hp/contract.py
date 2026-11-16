@@ -118,3 +118,18 @@ def wants_json(argv: Sequence[str]) -> bool:
         if arg == "--format" and i + 1 < len(argv) and argv[i + 1] == "json":
             return True
     return False
+
+
+def option_given(argv: Sequence[str], option: str) -> bool:
+    """Report whether ``option`` appears as a whole argument before any ``--``.
+
+    :param argv: Arguments after the program name.
+    :param option: The option, for example ``--background``.
+    :returns: ``True`` when it is present.
+    """
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg == option:
+            return True
+    return False
