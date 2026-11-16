@@ -751,7 +751,7 @@ removed, and `--format json` output is still emitted.
   | `denials` | array of `{"tool": string, "target": string}` | empty when none detected |
   | `toolsUsed` | array of string | sorted tool names whose steps completed; empty when none or when the failure precedes the run |
   | `restricted` | array of `{"category": string, "rule": string}` | categories denied by fail-closed translation, diff paths excluded under category `diff`, and post-run read check violations (`post-run: <path>` under `read_file`) |
-  | `runDir`, `resultPath` | string or null | null when the failure precedes run-directory creation |
+  | `runDir`, `resultPath` | string or null | both null when the failure precedes run-directory creation; `resultPath` is also null after a post-run read-check violation, an interrupt, or a failure once the run directory exists |
   | `text` | string or null | final answer when it is 8 KiB or smaller, otherwise null |
 
   Human-readable diagnostics go to stderr only.
