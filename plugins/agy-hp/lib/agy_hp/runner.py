@@ -81,6 +81,10 @@ class RunRequest:
     validation: bool = False
     pre_launch: Optional[Callable[[list[str]], None]] = None
     on_run_dir: Optional[Callable[[Path], None]] = None
+    # Set by a job's worker: the run directory the launcher created, and the
+    # check for a cancel request (spec "Detached jobs").
+    run_dir: Optional[Path] = None
+    cancel_requested: Optional[Callable[[], bool]] = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,8 @@ class ProcessOutcome:
     timed_out: bool
     signal_received: Optional[int]
     elapsed_s: float
+    # True when the termination came from a cancel request, not a signal.
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,7 +221,7 @@ def run_agy(req: RunRequest) -> RunResult:
     # interruption is never reported without the run directory it belongs to.
     held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
     try:
-        run_dir = create_run_dir()
+        run_dir = req.run_dir if req.run_dir is not None else create_run_dir()
         if req.on_run_dir is not None:
             req.on_run_dir(run_dir)
     finally:
@@ -228,7 +234,9 @@ def run_agy(req: RunRequest) -> RunResult:
         fsafe.write_new_file(run_dir / "schema.json", req.schema)
     if req.pre_launch is not None:
         req.pre_launch(argv)
-    outcome = _run_process(argv, req.workdir, run_dir, req.timeout_s + WATCHDOG_GRACE_S)
+    outcome = _run_process(
+        argv, req.workdir, run_dir, req.timeout_s + WATCHDOG_GRACE_S, req.cancel_requested
+    )
     stream = events.parse_stream(_read(run_dir / "events.jsonl"))
     text = stream.result_text or ""
     # result.md is left to the caller: the CLI writes it only after its
@@ -252,11 +260,21 @@ def _ignore_signals() -> None:
         signal.signal(sig, signal.SIG_IGN)
 
 
-def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -> ProcessOutcome:
+def _run_process(
+    argv: list[str],
+    cwd: Path,
+    run_dir: Path,
+    watchdog_s: float,
+    cancel_requested: Optional[Callable[[], bool]] = None,
+) -> ProcessOutcome:
     """Start agy in its own session and wait, terminating it on timeout or signal.
 
     stdout (stream-json events) and stderr go straight to files so a
     surviving descendant can never block the wrapper on a pipe.
+
+    A cancel request found before agy starts keeps it from starting; one found
+    while it runs acts exactly like a SIGTERM recorded at that moment. Once agy
+    has exited, requests are no longer read.
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     out_fd = os.open(run_dir / "events.jsonl", flags, 0o600)
@@ -268,10 +286,13 @@ def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -
     # Ctrl-C. The wait is sliced so a recorded signal is acted on promptly.
     # Blocking signals instead (pthread_sigmask) would hand the mask to agy.
     pending: list[int] = []
+    cancelled = False
     start = time.monotonic()
     try:
         for sig in previous:
             signal.signal(sig, lambda signum, _frame: pending.append(signum))
+        if cancel_requested is not None and cancel_requested():
+            return ProcessOutcome(None, False, signal.SIGTERM, 0.0, cancelled=True)
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -287,17 +308,33 @@ def _run_process(argv: list[str], cwd: Path, run_dir: Path, watchdog_s: float) -
                 break
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=min(WAIT_SLICE_S, remaining))
+            if (
+                proc.returncode is None
+                and not pending
+                and cancel_requested is not None
+                and cancel_requested()
+            ):
+                cancelled = True
+                pending.append(signal.SIGTERM)
         if not pending and proc.returncode is not None:
             return ProcessOutcome(proc.returncode, False, None, time.monotonic() - start)
         _ignore_signals()
         # A signal recorded up to this point wins over the timeout; any later
         # one is ignored like a second Ctrl-C.
+        # A cancel is only recorded while nothing is pending, so when
+        # ``cancelled`` is set its SIGTERM is pending[0].
         received = pending[0] if pending else None
         pending.clear()
         # A reaped agy is not signalled: its PID and group id may be reused.
         if proc.returncode is None:
             terminate_tree(proc)
-        return ProcessOutcome(proc.returncode, received is None, received, time.monotonic() - start)
+        return ProcessOutcome(
+            proc.returncode,
+            received is None,
+            received,
+            time.monotonic() - start,
+            cancelled=cancelled,
+        )
     finally:
         os.close(out_fd)
         os.close(err_fd)
@@ -503,7 +540,10 @@ def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads c
     outcome = result.outcome
     used = events.tools_used(result.stream)
     if outcome.signal_received is not None:
-        reason = f"the wrapper received signal {outcome.signal_received}; agy was terminated"
+        if outcome.cancelled:
+            reason = "the job was cancelled"
+        else:
+            reason = f"the wrapper received signal {outcome.signal_received}; agy was terminated"
         return Classified("interrupted", reason, None, [], outcome.signal_received, used)
     if outcome.timed_out:
         reason = f"the wrapper watchdog fired after {timeout_s + WATCHDOG_GRACE_S} s"

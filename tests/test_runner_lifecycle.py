@@ -376,3 +376,62 @@ def test_signal_while_failing_popen_is_redelivered(
     finally:
         signal.signal(signal.SIGINT, previous)
     assert seen == [signal.SIGINT]
+
+
+def test_cancel_before_start_never_runs_agy(fake_agy: Path, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome = runner._run_process(
+        [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=lambda: True
+    )
+    assert (outcome.returncode, outcome.signal_received, outcome.cancelled) == (
+        None,
+        signal.SIGTERM,
+        True,
+    )
+    assert not outcome.timed_out
+    assert not (tmp_path / "record.json").exists()
+
+
+def test_cancel_during_run_terminates_the_tree(
+    fake_agy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "child-setsid")
+    pidfile = tmp_path / "pids"
+    monkeypatch.setenv("FAKE_AGY_PIDFILE", str(pidfile))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    flag = tmp_path / "cancel"
+
+    def cancel_when_running() -> None:
+        _wait_for_pids(pidfile)
+        flag.touch()
+
+    thread = threading.Thread(target=cancel_when_running, daemon=True)
+    thread.start()
+    outcome = runner._run_process(
+        [str(fake_agy)], tmp_path, run_dir, 60.0, cancel_requested=flag.exists
+    )
+    thread.join(timeout=20)
+    assert (outcome.signal_received, outcome.cancelled, outcome.timed_out) == (
+        signal.SIGTERM,
+        True,
+        False,
+    )
+    assert _all_gone(_wait_for_pids(pidfile))
+
+
+def test_finished_agy_ignores_a_late_request(fake_agy: Path, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outcome = runner._run_process([str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=None)
+    assert (outcome.returncode, outcome.cancelled) == (0, False)
+
+
+def test_run_agy_uses_a_given_run_dir(fake_agy: Path, tmp_path: Path) -> None:
+    given = runner.create_run_dir()
+    seen: list[Path] = []
+    result = runner.run_agy(_request(fake_agy, tmp_path, run_dir=given, on_run_dir=seen.append))
+    assert (result.run_dir, seen) == (given, [given])
+    assert (given / "prompt.md").exists()
+    assert [p.name for p in runner.runs_root().iterdir()] == [given.name]

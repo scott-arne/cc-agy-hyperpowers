@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -329,3 +330,13 @@ def test_answer_check_sees_unparseable_text(tmp_path: Path) -> None:
         answer_check=review_schema.reason,
     )
     assert c.reason == "answer does not match the review schema: not an object at $"
+
+
+def test_cancelled_run_names_the_cancel(tmp_path: Path) -> None:
+    result = _result(tmp_path, rc=None, sig=15)
+    outcome = dataclasses.replace(result.outcome, cancelled=True)
+    cancelled = dataclasses.replace(result, outcome=outcome)
+    c = runner.classify(cancelled, schema=False, timeout_s=600)
+    assert (c.status, c.reason, c.signal_received) == ("interrupted", "the job was cancelled", 15)
+    plain = runner.classify(result, schema=False, timeout_s=600)
+    assert plain.reason == "the wrapper received signal 15; agy was terminated"
