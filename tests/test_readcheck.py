@@ -85,8 +85,7 @@ def test_symlink_out_of_the_workspace(ws: Path, tmp_path: Path) -> None:
 
 
 def test_missing_path_parameter(ws: Path) -> None:
-    got = _check(_stream(("read_file", "DONE", {})), ws)
-    assert len(got) == 1
+    assert _check(_stream(("read_file", "DONE", {})), ws) == [readcheck.NO_PATH]
 
 
 def test_unstatable_path(ws: Path) -> None:

@@ -57,12 +57,12 @@ def _violates(
     # A rule list the wrapper could not parse cannot clear any read.
     if ident is None or patterns is None or root_id is None or ident in denied:
         return True
-    real = os.path.realpath(path)
-    if guards.path_matches(path, patterns) or guards.path_matches(real, patterns):
+    # path_matches tries the real path as well as the normalized one.
+    if guards.path_matches(path, patterns):
         return True
     # Every directory on the real path, the file included, is tried against
     # the root's identity, so a symlink or ``..`` out of the workspace fails.
-    current = real
+    current = os.path.realpath(path)
     while True:
         if _stat_id(current) == root_id:
             return False
