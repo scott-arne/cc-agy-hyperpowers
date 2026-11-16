@@ -25,3 +25,10 @@ def test_setup_prints_both_entries() -> None:
     assert "sandbox.excludedCommands" in body
     assert '"<shimPath> *"' in body
     assert "plugin update" in body
+
+
+@pytest.mark.parametrize("name", ["ask", "review"])
+def test_relay_keeps_the_footer(name: str) -> None:
+    # The relay once dropped the footer when the command file did not name it.
+    body = (COMMANDS / f"{name}.md").read_text()
+    assert "[agy-hp]" in body
