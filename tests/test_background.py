@@ -439,3 +439,41 @@ def test_launch_reaps_when_the_record_cannot_be_removed(
     assert "disk full" in str(out["reason"])
     assert "read-only file system" in str(out["reason"])
     assert runner.process_start(pids[0], 5.0) is None
+
+
+class _BrokenStdout:
+    def write(self, _text: str) -> int:
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self) -> None:
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_unprintable_launch_line_cancels_the_job(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow")
+    monkeypatch.setenv("FAKE_AGY_SLEEP", "30")
+    real_stdout = sys.stdout
+    monkeypatch.setattr(sys, "stdout", _BrokenStdout())
+    try:
+        code = cli.main(["ask", "--background", "--", "hi"])
+        swapped = sys.stdout
+    finally:
+        monkeypatch.setattr(sys, "stdout", real_stdout)
+    assert code == 5
+    # Nothing may touch the broken stream again, shutdown flush included.
+    assert not isinstance(swapped, _BrokenStdout)
+    swapped.flush()
+    err = capsys.readouterr().err
+    (job_id,) = [i.name for i in runner.runs_root().iterdir()]
+    assert job_id in err
+    assert "cancelled" in err
+    record = jobs.read_record(job_id)
+    assert (record.run_dir / jobs.CANCEL_FILE).exists()
+    code, out = run_json("wait", job_id, "--timeout", "30")
+    assert code == 0, out
+    code, out = run_json("result", job_id)
+    assert (code, out["status"], out["reason"]) == (143, "interrupted", "the job was cancelled")
+    assert out["exitCode"] == 143

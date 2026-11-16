@@ -2606,6 +2606,8 @@ git commit -m "feat: add the job worker side of the launch handshake"
 
 **Risk tier:** high — detached process lifecycle, the launcher side of the handshake, and the job record writer.
 
+Correction (2026-11-16), decision 2 (A two-pipe launch handshake): if the launch line cannot be written after `go`, the launcher creates `job.cancel` so the worker stops agy and records the job as cancelled, writes a note naming the job id to stderr, and exits 5. Chosen by the user after the Task 7 Codex gate found that a failed launch print left agy running with no caller holding the job id.
+
 **Depends on:** Task 6
 
 **Files:**

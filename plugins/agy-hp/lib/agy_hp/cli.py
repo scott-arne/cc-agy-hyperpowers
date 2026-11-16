@@ -657,15 +657,37 @@ def _launch(args: argparse.Namespace, argv: list[str]) -> int:
     except background.LaunchError as exc:
         failed.run_dir = None if exc.run_dir is None else str(exc.run_dir)
         return _fail(failed, "error", exc.reason, True)
-    _print_final(
-        {
-            "status": "started",
-            "exitCode": 0,
-            "jobId": launched.job_id,
-            "runDir": str(launched.run_dir),
-        }
-    )
+    payload = {
+        "status": "started",
+        "exitCode": 0,
+        "jobId": launched.job_id,
+        "runDir": str(launched.run_dir),
+    }
+    _ignore_signals()
+    try:
+        # Flushed here so a broken pipe surfaces inside this block and not at
+        # interpreter shutdown.
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        return _cancel_unannounced(launched)
     return 0
+
+
+def _cancel_unannounced(launched: background.Launched) -> int:
+    """Cancel a started job whose id could not be printed; nobody else holds it."""
+    # Later writes and the shutdown flush must not hit the broken stream again.
+    sys.stdout = open(os.devnull, "w")  # noqa: SIM115, PTH123 - lives until exit
+    reason = "its id could not be printed"
+    try:
+        jobs.request_cancel(jobs.read_record(launched.job_id))
+    except (OSError, jobs.NoSuchJob) as exc:
+        note = f"[agy-hp] job {launched.job_id} is still running: {reason}; cancel failed: {exc}"
+    else:
+        note = f"[agy-hp] job {launched.job_id} was cancelled: {reason}"
+    with contextlib.suppress(OSError, ValueError):
+        print(note, file=sys.stderr)
+    return 5
 
 
 def _worker(args: argparse.Namespace, state: contract.Result) -> int:
