@@ -450,6 +450,8 @@ check.
 - Managed: `/Library/Application Support/ClaudeCode/managed-settings.json`
   and `managed-settings.d/*.json` (macOS); `/etc/claude-code/managed-settings.json`
   and `managed-settings.d/*.json` (Linux).
+  A missing `managed-settings.d` means no drop-ins; a directory that exists but
+  cannot be listed stops the run, like an unreadable settings file.
 - User: `~/.claude/settings.json`.
 - Project: `<dir>/.claude/settings.json` and `<dir>/.claude/settings.local.json`,
   for `<dir>` the repository root and, when it differs, the directory
@@ -495,6 +497,7 @@ glob characters (`*`, `?`, `[`).
 | rooted, static prefix equal to or inside the workspace root | expansion glob |
 | rooted, static prefix outside the workspace (including an ancestor of it) | `read_file(<static prefix>)`; when that prefix is an ancestor of the workspace root it denies the whole workspace, and the result lists the rule in `restricted` |
 | contains `{` (brace sets are not supported) | fail closed: `read_file(/)`, listed in `restricted` |
+| project-relative or settings-relative, and the project root, launch directory or settings directory contains `*`, `?` or `[` | fail closed: `read_file(/)`, listed in `restricted` (the embedded directory name would otherwise act as glob syntax) |
 | `Read` (bare) | `read_file(/)` |
 
 | Claude rule | agy deny |

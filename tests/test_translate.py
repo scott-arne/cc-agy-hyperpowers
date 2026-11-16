@@ -162,3 +162,58 @@ def test_prefix_is_a_path_prefix_of_every_match(case: tuple[str, str]) -> None:
         return
     prefix = translate.static_prefix(glob)
     assert prefix in ("/", path) or path.startswith(prefix + "/")
+
+
+@pytest.mark.parametrize(
+    ("rule", "deny"),
+    [
+        ("Read(///etc/x)", "read_file(/etc/x)"),
+        ("Read(////etc/x)", "read_file(/etc/x)"),
+    ],
+)
+def test_extra_leading_slashes_collapse(rule: str, deny: str) -> None:
+    # normpath keeps exactly two leading slashes, which agy would not equate with "/etc/x".
+    assert _t(rule).deny == (deny,)
+
+
+def test_deny_read_with_extra_leading_slashes_collapses() -> None:
+    # A sandbox denyRead entry "//etc/x" becomes "Read(///etc/x)".
+    rule = Rule("Read(///etc/x)", "denyRead", SRC)
+    out = translate.translate([rule], project_root=ROOT, home=HOME)
+    assert out.deny == ("read_file(/etc/x)",)
+
+
+@pytest.mark.parametrize("rule", ["Read(//proj)", "Read(//)"])
+def test_literal_rule_naming_the_root_or_an_ancestor_is_restricted(rule: str) -> None:
+    out = _t(rule)
+    assert out.deny == ("read_file(/proj)" if rule == "Read(//proj)" else "read_file(/)",)
+    assert out.restricted == (("read_file", rule),)
+
+
+def test_literal_rule_inside_the_root_is_not_restricted() -> None:
+    out = _t("Read(//proj/secrets)")
+    assert out.deny == ("read_file(/proj/secrets)",)
+    assert out.restricted == ()
+
+
+@pytest.mark.parametrize("name", ["a[b]", "a*b", "a?b"])
+def test_glob_characters_in_the_root_fail_closed_for_relative_rules(
+    tmp_path: Path, name: str
+) -> None:
+    root = tmp_path / name
+    src = root / ".claude" / "settings.json"
+    rules = [Rule(r, "deny", src) for r in ("Read(secrets/a)", "Read(./b)", "Read(/c)")]
+    out = translate.translate(rules, project_root=root, home=HOME)
+    assert out.deny == ("read_file(/)",)
+    assert out.expand == ()
+    assert out.restricted == tuple(("read_file", r.text) for r in rules)
+
+
+def test_glob_characters_in_the_root_leave_other_rules_alone(tmp_path: Path) -> None:
+    root = tmp_path / "a[b]"
+    src = root / ".claude" / "settings.json"
+    rules = [Rule(r, "deny", src) for r in ("Read(.env)", "Read(//etc/x)", "Read(~/k)")]
+    out = translate.translate(rules, project_root=root, home=HOME)
+    assert out.deny == ("read_file(/etc/x)", "read_file(/home/u/k)")
+    assert out.expand == ("/**/.env",)
+    assert out.restricted == ()

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import TYPE_CHECKING
 
 import pytest
 
-from agy_hp import claude_rules
+from agy_hp import claude_rules, translate
 from agy_hp.claude_rules import Rule
 
 if TYPE_CHECKING:
@@ -133,3 +134,51 @@ def test_launch_dir_equal_to_root_adds_nothing(layout: tuple[Path, Path, Path]) 
     _write(root / ".claude" / "settings.json", {"permissions": {"deny": ["Read(a/b)"]}})
     rules = claude_rules.load_rules(root, home=home, managed_root=managed, launch_dir=root)
     assert rules == _load(layout)
+
+
+def test_glob_characters_in_the_launch_dir_fail_closed(layout: tuple[Path, Path, Path]) -> None:
+    root, home, managed = layout
+    launch = root / "pk[g]"
+    u = _write(home / ".claude" / "settings.json", {"permissions": {"deny": ["Read(a/b)"]}})
+    rules = claude_rules.load_rules(root, home=home, managed_root=managed, launch_dir=launch)
+    assert rules[0] == Rule("Read(a/b)", "deny", u)
+    assert len(rules) == 2
+    out = translate.translate(rules, project_root=root, home=home)
+    # The top-level copy keeps its exact deny; the launch-dir copy cannot be written safely.
+    assert out.deny == (f"read_file({root}/a/b)", "read_file(/)")
+    assert [c for c, _ in out.restricted] == ["read_file"]
+    assert str(launch) in out.restricted[0][1]
+
+
+def test_unreadable_managed_drop_in_directory_is_an_error(
+    layout: tuple[Path, Path, Path],
+) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    managed = layout[2]
+    drop_in = managed / "managed-settings.d"
+    _write(drop_in / "10.json", {"permissions": {"deny": ["WebFetch"]}})
+    drop_in.chmod(0)
+    try:
+        with pytest.raises(claude_rules.SettingsError) as info:
+            _load(layout)
+    finally:
+        drop_in.chmod(0o700)
+    assert info.value.path == drop_in
+
+
+def test_drop_in_that_is_not_a_directory_or_missing_means_no_drop_ins(
+    layout: tuple[Path, Path, Path],
+) -> None:
+    managed = layout[2]
+    _write(managed / "managed-settings.d", "not a directory")
+    assert _load(layout) == []
+
+
+def test_only_json_files_in_the_drop_in_directory_are_read(
+    layout: tuple[Path, Path, Path],
+) -> None:
+    managed = layout[2]
+    d = _write(managed / "managed-settings.d" / "10.json", {"permissions": {"ask": ["WebFetch"]}})
+    _write(managed / "managed-settings.d" / "20.txt", "ignored")
+    assert _load(layout) == [Rule("WebFetch", "ask", d)]

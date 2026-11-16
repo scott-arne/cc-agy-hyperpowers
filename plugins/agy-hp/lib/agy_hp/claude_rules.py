@@ -13,7 +13,9 @@ directory, where Claude resolves it.
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +62,18 @@ def default_managed_root() -> Optional[Path]:
     return MANAGED_ROOTS.get(sys.platform)
 
 
+def _drop_in_files(drop_in: Path) -> list[Path]:
+    # Path.glob swallows a permission error and yields nothing, which would
+    # silently skip managed denies, so list the directory explicitly.
+    try:
+        names = os.listdir(drop_in)  # noqa: PTH208
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        raise SettingsError(drop_in, "file", f"cannot be listed ({exc.strerror})") from exc
+    return [drop_in / n for n in sorted(names) if fnmatch.fnmatchcase(n, "*.json")]
+
+
 def settings_files(
     project_root: Path,
     *,
@@ -79,10 +93,7 @@ def settings_files(
     if managed_root is not None:
         files.append(managed_root / "managed-settings.json")
         drop_in = managed_root / "managed-settings.d"
-        try:
-            files.extend(sorted(drop_in.glob("*.json")))
-        except OSError as exc:
-            raise SettingsError(drop_in, "file", f"cannot be listed ({exc.strerror})") from exc
+        files.extend(_drop_in_files(drop_in))
     files.append(home / ".claude" / "settings.json")
     roots = [project_root]
     if launch_dir is not None and launch_dir != project_root:
@@ -140,6 +151,15 @@ def _anchored(rule: Rule, launch_dir: Path) -> Optional[Rule]:
         return None
     if spec.startswith(("/", "~/")) or spec == "~":
         return None
+    if any(c in str(launch_dir) for c in translate.GLOB_CHARS):
+        # The anchored path would embed glob syntax and could miss its own
+        # directory; an unparsable rule makes translation fail closed, with
+        # this text as the visible reason.
+        return Rule(
+            f"Read({spec}) [launch directory {launch_dir} contains glob characters]",
+            rule.kind,
+            rule.source,
+        )
     path = translate.resolve_read_specifier(
         spec, settings_dir=rule.source.parent, project_root=launch_dir, home=launch_dir
     )

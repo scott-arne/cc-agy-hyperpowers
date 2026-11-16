@@ -65,7 +65,9 @@ def resolve_read_specifier(spec: str, *, settings_dir: Path, project_root: Path,
     :returns: The absolute glob, normalized.
     """
     if spec.startswith("//"):
-        path = "/" + spec[2:]
+        # Stripping every leading slash keeps "///x" from normalizing to "//x",
+        # which agy's textual match would not equate with "/x".
+        path = "/" + spec.lstrip("/")
     elif spec == "~" or spec.startswith("~/"):
         path = str(home) + spec[1:]
     elif spec.startswith("/"):
@@ -74,7 +76,9 @@ def resolve_read_specifier(spec: str, *, settings_dir: Path, project_root: Path,
         path = str(project_root) + spec[1:]
     else:
         path = f"{project_root}/{spec}"
-    return posixpath.normpath(path)
+    resolved = posixpath.normpath(path)
+    # normpath keeps exactly two leading slashes (POSIX), so collapse them.
+    return "/" + resolved.lstrip("/")
 
 
 def is_any_depth(spec: str) -> bool:
@@ -137,6 +141,16 @@ def _within(path: str, base: str) -> bool:
     return base in ("/", path) or path.startswith(base + "/")
 
 
+def _embeds_glob_chars(spec: str, rule: Rule, project_root: Path) -> bool:
+    # Whether the resolved glob would embed a directory name containing glob
+    # characters, which would make that part of the path match as a pattern
+    # instead of as itself (fail open for the rule).
+    if spec.startswith(("//", "~")) or is_any_depth(spec):
+        return False
+    base = rule.source.parent if spec.startswith("/") else project_root
+    return any(c in str(base) for c in GLOB_CHARS)
+
+
 def _classify_read(
     spec: Optional[str], rule: Rule, *, project_root: Path, home: Path
 ) -> tuple[str, str]:
@@ -144,13 +158,15 @@ def _classify_read(
     # (a prefix deny that also denies the whole workspace) or "fail" closed.
     if spec is None:
         return "deny", READ_ALL
+    if _embeds_glob_chars(spec, rule, project_root):
+        return "fail", rule.text
     glob = read_glob(spec, settings_dir=rule.source.parent, project_root=project_root, home=home)
     if glob is None or glob == ANY_PATH:
         return "fail", rule.text
     prefix = static_prefix(glob)
     root = posixpath.normpath(str(project_root))
     if prefix == glob:
-        return "deny", f"read_file({glob})"
+        return ("covers-root" if _within(root, glob) else "deny"), f"read_file({glob})"
     if glob.startswith(ANY_PATH + "/") or _within(prefix, root):
         return "expand", glob
     return ("covers-root" if _within(root, prefix) else "deny"), f"read_file({prefix})"
