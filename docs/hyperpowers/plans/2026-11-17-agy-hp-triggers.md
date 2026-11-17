@@ -635,7 +635,7 @@ git commit -m "feat: add the agy-hp trigger config file"
 
 ### Task 2: `agy-hp config` command
 
-**Risk tier:** standard — CLI wiring over Task 1 plus a new output shape on every error path.
+**Risk tier:** high — the CLI entry point that drives the durable config writer, and its JSON output is what `/agy-hp:setup` trusts to decide whether to write.
 
 **Depends on:** Task 1
 
