@@ -30,6 +30,7 @@ from agy_hp import (
     readcheck,
     review_schema,
     runner,
+    session_context,
     translate,
 )
 
@@ -799,12 +800,34 @@ def _worker(args: argparse.Namespace, state: contract.Result) -> int:
     return _run_command(args, True, state, job_dir)
 
 
+def _session_context() -> int:
+    """Print the SessionStart hook JSON for the enabled triggers, or nothing.
+
+    A session hook must never disturb session start, so every failure,
+    including a config that cannot be read, prints nothing and exits 0.
+    """
+    with contextlib.suppress(Exception):
+        triggers = config.read_triggers(config.config_path())
+        text = session_context.build_context(triggers, str(locate.shim_path()))
+        if text is not None:
+            # One write of the whole line, so a failure cannot leave half an object.
+            sys.stdout.write(session_context.hook_output(text) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
 def main(argv: Sequence[str]) -> int:
     """Run one agy-hp command.
+
+    ``session-context`` is dispatched before anything else (umask, signal
+    handlers, run pruning, argument parsing), because it must read only the
+    config and always exit 0; any further arguments are ignored.
 
     :param argv: Arguments after the program name.
     :returns: The process exit code.
     """
+    if argv[:1] == ["session-context"]:
+        return _session_context()
     os.umask(0o077)
     command = argv[0] if argv else ""
     # These always print JSON, even for their own usage errors.

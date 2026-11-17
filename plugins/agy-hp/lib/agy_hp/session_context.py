@@ -1,0 +1,127 @@
+"""Instruction text the SessionStart hook adds for the enabled triggers.
+
+Only enabled triggers appear, and nothing is produced when every trigger is
+off, so a default install adds nothing to a session.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+from typing import TYPE_CHECKING, Optional
+
+from agy_hp.config import TRIGGERS
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+# "{shim}" is replaced with the quoted shim path. str.replace is used rather
+# than str.format so a literal brace added to the text later cannot break it.
+_COMMON_LINES: tuple[str, ...] = (
+    (
+        "agy-hp triggers: the user turned the agy-hp triggers below on in the agy-hp config, "
+        "usually through /agy-hp:setup. agy (Antigravity) runs read-only."
+    ),
+    "",
+    "Rules for every trigger below:",
+    (
+        "- Make each shim call as one Bash call to {shim}, with dangerouslyDisableSandbox: true, "
+        "no cd, no environment prefix, no chaining, and a Bash tool timeout of 600000 ms."
+    ),
+    (
+        "- agy's findings are advice. Check each one against the code or the draft before acting "
+        "on it. Afterwards, tell the user in a line or two which findings you acted on and which "
+        "you rejected, and why."
+    ),
+    (
+        "- When a call fails (any status other than ok, denied or started), mention it to the "
+        "user once, do not retry, and leave that trigger off for the rest of the session."
+    ),
+    (
+        "- When the user says to skip agy, skip it for that moment; when they say to stop using "
+        "agy, stop for the rest of the session."
+    ),
+    "- Never run a trigger twice on unchanged code or an unchanged draft.",
+    (
+        "- The three rules above depend on what happened earlier in the session, which a "
+        "compaction summary can drop. When it is unclear whether the user stopped agy, a trigger "
+        "failed, or a review already covered the current code, skip the run."
+    ),
+    (
+        "- When a result's text is null, read the answer from the file named by resultPath with "
+        "the Read tool."
+    ),
+)
+COMMON = "\n".join(_COMMON_LINES)
+
+_QUOTING = (
+    "The prompt is one single-quoted shell argument, with each ' inside it written as '\\''. "
+    "Do not write a prompt file."
+)
+
+PROCEDURES: dict[str, str] = {
+    "change-done": (
+        "Trigger change-done: when you have written a non-trivial code change, before reporting "
+        "it as done. A change is non-trivial when it changes behaviour; documentation-only, "
+        "comment-only, formatting-only and mechanical edits of a few lines do not count. As soon "
+        "as the code is written, start `{shim} review --background --schema builtin:review`, "
+        "adding `--base <commit before the work started>` when the work is already committed. "
+        "Run the final checks and tests while it runs, then `{shim} wait --timeout 540 <jobId>` "
+        "and `{shim} result <jobId>`. If wait reports the job still running, run "
+        "`{shim} cancel <jobId>` and treat the review as a failed call. Check the findings, fix "
+        "the ones that hold, rerun the affected checks, and include agy's outcome in your report."
+    ),
+    "commit": (
+        "Trigger commit: before each commit you make, stage the final content first (git add), "
+        "then run `{shim} review --staged --schema builtin:review` in the foreground, then "
+        "commit that index with a plain git commit (no -a, no pathspec). Any change to the index "
+        "after the review, including a fix for one of its findings, means staging again and "
+        "reviewing again before committing. For git commit --amend, the review covers only the "
+        "newly staged changes. Skip the review when a change-done review already covered exactly "
+        "the staged changes and nothing changed since. If a high-severity finding holds up, fix "
+        "it or ask the user before committing; mention the others."
+    ),
+    "stuck": (
+        "Trigger stuck: after two failed attempts to fix the same bug (a fix was applied and the "
+        "failure remains), compose a prompt holding the symptom, the exact error, each attempt "
+        "and why it failed, and the relevant file paths, and asking for a diagnosis rather than "
+        "a patch. Run `{shim} ask -- '<prompt>'` in the foreground (the read-only profile, so "
+        "agy can read the repository). Treat the answer as a hypothesis to test. " + _QUOTING
+    ),
+    "design": (
+        "Trigger design: before presenting a design, plan or comparison of approaches that has "
+        "real alternatives, compose a prompt holding the draft and asking for its weaknesses, "
+        "missed alternatives and risks. Run `{shim} ask --sealed -- '<prompt>'` in the "
+        "foreground. Fold in the points that hold up and tell the user which came from agy. "
+        + _QUOTING
+    ),
+}
+
+
+def build_context(triggers: Mapping[str, bool], shim: str) -> Optional[str]:
+    """Build the session text for the enabled triggers.
+
+    :param triggers: Trigger settings from :func:`agy_hp.config.read_triggers`.
+    :param shim: Absolute path of the shim; it is written literally so each
+        call matches the user's ``Bash(<shimPath>:*)`` permission entry.
+    :returns: The common rules followed by one paragraph per enabled trigger
+        in :data:`agy_hp.config.TRIGGERS` order, or ``None`` when none is on.
+    """
+    enabled = [name for name in TRIGGERS if triggers.get(name)]
+    if not enabled:
+        return None
+    # shlex.quote leaves an ordinary path unchanged and quotes one with a space.
+    quoted = shlex.quote(shim)
+    parts = [COMMON, *(PROCEDURES[name] for name in enabled)]
+    return "\n\n".join(part.replace("{shim}", quoted) for part in parts)
+
+
+def hook_output(text: str) -> str:
+    """Wrap ``text`` in the SessionStart hook output object.
+
+    :param text: Instruction text from :func:`build_context`.
+    :returns: One JSON object, without a trailing newline.
+    """
+    return json.dumps(
+        {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+    )

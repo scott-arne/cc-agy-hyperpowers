@@ -129,3 +129,19 @@ def test_review_lists_staged() -> None:
     assert "--staged]" in head
     assert "`--staged`" in body
     assert "no staged changes to review" in body
+
+
+def test_session_start_hook_runs_session_context() -> None:
+    data = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())
+    entries = data["hooks"]["SessionStart"]
+    assert len(entries) == 1
+    # No matcher: the hook runs on startup, resume, clear and compact.
+    assert "matcher" not in entries[0]
+    assert entries[0]["hooks"] == [
+        {
+            "type": "command",
+            "command": '"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" session-context',
+            "timeout": 5,
+        }
+    ]
+    assert set(data["hooks"]) == {"SessionStart"}

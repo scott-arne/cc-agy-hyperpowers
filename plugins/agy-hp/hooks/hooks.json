@@ -1,0 +1,16 @@
+{
+  "description": "Add the procedures for the agy-hp triggers the user turned on; prints nothing when every trigger is off.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp\" session-context",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
