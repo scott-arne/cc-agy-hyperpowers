@@ -209,13 +209,15 @@ def isolated_home(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Point HOME at an empty directory for every non-live test.
+    """Point HOME at an empty directory and drop XDG_CONFIG_HOME for every non-live test.
 
     Live tests keep the real HOME because agy finds its credentials there.
     """
     if request.node.get_closest_marker("live"):
         return
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    # A developer's own XDG_CONFIG_HOME would point config writes at their real file.
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
 @pytest.fixture
