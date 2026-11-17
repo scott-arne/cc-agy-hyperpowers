@@ -244,9 +244,12 @@ classification, the post-run read check) with two differences:
   limits) finish first. A check that fails counts as no request, so agy
   is never left running without its wrapper and stays bounded by the
   watchdog. As in the wait, whichever of a signal and the request was
-  recorded first decides the outcome: a signal recorded while the check
-  before agy starts was running is reported as that signal, agy does not
-  start, and the signal is not delivered a second time.
+  recorded first decides the outcome: when the check before agy starts
+  finds a request but a signal was recorded while it ran, the result
+  reports that signal with the reason `the wrapper received signal N
+  before agy started`, agy does not start, and the signal is not
+  delivered a second time. A signal recorded during a check that finds
+  no request is handled as before: agy starts and is terminated at once.
 
 The review diff is built when the worker reaches that step, normally
 within a second of launch, so it reflects the working tree at that moment.
