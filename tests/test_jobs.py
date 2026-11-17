@@ -18,7 +18,28 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 WRONG_START = "Thu Jan  1 00:00:00 1970"
+FAKE_START = "Mon Nov 16 00:00:00 2026"
 LIST_KEYS = {"status", "exitCode", "reason", "jobs"}
+# Real ps can take seconds under load; the tests that still run it allow this.
+REAL_PS_TIMEOUT_S = 30.0
+_REAL_PROCESS_START = runner.process_start
+
+
+@pytest.fixture(autouse=True)
+def quick_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer start-time queries without running ps.
+
+    A slow real ps turned the 5 s query into a timeout, which reads as
+    running, so a lost job could intermittently look alive. Here every pid is
+    alive with ``FAKE_START``: a record holding it is running, one holding
+    ``WRONG_START`` is lost. Tests about ps itself request ``real_ps``.
+    """
+    monkeypatch.setattr(runner, "process_start", lambda _pid, _timeout_s: FAKE_START)
+
+
+@pytest.fixture
+def real_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "process_start", _REAL_PROCESS_START)
 
 
 @pytest.fixture
@@ -94,6 +115,16 @@ def test_running_is_status_7() -> None:
 
 def test_wait_defaults_to_540() -> None:
     assert cli._parser().parse_args(["wait", "x"]).timeout == 540
+
+
+@pytest.mark.parametrize("timeout", ["0", str(runner.MAX_TIMEOUT_S + 1)])
+def test_wait_timeout_out_of_range_is_a_usage_error(
+    sleeper: subprocess.Popen[bytes], capsys: pytest.CaptureFixture[str], timeout: str
+) -> None:
+    running = _running(sleeper)
+    code, out = _main(capsys, "wait", running.name, "--timeout", timeout)
+    assert (code, set(out), out["status"], out["jobs"]) == (2, LIST_KEYS, "usage-error", [])
+    assert out["reason"] == f"--timeout must be between 1 and {runner.MAX_TIMEOUT_S} seconds"
 
 
 def test_status_lists_running_done_and_lost(
@@ -299,6 +330,7 @@ def _fake_ps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
 
 
+@pytest.mark.usefixtures("real_ps")
 def test_failed_ps_means_running(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -308,6 +340,7 @@ def test_failed_ps_means_running(
     assert (code, _entries(out)[0]["state"]) == (0, "running")
 
 
+@pytest.mark.usefixtures("real_ps")
 def test_process_start_separates_failure_from_absence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -318,6 +351,7 @@ def test_process_start_separates_failure_from_absence(
         runner.process_start(os.getpid(), 5.0)
 
 
+@pytest.mark.usefixtures("real_ps")
 def test_unknown_ps_exit_is_a_failed_query(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -329,6 +363,7 @@ def test_unknown_ps_exit_is_a_failed_query(
     assert (code, _entries(out)[0]["state"]) == (0, "running")
 
 
+@pytest.mark.usefixtures("real_ps")
 def test_process_start_survives_a_signalled_ps(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -340,18 +375,34 @@ def test_process_start_survives_a_signalled_ps(
     assert (code, _entries(out)[0]["state"]) == (0, "running")
 
 
+@pytest.mark.usefixtures("real_ps")
 def test_start_time_is_independent_of_locale_and_timezone(
     sleeper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TZ", "UTC")
     monkeypatch.setenv("LC_ALL", "C")
-    first = _start(sleeper.pid)
+    first = runner.process_start(sleeper.pid, REAL_PS_TIMEOUT_S)
+    assert first is not None
     monkeypatch.setenv("TZ", "America/New_York")
     monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
-    assert _start(sleeper.pid) == first
+    assert runner.process_start(sleeper.pid, REAL_PS_TIMEOUT_S) == first
     assert runner._snapshot_tree(sleeper.pid)[sleeper.pid] == first
 
 
+@pytest.mark.usefixtures("real_ps")
+def test_real_ps_tells_running_from_lost(sleeper: subprocess.Popen[bytes]) -> None:
+    started = runner.process_start(sleeper.pid, REAL_PS_TIMEOUT_S)
+    assert started is not None
+    running = jobs.read_record(_job(sleeper.pid, started).name)
+    lost = jobs.read_record(_lost().name)
+    assert jobs.job_state(running, REAL_PS_TIMEOUT_S).state == "running"
+    assert jobs.job_state(lost, REAL_PS_TIMEOUT_S).state == "lost"
+    sleeper.kill()
+    sleeper.wait()
+    assert jobs.job_state(running, REAL_PS_TIMEOUT_S).state == "lost"
+
+
+@pytest.mark.usefixtures("real_ps")
 def test_process_start_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = tmp_path / "bin" / "ps"
     fake.parent.mkdir()
@@ -397,6 +448,7 @@ def test_cancel_twice_reuses_the_request(
     running = _running(sleeper)
     assert _main(capsys, "cancel", running.name)[0] == 7
     assert _main(capsys, "cancel", running.name)[0] == 7
+    assert (running / jobs.CANCEL_FILE).exists()
 
 
 def test_cancel_prints_the_result_the_worker_publishes(
@@ -465,6 +517,32 @@ def test_interrupt_before_commit_leaves_the_job(
         "the wrapper received signal 2",
     )
     assert not (running / jobs.CANCEL_FILE).exists()
+
+
+def test_signal_while_requesting_is_held_until_the_commit(
+    sleeper: subprocess.Popen[bytes],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    running = _running(sleeper)
+    real = jobs.request_cancel
+
+    def signal_then_request(record: jobs.JobRecord) -> None:
+        # Directed at this thread, so it stays pending while the mask holds it
+        # instead of reaching some other thread.
+        signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+        time.sleep(0.2)  # A handler would raise here if the signal were not held.
+        real(record)
+
+    monkeypatch.setattr(jobs, "request_cancel", signal_then_request)
+    monkeypatch.setattr(jobs, "wait_all", lambda *_a: pytest.fail("the signal was not acted on"))
+    code, out = _main(capsys, "cancel", running.name)
+    # Delivered only once the request exists, so it is reported against it.
+    assert (code, out["status"]) == (143, "interrupted")
+    assert out["reason"] == (
+        f"cancel was requested for job {running.name}; it may still be terminating"
+    )
+    assert (running / jobs.CANCEL_FILE).exists()
 
 
 def test_interrupt_after_commit_names_the_request(
