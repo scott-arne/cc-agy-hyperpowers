@@ -1,5 +1,7 @@
 # agy-hp triggers: Claude calls agy at set points the user turns on
 
+**Outcome:** implemented 2026-11-17 (2026-11-17-agy-hp-triggers.md); 8 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 Let Claude Code bring agy in on its own at four moments the user chooses
