@@ -460,9 +460,9 @@ def _run_command(
         denied=guard.denied,
         patterns=guard.patterns,
     )
-    check = review_schema.reason if args.schema == review_schema.NAME else None
+    schema_reason = review_schema.reason if args.schema == review_schema.NAME else None
     classified = runner.classify(
-        run, schema=schema is not None, timeout_s=args.timeout, answer_check=check
+        run, schema=schema is not None, timeout_s=args.timeout, answer_check=schema_reason
     )
     result.status = classified.status
     result.reason = classified.reason
