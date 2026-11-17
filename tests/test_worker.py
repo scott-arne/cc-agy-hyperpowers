@@ -234,11 +234,14 @@ def test_job_flags_go_together(tmp_path: Path) -> None:
 @pytest.fixture
 def pipes() -> Iterator[list[int]]:
     # go_r, go_w, ready_r, ready_w, then any descriptor a test opens itself.
+    # A test sets an entry to -1 once something else has closed it, so a
+    # reused number is never closed here.
     fds = [*os.pipe(), *os.pipe()]
     yield fds
     for fd in fds:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _fds_text(kind: str, pipes: list[int], tmp_path: Path) -> str:
@@ -251,32 +254,37 @@ def _fds_text(kind: str, pipes: list[int], tmp_path: Path) -> str:
     if kind == "not-a-pipe":
         pipes.append(os.open(tmp_path / "plain", os.O_RDWR | os.O_CREAT, 0o600))
         return f"{go_r},{pipes[-1]}"
+    if kind == "same":
+        # A FIFO opened read-write passes both direction checks, so only the
+        # check for one descriptor named twice can reject it.
+        os.mkfifo(tmp_path / "fifo")
+        pipes.append(os.open(tmp_path / "fifo", os.O_RDWR))
+        return f"{pipes[-1]},{pipes[-1]}"
     return {
         "malformed": f"{go_r};{ready_w}",
         "one-fd": str(go_r),
-        "same": f"{go_r},{go_r}",
         "go-not-readable": f"{go_w},{ready_w}",
         "ready-not-writable": f"{go_r},{ready_r}",
     }[kind]
 
 
 FD_REJECTIONS = [
-    "malformed",
-    "one-fd",
-    "closed",
-    "not-a-pipe",
-    "same",
-    "go-not-readable",
-    "ready-not-writable",
+    ("malformed", "must be two descriptors"),
+    ("one-fd", "must be two descriptors"),
+    ("closed", "names a closed descriptor"),
+    ("not-a-pipe", "is not a pipe"),
+    ("same", "one descriptor for both GO and READY"),
+    ("go-not-readable", "GO descriptor [0-9]+ is not readable"),
+    ("ready-not-writable", "READY descriptor [0-9]+ is not writable"),
 ]
 
 
-@pytest.mark.parametrize("kind", FD_REJECTIONS)
+@pytest.mark.parametrize(("kind", "problem"), FD_REJECTIONS)
 def test_bad_job_fds_are_rejected_before_the_claim(
-    pipes: list[int], tmp_path: Path, kind: str
+    pipes: list[int], tmp_path: Path, kind: str, problem: str
 ) -> None:
     run_dir = runner.create_run_dir()
-    with pytest.raises(jobs.ClaimError, match="--job-fds"):
+    with pytest.raises(jobs.ClaimError, match=f"^--job-fds.*{problem}"):
         jobs.claim(str(run_dir), _fds_text(kind, pipes, tmp_path))
     assert not (run_dir / jobs.LOCK_FILE).exists()
 
@@ -312,3 +320,5 @@ def test_failed_go_read_is_a_claim_error(pipes: list[int], monkeypatch: pytest.M
     run_dir = runner.create_run_dir()
     with pytest.raises(jobs.ClaimError, match="Input/output error"):
         jobs.claim(str(run_dir), f"{go_r},{ready_w}")
+    # claim closed both ends it was given.
+    pipes[0] = pipes[3] = -1
