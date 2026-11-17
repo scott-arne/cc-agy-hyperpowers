@@ -246,6 +246,28 @@ def repo_root(start: Path) -> Optional[Path]:
     return Path(top) if proc.returncode == 0 and top else None
 
 
+def _index_snapshot(top: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Freeze the index into a tree and return the diff revs and tree listing.
+
+    The index can change under the scans (an atomic ``git add``), so every
+    scan and the content diff read one immutable tree instead. Diffing it
+    against HEAD, or the empty tree before the first commit, covers exactly
+    what a commit would take.
+
+    :param top: Repository top level.
+    :returns: The revision arguments for ``git diff`` and the ``git`` arguments
+        that list every path in the snapshot.
+    :raises DiffError: When git cannot write the tree (for example, unmerged paths).
+    """
+    snapshot = _git(top, "write-tree").decode().strip()
+    head = _run(top, "rev-parse", "--verify", "-q", "HEAD^{tree}")
+    if head.returncode == 0:
+        base = head.stdout.decode().strip()
+    else:
+        base = _git(top, "hash-object", "-t", "tree", "/dev/null").decode().strip()
+    return (base, snapshot), ("ls-tree", "-r", "-z", "--name-only", snapshot)
+
+
 def build_review_diff(
     root: Path, base: Optional[str], patterns: Optional[Sequence[str]], *, staged: bool = False
 ) -> ReviewDiff:
@@ -292,9 +314,7 @@ def build_review_diff(
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
         target = proc.stdout.decode().strip()
-    # --cached compares the index with HEAD, or with the empty tree before
-    # the first commit, so the review covers exactly what a commit would take.
-    revs = ("--cached",) if staged else (target,)
+    revs, listing = _index_snapshot(top) if staged else ((target,), ("ls-files", "-z"))
     # The spec lists drivers before each diff that reads the working tree, so
     # every such call below takes a fresh listing.
     tracked = _split_z(
@@ -312,7 +332,7 @@ def build_review_diff(
     # Only paths that were changed at scan time are known to the name scan, so
     # a denied file saved before the content diff would slip through. Excluding
     # every denied tracked path binds the exclusion to the emitted diff.
-    all_tracked = _split_z(_git(top, "ls-files", "-z"))
+    all_tracked = _split_z(_git(top, *listing))
     # A nested repository is listed as "sub/". Diffing /dev/null against a
     # directory compares "sub/null", a path the Read check below never sees,
     # so such entries are skipped.

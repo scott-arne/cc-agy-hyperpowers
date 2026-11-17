@@ -427,6 +427,23 @@ def test_staged_diff_excludes_read_rule_paths(repo: Path) -> None:
     assert diff.excluded == (".env",)
 
 
+def test_denied_file_staged_after_the_scans_is_excluded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "a.txt").write_text("visible\n")
+    _git(repo, "add", "a.txt")
+
+    def stage_denied() -> None:
+        (repo / ".env").write_text("SECRET=1\n")
+        _git(repo, "add", ".env")
+
+    # Fires after the last scan of the index, before the content diff.
+    _after_call(monkeypatch, "ls-tree", stage_denied)
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=True)
+    assert "SECRET" not in diff.text
+    assert "+visible" in diff.text
+
+
 def test_empty_index_is_usage_error(repo: Path) -> None:
     (repo / "a.txt").write_text("unstaged only\n")
     (repo / "new.txt").write_text("untracked\n")
