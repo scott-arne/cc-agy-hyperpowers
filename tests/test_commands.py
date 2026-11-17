@@ -1,34 +1,124 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-COMMANDS = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "commands"
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = ROOT / "plugins" / "agy-hp"
+COMMANDS = PLUGIN / "commands"
+ALL_COMMANDS = ["setup", "ask", "review", "status", "result", "cancel"]
+RUN_COMMANDS = ["ask", "review"]
+JOB_COMMANDS = ["status", "result", "cancel"]
 
 
-@pytest.mark.parametrize("name", ["setup", "ask", "review"])
+def _body(name: str) -> str:
+    return (COMMANDS / f"{name}.md").read_text()
+
+
+@pytest.mark.parametrize("name", ALL_COMMANDS)
 def test_command_file_shape(name: str) -> None:
-    text = (COMMANDS / f"{name}.md").read_text()
+    text = _body(name)
     head, _, body = text.partition("\n---\n")
     assert head.startswith("---\n")
     assert "description:" in head
+    assert "argument-hint:" in head or name == "setup"
     assert "allowed-tools" not in head, "Claude's own permission gate must decide each call"
     assert '"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp"' in body
     assert "dangerouslyDisableSandbox" in body
     assert "no `cd`" in body
 
 
+def test_command_files_are_all_tested() -> None:
+    assert sorted(p.stem for p in COMMANDS.glob("*.md")) == sorted(ALL_COMMANDS)
+
+
 def test_setup_prints_both_entries() -> None:
-    body = (COMMANDS / "setup.md").read_text()
+    body = _body("setup")
     assert "Bash(<shimPath>:*)" in body
     assert "sandbox.excludedCommands" in body
     assert '"<shimPath> *"' in body
     assert "plugin update" in body
 
 
-@pytest.mark.parametrize("name", ["ask", "review"])
+@pytest.mark.parametrize("name", [*RUN_COMMANDS, "result"])
 def test_relay_keeps_the_footer(name: str) -> None:
     # The relay once dropped the footer when the command file did not name it.
-    body = (COMMANDS / f"{name}.md").read_text()
-    assert "[agy-hp]" in body
+    assert "[agy-hp]" in _body(name)
+
+
+@pytest.mark.parametrize("name", RUN_COMMANDS)
+@pytest.mark.parametrize(
+    "flag", ["--background", "--input FILE", "--schema S", "--model M", "--effort E", "--timeout N"]
+)
+def test_run_commands_pass_companion_flags(name: str, flag: str) -> None:
+    head, _, body = _body(name).partition("\n---\n")
+    option = flag.split(maxsplit=1)[0]
+    assert option in head, "argument-hint names every flag"
+    assert flag in body
+
+
+@pytest.mark.parametrize("name", RUN_COMMANDS)
+def test_background_launch_points_at_the_job_commands(name: str) -> None:
+    body = _body(name)
+    assert "jobId" in body
+    for command in JOB_COMMANDS:
+        assert f"/agy-hp:{command}" in body
+
+
+@pytest.mark.parametrize("name", JOB_COMMANDS)
+def test_job_commands_call_their_subcommand(name: str) -> None:
+    body = _body(name)
+    assert f'"${{CLAUDE_PLUGIN_ROOT}}/bin/agy-hp" {name} ' in body
+    # Job ids from earlier launches stand in when none is given.
+    assert "earlier in this conversation" in body
+
+
+def test_result_handles_running_and_long_answers() -> None:
+    body = _body("result")
+    assert "exits 7" in body
+    assert "resultPath" in body
+    assert "`text` is null" in body
+
+
+def test_cancel_explains_a_job_still_terminating() -> None:
+    body = _body("cancel")
+    assert "exits 7" in body
+    assert "the job was cancelled" in body
+
+
+MANIFESTS = [
+    PLUGIN / ".claude-plugin" / "plugin.json",
+    ROOT / ".claude-plugin" / "marketplace.json",
+]
+
+
+@pytest.mark.parametrize("manifest", MANIFESTS)
+def test_manifest_descriptions_list_every_command(manifest: Path) -> None:
+    data = json.loads(manifest.read_text())
+    entry = data if "plugins" not in data else data["plugins"][0]
+    for name in ALL_COMMANDS:
+        assert f"/agy-hp:{name}" in entry["description"]
+
+
+@pytest.mark.parametrize("name", RUN_COMMANDS)
+def test_run_commands_quote_values_and_read_leading_options_only(name: str) -> None:
+    body = _body(name)
+    # Values reach an unsandboxed shell, and a prompt that mentions a flag
+    # must keep it as text.
+    assert "Write each option value" in body
+    assert "single-quoted shell argument" in body
+    assert "Read options only from the start of the arguments" in body
+    assert "even if it mentions an option" in body
+
+
+@pytest.mark.parametrize("name", JOB_COMMANDS)
+def test_job_commands_quote_the_job_id(name: str) -> None:
+    assert f"{name} '<job-id>'" in _body(name)
+
+
+def test_result_reads_long_answers_with_the_read_tool() -> None:
+    body = _body("result")
+    assert "with the Read tool, not another Bash call" in body
+    assert "without the line numbers" in body
