@@ -145,3 +145,29 @@ def test_session_start_hook_runs_session_context() -> None:
         }
     ]
     assert set(data["hooks"]) == {"SessionStart"}
+
+
+TRIGGERS = ["change-done", "commit", "stuck", "design"]
+
+
+def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
+    body = _body("setup")
+    preflight = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" preflight')
+    read = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config\n')
+    ask = body.index("multi-select")
+    write = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config --triggers')
+    assert preflight < read < ask < write
+    assert "--triggers none" in body
+    for name in TRIGGERS:
+        assert f"`{name}`" in body
+    assert "remove it" in body
+    assert "a new session, `/clear`, a resume or a compaction" in body
+    assert "Do not edit any settings file yourself" in body
+
+
+@pytest.mark.parametrize("manifest", MANIFESTS)
+def test_manifest_descriptions_mention_the_triggers(manifest: Path) -> None:
+    data = json.loads(manifest.read_text())
+    entry = data if "plugins" not in data else data["plugins"][0]
+    assert "triggers" in entry["description"]
+    assert "off until chosen in /agy-hp:setup" in entry["description"]
