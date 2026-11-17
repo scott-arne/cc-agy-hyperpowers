@@ -1171,7 +1171,7 @@ git commit -m "feat: add review --staged to review only the index"
 
 ### Task 4: `session-context` and the SessionStart hook
 
-**Risk tier:** standard — new module and a new first branch in `main`; the injected text shapes Claude's behaviour.
+**Risk tier:** high — its SessionStart output becomes instructions Claude trusts, including shim commands run with `dangerouslyDisableSandbox: true`, and it adds a new first branch in `main`.
 
 **Depends on:** Task 1, Task 3
 
