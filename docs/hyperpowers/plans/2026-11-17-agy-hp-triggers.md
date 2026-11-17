@@ -70,7 +70,7 @@ Behaviour (from the spec's Config section):
 
 - `config_path()` is `$XDG_CONFIG_HOME/agy-hp/config.json` when `XDG_CONFIG_HOME` is a non-empty absolute path, otherwise `~/.config/agy-hp/config.json`.
 - Reading: a missing file means all off. A symlink or non-regular entry is refused with a reason that names the entry and ends `remove it, then run /agy-hp:setup again`. A file over 64 KiB, invalid JSON, a non-object, a `schema` other than the integer 1 (`true` does not count), a non-object `triggers`, or a known trigger with a non-boolean value is malformed: reason `<path> is not a valid agy-hp config: <detail>`. A missing `triggers` key and a known trigger absent from `triggers` read as off. Unknown keys are ignored.
-- Writing: the directory comes from `fsafe.ensure_private_dir`; an existing `config.json` that is a symlink or not a regular file is refused (same "remove it" reason); a malformed regular file is replaced. The temporary file is created with `O_EXCL | O_NOFOLLOW`, mode 0600, flushed and fsynced, then renamed over `config.json` (the commit point), then the directory is fsynced. A failure before the rename removes the temporary file and keeps the old file. A directory fsync failure raises `NotDurableError`.
+- Writing: the directory comes from `fsafe.ensure_private_dir`; an existing `config.json` that is a symlink or not a regular file is refused (same "remove it" reason); a malformed regular file is replaced. The temporary file is created with `O_EXCL | O_NOFOLLOW`, mode 0600, flushed and fsynced, then renamed over `config.json` (the commit point), then the directory is fsynced. A failure or interrupt before the rename removes the temporary file and keeps the old file. A directory fsync failure raises `NotDurableError`.
 
 - [ ] **Step 1: Isolate `XDG_CONFIG_HOME` in every non-live test**
 
@@ -334,6 +334,20 @@ def test_failure_before_rename_keeps_old_file(path: Path, monkeypatch: pytest.Mo
     assert [p.name for p in path.parent.iterdir()] == ["config.json"]
 
 
+def test_interrupted_write_keeps_old_file(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config.write_triggers(path, {"stuck": True})
+    before = path.read_bytes()
+
+    def interrupted(_self: Path, _target: object) -> Path:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        config.write_triggers(path, {"commit": True})
+    assert path.read_bytes() == before
+    assert [p.name for p in path.parent.iterdir()] == ["config.json"]
+
+
 def test_directory_fsync_failure_reports_written_settings(
     path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -568,7 +582,7 @@ def write_triggers(path: Path, triggers: Mapping[str, bool]) -> dict[str, bool]:
         raise ConfigError(_ERROR, f"cannot use {directory}: {exc}") from exc
     data = (json.dumps({"schema": SCHEMA, "triggers": settings}) + "\n").encode()
     tmp = directory / f".{path.name}.{secrets.token_hex(4)}.tmp"
-    created = False
+    created = committed = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         created = True
@@ -577,11 +591,15 @@ def write_triggers(path: Path, triggers: Mapping[str, bool]) -> dict[str, bool]:
             fh.flush()
             os.fsync(fh.fileno())
         tmp.replace(path)
+        committed = True
     except OSError as exc:
-        if created:
+        raise ConfigError(_ERROR, f"cannot write {path}: {exc}") from exc
+    finally:
+        # finally, not except: the CLI turns SIGINT and SIGTERM into a
+        # BaseException, and an interrupted write must not leave the file behind.
+        if created and not committed:
             with contextlib.suppress(OSError):
                 tmp.unlink()
-        raise ConfigError(_ERROR, f"cannot write {path}: {exc}") from exc
     try:
         dir_fd = os.open(directory, os.O_RDONLY)
         try:
@@ -627,7 +645,7 @@ git commit -m "feat: add the agy-hp trigger config file"
 
 **Interfaces:**
 - Consumes: everything Task 1 produces.
-- Produces: `agy-hp config [--triggers LIST] [--format text|json]`, printing one line `{"status", "exitCode", "reason", "path", "triggers"}` on every exit path. Exit codes: 0 ok, 2 usage-error, 5 error. Task 5's `setup.md` relies on this shape.
+- Produces: `agy-hp config [--triggers LIST] [--format text|json]`, printing one line `{"status", "exitCode", "reason", "path", "triggers"}` on every exit path (`path` is null only when the path itself cannot be determined). Exit codes: 0 ok, 2 usage-error, 5 error. Task 5's `setup.md` relies on this shape.
 
 **Mirror:** `plugins/agy-hp/lib/agy_hp/cli.py:204-209` (`_emit_any`) and `cli.py:603-620` (`_job_command`); tests mirror `tests/test_cli.py:29-63` and `tests/test_cli.py:383-395`.
 
@@ -778,6 +796,21 @@ def test_internal_error_keeps_the_config_shape(
     code, out = main_config(capsys)
     assert (code, out["status"], out["triggers"]) == (5, "error", ALL_OFF)
     assert out["reason"] == "internal error: RuntimeError: unexpected"
+
+
+@pytest.mark.parametrize("args", [[], ["--bogus"]])
+def test_unresolvable_path_keeps_the_config_shape(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    def no_home() -> Path:
+        msg = "Could not determine home directory."
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(config, "config_path", no_home)
+    code, out = main_config(capsys, *args)
+    assert out["path"] is None
+    assert out["triggers"] == ALL_OFF
+    assert (code, out["status"]) == ((5, "error") if not args else (2, "usage-error"))
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -805,19 +838,28 @@ _ALWAYS_JSON = ("preflight", "validate", "config", "status", "wait", "result", "
     sp.add_argument("--format", choices=("text", "json"), default="json")
 ```
 
-4. Add these two functions directly above `_emit_any`:
+4. Add these three functions directly above `_emit_any`:
 
 ```python
 def _config_object(
-    status: str, code: int, reason: Optional[str], triggers: dict[str, bool]
+    status: str, code: int, reason: Optional[str], path: Optional[Path], triggers: dict[str, bool]
 ) -> dict[str, object]:
     return {
         "status": status,
         "exitCode": code,
         "reason": reason,
-        "path": str(config.config_path()),
+        "path": None if path is None else str(path),
         "triggers": triggers,
     }
+
+
+def _config_path_or_none() -> Optional[Path]:
+    # The error path must print its line even when the path itself is what
+    # failed (Path.home() raises without HOME or a passwd entry).
+    try:
+        return config.config_path()
+    except Exception:  # noqa: BLE001 - the JSON contract must hold on every path.
+        return None
 
 
 def _config(args: argparse.Namespace) -> int:
@@ -835,7 +877,7 @@ def _config(args: argparse.Namespace) -> int:
     except config.ConfigError as exc:
         status, reason, triggers = exc.status, exc.reason, config.all_off()
     code = contract.STATUS_EXIT[status]
-    _print_final(_config_object(status, code, reason, triggers))
+    _print_final(_config_object(status, code, reason, path, triggers))
     return code
 ```
 
@@ -843,9 +885,9 @@ def _config(args: argparse.Namespace) -> int:
 
 ```python
     if command == "config":
-        _print_final(
-            _config_object(result.status, result.exit_code, result.reason, config.all_off())
-        )
+        path = _config_path_or_none()
+        triggers = config.all_off()
+        _print_final(_config_object(result.status, result.exit_code, result.reason, path, triggers))
         return result.exit_code
 ```
 
@@ -878,11 +920,260 @@ git commit -m "feat: add agy-hp config to read and set the triggers"
 
 ---
 
-### Task 3: `session-context` and the SessionStart hook
+### Task 3: `review --staged`
+
+**Risk tier:** high — changes the hardened review-diff builder, whose git hardening and Read-rule exclusions are a security boundary.
+
+**Depends on:** none
+
+**Files:**
+- Modify: `plugins/agy-hp/lib/agy_hp/gitdiff.py:249-360` (`build_review_diff`)
+- Modify: `plugins/agy-hp/lib/agy_hp/cli.py` (`_parser` review options, `_review_prompt`)
+- Modify: `plugins/agy-hp/commands/review.md`
+- Modify: `tests/test_gitdiff.py`, `tests/test_cli.py`, `tests/test_commands.py`
+
+**Interfaces:**
+- Consumes: nothing from other tasks.
+- Produces: `gitdiff.build_review_diff(root: Path, base: Optional[str], patterns: Optional[Sequence[str]], *, staged: bool = False) -> ReviewDiff`; `agy-hp review --staged` (mutually exclusive with `--base`). Task 4's commit procedure text calls `review --staged --schema builtin:review`.
+
+**Mirror:** `tests/test_gitdiff.py:41-81` for diff tests, `tests/test_cli.py:695-706` (`test_review`) for the shim-level review test.
+
+- [ ] **Step 1: Write the failing tests**
+
+Append to `tests/test_gitdiff.py`:
+
+```python
+def test_staged_diff_has_only_the_index(repo: Path) -> None:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    (repo / "a.txt").write_text("unstaged\n")
+    (repo / "new.txt").write_text("untracked\n")
+    (repo / "added.txt").write_text("staged new file\n")
+    _git(repo, "add", "added.txt")
+    diff = gitdiff.build_review_diff(repo, None, [], staged=True)
+    assert "+staged" in diff.text
+    assert "+staged new file" in diff.text
+    assert "unstaged" not in diff.text
+    assert "untracked" not in diff.text
+
+
+def test_staged_diff_excludes_read_rule_paths(repo: Path) -> None:
+    (repo / "a.txt").write_text("visible\n")
+    (repo / ".env").write_text("SECRET=1\n")
+    _git(repo, "add", "a.txt", ".env")
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=True)
+    assert "SECRET" not in diff.text
+    assert "+visible" in diff.text
+    assert diff.excluded == (".env",)
+
+
+def test_empty_index_is_usage_error(repo: Path) -> None:
+    (repo / "a.txt").write_text("unstaged only\n")
+    (repo / "new.txt").write_text("untracked\n")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [], staged=True)
+    assert (info.value.status, info.value.reason) == ("usage-error", "no staged changes to review")
+
+
+def test_staged_with_base_is_usage_error(repo: Path) -> None:
+    (repo / "a.txt").write_text("x\n")
+    _git(repo, "add", "a.txt")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, "main", [], staged=True)
+    assert info.value.status == "usage-error"
+
+
+def test_staged_diff_before_the_first_commit(tmp_path: Path) -> None:
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    _git(fresh, "init", "-q", "-b", "main")
+    (fresh / "first.txt").write_text("first\n")
+    _git(fresh, "add", "first.txt")
+    diff = gitdiff.build_review_diff(fresh, None, [], staged=True)
+    assert "+first" in diff.text
+```
+
+Append to `tests/test_cli.py` (after `test_review`):
+
+```python
+@pytest.mark.usefixtures("fake_agy")
+def test_review_staged_sends_only_the_index(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    code, out = run_json("review", "--format", "json", "--staged")
+    assert (code, out["status"], out["reason"]) == (2, "usage-error", "no staged changes to review")
+    (project / "a.txt").write_text("staged\n")
+    subprocess.run(["git", "-C", str(project), "add", "a.txt"], check=True, capture_output=True)
+    (project / "a.txt").write_text("unstaged\n")
+    code, out = run_json("review", "--format", "json", "--staged")
+    assert (code, out["status"]) == (0, "ok")
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    assert "+staged" in argv[1]
+    assert "unstaged" not in argv[1]
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_review_staged_with_base_is_usage_error() -> None:
+    code, out = run_json("review", "--format", "json", "--staged", "--base", "main")
+    assert (code, out["status"]) == (2, "usage-error")
+    assert set(out) == KEYS
+```
+
+Append to `tests/test_commands.py`:
+
+```python
+def test_review_lists_staged() -> None:
+    head, _, body = _body("review").partition("\n---\n")
+    assert "--staged]" in head
+    assert "`--staged`" in body
+    assert "no staged changes to review" in body
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `.venv/bin/pytest tests/test_gitdiff.py tests/test_cli.py tests/test_commands.py -q -k "staged"`
+Expected: FAIL with `TypeError: build_review_diff() got an unexpected keyword argument 'staged'`, `unrecognized arguments: --staged`, and the missing `[--staged]` hint.
+
+- [ ] **Step 3: Teach `build_review_diff` the staged mode**
+
+In `plugins/agy-hp/lib/agy_hp/gitdiff.py`, change the signature and docstring:
+
+```python
+def build_review_diff(
+    root: Path, base: Optional[str], patterns: Optional[Sequence[str]], *, staged: bool = False
+) -> ReviewDiff:
+    """Build the diff ``review`` sends to agy.
+
+    With ``base``: changes since the merge base (committed and uncommitted).
+    Without it: ``git diff HEAD``. Untracked, non-ignored files are appended
+    as new-file diffs without touching the index. With ``staged``: the index
+    against ``HEAD`` only (``git diff --cached``), with no untracked files.
+    Paths matching a Claude Read rule are excluded.
+
+    :param root: Repository root.
+    :param base: Base ref, or ``None``.
+    :param patterns: Patterns from :func:`guards.read_patterns`.
+    :param staged: Review the staged changes only; excludes ``base``.
+    :returns: The diff.
+    :raises guards.Blocked: When a Claude Read rule is malformed.
+    :raises DiffError: Not a repository, bad base, ``staged`` with ``base``,
+        empty diff, or git failure.
+    """
+```
+
+Directly after the `if patterns is None:` block, add:
+
+```python
+    if staged and base is not None:
+        msg = "--staged cannot be combined with --base"
+        raise DiffError(_USAGE, msg)
+```
+
+After the `if base is not None:` block that sets `target`, add:
+
+```python
+    # --cached compares the index with HEAD, or with the empty tree before
+    # the first commit, so the review covers exactly what a commit would take.
+    revs = ("--cached",) if staged else (target,)
+```
+
+In the `tracked = _split_z(_git(top, "diff", "--name-only", "-z", *SAFE_DIFF, target, "--", ...))` call and in the content diff `_git(top, "diff", *SAFE_DIFF, target, "--", ".", *exclude_specs, ...)`, replace `target` with `*revs`.
+
+Replace the untracked listing with:
+
+```python
+    untracked = (
+        []
+        if staged
+        else [
+            p
+            for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+            if not p.endswith("/")
+        ]
+    )
+```
+
+keeping the existing comment about nested repositories above it. Replace the final empty check with:
+
+```python
+    if not text.strip():
+        msg = (
+            "no staged changes to review"
+            if staged
+            else "there is nothing to review: the diff is empty"
+        )
+        raise DiffError(_USAGE, msg)
+```
+
+- [ ] **Step 4: Add the CLI option**
+
+In `plugins/agy-hp/lib/agy_hp/cli.py` `_parser()`, replace
+
+```python
+        else:
+            sp.add_argument("--base")
+            sp.add_argument("--focus")
+```
+
+with
+
+```python
+        else:
+            # Exclusive in the parser so a background launch refuses the pair
+            # at once instead of reporting it as the job's result.
+            source = sp.add_mutually_exclusive_group()
+            source.add_argument("--base")
+            source.add_argument(
+                "--staged", action="store_true", help="review only the staged changes"
+            )
+            sp.add_argument("--focus")
+```
+
+In `_review_prompt`, change the first line to:
+
+```python
+    diff = gitdiff.build_review_diff(root, args.base, patterns, staged=args.staged)
+```
+
+- [ ] **Step 5: Update `review.md`**
+
+In `plugins/agy-hp/commands/review.md`:
+
+- Change the `argument-hint` line to:
+
+```
+argument-hint: "[--base REF | --staged] [--background] [--input FILE]... [--schema S] [--model M] [--effort E] [--timeout N] [focus]"
+```
+
+- Change the known-options sentence to: ``Take the known options in turn: `--base REF`, `--staged`, `--background`, `--input FILE` (any number of times), `--schema S`, `--model M`, `--effort E`, `--timeout N`.``
+- After that paragraph's last sentence, add: ```--staged` reviews only the staged changes and cannot be combined with `--base`.``
+- Change both "For an empty diff, also suggest making or staging changes, or passing `--base`." sentences to: ``For an empty diff, also suggest making or staging changes, or passing `--base`; when the reason is `no staged changes to review`, suggest staging the changes with `git add`.``
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+Run: `.venv/bin/pytest tests/test_gitdiff.py tests/test_cli.py tests/test_commands.py -q`
+Expected: all pass.
+
+- [ ] **Step 7: Lint and type-check**
+
+Run: `ruff check plugins/agy-hp/lib/agy_hp tests && ruff format --check plugins/agy-hp/lib/agy_hp tests && mypy`
+Expected: no findings.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add plugins/agy-hp/lib/agy_hp/gitdiff.py plugins/agy-hp/lib/agy_hp/cli.py plugins/agy-hp/commands/review.md tests/test_gitdiff.py tests/test_cli.py tests/test_commands.py
+git diff --cached | python3 ~/.claude/scripts/realval-scan.py
+git commit -m "feat: add review --staged to review only the index"
+```
+
+---
+
+### Task 4: `session-context` and the SessionStart hook
 
 **Risk tier:** standard — new module and a new first branch in `main`; the injected text shapes Claude's behaviour.
 
-**Depends on:** Task 1
+**Depends on:** Task 1, Task 3
 
 **Files:**
 - Create: `plugins/agy-hp/lib/agy_hp/session_context.py`
@@ -892,7 +1183,7 @@ git commit -m "feat: add agy-hp config to read and set the triggers"
 - Modify: `tests/test_commands.py` (hook content test)
 
 **Interfaces:**
-- Consumes: `config.TRIGGERS`, `config.config_path()`, `config.read_triggers(path)`, `config.ConfigError` from Task 1; `locate.shim_path() -> Path`.
+- Consumes: `config.TRIGGERS`, `config.config_path()`, `config.read_triggers(path)`, `config.ConfigError` from Task 1; `locate.shim_path() -> Path`; `review --staged` from Task 3, which the commit procedure calls.
 - Produces:
   - `session_context.build_context(triggers: Mapping[str, bool], shim: str) -> Optional[str]` (`None` when every trigger is off)
   - `session_context.hook_output(text: str) -> str` (one JSON object, no trailing newline)
@@ -1014,13 +1305,36 @@ def test_shim_names_exactly_the_enabled_triggers() -> None:
     assert HEADINGS["stuck"] not in text
 
 
-@pytest.mark.parametrize("content", ["{broken", '{"schema": 2}', "[1]", "x" * 70000])
-def test_shim_is_silent_on_a_malformed_config(content: str) -> None:
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"{broken",
+        b'{"schema": 1, "triggers": {"\xff": true}}',
+        b"[1]",
+        b'{"schema": 2}',
+        b'{"schema": 1, "triggers": []}',
+        b'{"schema": 1, "triggers": {"commit": "yes"}}',
+        b"x" * 70000,
+    ],
+)
+def test_shim_is_silent_on_a_malformed_config(content: bytes) -> None:
     path = config.config_path()
     path.parent.mkdir(parents=True, mode=0o700)
-    path.write_text(content)
+    path.write_bytes(content)
     proc = _run()
-    assert (proc.returncode, proc.stdout) == (0, "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_shim_is_silent_on_a_non_regular_config(kind: str) -> None:
+    path = config.config_path()
+    path.parent.mkdir(parents=True, mode=0o700)
+    if kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.mkdir()
+    proc = _run()
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
 
 
 def test_shim_is_silent_on_a_symlinked_config(tmp_path: Path) -> None:
@@ -1030,7 +1344,7 @@ def test_shim_is_silent_on_a_symlinked_config(tmp_path: Path) -> None:
     path.parent.mkdir(parents=True, mode=0o700)
     path.symlink_to(target)
     proc = _run()
-    assert (proc.returncode, proc.stdout) == (0, "")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
 
 
 def _main(capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
@@ -1341,260 +1655,11 @@ git commit -m "feat: add the agy-hp SessionStart hook for enabled triggers"
 
 ---
 
-### Task 4: `review --staged`
-
-**Risk tier:** standard — changes the hardened review-diff builder and the review command file.
-
-**Depends on:** none
-
-**Files:**
-- Modify: `plugins/agy-hp/lib/agy_hp/gitdiff.py:249-360` (`build_review_diff`)
-- Modify: `plugins/agy-hp/lib/agy_hp/cli.py` (`_parser` review options, `_review_prompt`)
-- Modify: `plugins/agy-hp/commands/review.md`
-- Modify: `tests/test_gitdiff.py`, `tests/test_cli.py`, `tests/test_commands.py`
-
-**Interfaces:**
-- Consumes: nothing from other tasks.
-- Produces: `gitdiff.build_review_diff(root: Path, base: Optional[str], patterns: Optional[Sequence[str]], *, staged: bool = False) -> ReviewDiff`; `agy-hp review --staged` (mutually exclusive with `--base`). Task 3's commit procedure text calls `review --staged --schema builtin:review`.
-
-**Mirror:** `tests/test_gitdiff.py:41-81` for diff tests, `tests/test_cli.py:695-706` (`test_review`) for the shim-level review test.
-
-- [ ] **Step 1: Write the failing tests**
-
-Append to `tests/test_gitdiff.py`:
-
-```python
-def test_staged_diff_has_only_the_index(repo: Path) -> None:
-    (repo / "a.txt").write_text("staged\n")
-    _git(repo, "add", "a.txt")
-    (repo / "a.txt").write_text("unstaged\n")
-    (repo / "new.txt").write_text("untracked\n")
-    (repo / "added.txt").write_text("staged new file\n")
-    _git(repo, "add", "added.txt")
-    diff = gitdiff.build_review_diff(repo, None, [], staged=True)
-    assert "+staged" in diff.text
-    assert "+staged new file" in diff.text
-    assert "unstaged" not in diff.text
-    assert "untracked" not in diff.text
-
-
-def test_staged_diff_excludes_read_rule_paths(repo: Path) -> None:
-    (repo / "a.txt").write_text("visible\n")
-    (repo / ".env").write_text("SECRET=1\n")
-    _git(repo, "add", "a.txt", ".env")
-    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=True)
-    assert "SECRET" not in diff.text
-    assert "+visible" in diff.text
-    assert diff.excluded == (".env",)
-
-
-def test_empty_index_is_usage_error(repo: Path) -> None:
-    (repo / "a.txt").write_text("unstaged only\n")
-    (repo / "new.txt").write_text("untracked\n")
-    with pytest.raises(gitdiff.DiffError) as info:
-        gitdiff.build_review_diff(repo, None, [], staged=True)
-    assert (info.value.status, info.value.reason) == ("usage-error", "no staged changes to review")
-
-
-def test_staged_with_base_is_usage_error(repo: Path) -> None:
-    (repo / "a.txt").write_text("x\n")
-    _git(repo, "add", "a.txt")
-    with pytest.raises(gitdiff.DiffError) as info:
-        gitdiff.build_review_diff(repo, "main", [], staged=True)
-    assert info.value.status == "usage-error"
-
-
-def test_staged_diff_before_the_first_commit(tmp_path: Path) -> None:
-    fresh = tmp_path / "fresh"
-    fresh.mkdir()
-    _git(fresh, "init", "-q", "-b", "main")
-    (fresh / "first.txt").write_text("first\n")
-    _git(fresh, "add", "first.txt")
-    diff = gitdiff.build_review_diff(fresh, None, [], staged=True)
-    assert "+first" in diff.text
-```
-
-Append to `tests/test_cli.py` (after `test_review`):
-
-```python
-@pytest.mark.usefixtures("fake_agy")
-def test_review_staged_sends_only_the_index(project: Path, tmp_path: Path) -> None:
-    _init_repo(project)
-    code, out = run_json("review", "--format", "json", "--staged")
-    assert (code, out["status"], out["reason"]) == (2, "usage-error", "no staged changes to review")
-    (project / "a.txt").write_text("staged\n")
-    subprocess.run(["git", "-C", str(project), "add", "a.txt"], check=True, capture_output=True)
-    (project / "a.txt").write_text("unstaged\n")
-    code, out = run_json("review", "--format", "json", "--staged")
-    assert (code, out["status"]) == (0, "ok")
-    argv = recorded(tmp_path)["argv"]
-    assert isinstance(argv, list)
-    assert "+staged" in argv[1]
-    assert "unstaged" not in argv[1]
-
-
-@pytest.mark.usefixtures("fake_agy", "project")
-def test_review_staged_with_base_is_usage_error() -> None:
-    code, out = run_json("review", "--format", "json", "--staged", "--base", "main")
-    assert (code, out["status"]) == (2, "usage-error")
-    assert set(out) == KEYS
-```
-
-Append to `tests/test_commands.py`:
-
-```python
-def test_review_lists_staged() -> None:
-    head, _, body = _body("review").partition("\n---\n")
-    assert "--staged]" in head
-    assert "`--staged`" in body
-    assert "no staged changes to review" in body
-```
-
-- [ ] **Step 2: Run the tests to verify they fail**
-
-Run: `.venv/bin/pytest tests/test_gitdiff.py tests/test_cli.py tests/test_commands.py -q -k "staged"`
-Expected: FAIL with `TypeError: build_review_diff() got an unexpected keyword argument 'staged'`, `unrecognized arguments: --staged`, and the missing `[--staged]` hint.
-
-- [ ] **Step 3: Teach `build_review_diff` the staged mode**
-
-In `plugins/agy-hp/lib/agy_hp/gitdiff.py`, change the signature and docstring:
-
-```python
-def build_review_diff(
-    root: Path, base: Optional[str], patterns: Optional[Sequence[str]], *, staged: bool = False
-) -> ReviewDiff:
-    """Build the diff ``review`` sends to agy.
-
-    With ``base``: changes since the merge base (committed and uncommitted).
-    Without it: ``git diff HEAD``. Untracked, non-ignored files are appended
-    as new-file diffs without touching the index. With ``staged``: the index
-    against ``HEAD`` only (``git diff --cached``), with no untracked files.
-    Paths matching a Claude Read rule are excluded.
-
-    :param root: Repository root.
-    :param base: Base ref, or ``None``.
-    :param patterns: Patterns from :func:`guards.read_patterns`.
-    :param staged: Review the staged changes only; excludes ``base``.
-    :returns: The diff.
-    :raises guards.Blocked: When a Claude Read rule is malformed.
-    :raises DiffError: Not a repository, bad base, ``staged`` with ``base``,
-        empty diff, or git failure.
-    """
-```
-
-Directly after the `if patterns is None:` block, add:
-
-```python
-    if staged and base is not None:
-        msg = "--staged cannot be combined with --base"
-        raise DiffError(_USAGE, msg)
-```
-
-After the `if base is not None:` block that sets `target`, add:
-
-```python
-    # --cached compares the index with HEAD, or with the empty tree before
-    # the first commit, so the review covers exactly what a commit would take.
-    revs = ("--cached",) if staged else (target,)
-```
-
-In the `tracked = _split_z(_git(top, "diff", "--name-only", "-z", *SAFE_DIFF, target, "--", ...))` call and in the content diff `_git(top, "diff", *SAFE_DIFF, target, "--", ".", *exclude_specs, ...)`, replace `target` with `*revs`.
-
-Replace the untracked listing with:
-
-```python
-    untracked = (
-        []
-        if staged
-        else [
-            p
-            for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
-            if not p.endswith("/")
-        ]
-    )
-```
-
-keeping the existing comment about nested repositories above it. Replace the final empty check with:
-
-```python
-    if not text.strip():
-        msg = (
-            "no staged changes to review"
-            if staged
-            else "there is nothing to review: the diff is empty"
-        )
-        raise DiffError(_USAGE, msg)
-```
-
-- [ ] **Step 4: Add the CLI option**
-
-In `plugins/agy-hp/lib/agy_hp/cli.py` `_parser()`, replace
-
-```python
-        else:
-            sp.add_argument("--base")
-            sp.add_argument("--focus")
-```
-
-with
-
-```python
-        else:
-            # Exclusive in the parser so a background launch refuses the pair
-            # at once instead of reporting it as the job's result.
-            source = sp.add_mutually_exclusive_group()
-            source.add_argument("--base")
-            source.add_argument(
-                "--staged", action="store_true", help="review only the staged changes"
-            )
-            sp.add_argument("--focus")
-```
-
-In `_review_prompt`, change the first line to:
-
-```python
-    diff = gitdiff.build_review_diff(root, args.base, patterns, staged=args.staged)
-```
-
-- [ ] **Step 5: Update `review.md`**
-
-In `plugins/agy-hp/commands/review.md`:
-
-- Change the `argument-hint` line to:
-
-```
-argument-hint: "[--base REF | --staged] [--background] [--input FILE]... [--schema S] [--model M] [--effort E] [--timeout N] [focus]"
-```
-
-- Change the known-options sentence to: ``Take the known options in turn: `--base REF`, `--staged`, `--background`, `--input FILE` (any number of times), `--schema S`, `--model M`, `--effort E`, `--timeout N`.``
-- After that paragraph's last sentence, add: ```--staged` reviews only the staged changes and cannot be combined with `--base`.``
-- Change both "For an empty diff, also suggest making or staging changes, or passing `--base`." sentences to: ``For an empty diff, also suggest making or staging changes, or passing `--base`; when the reason is `no staged changes to review`, suggest staging the changes with `git add`.``
-
-- [ ] **Step 6: Run the tests to verify they pass**
-
-Run: `.venv/bin/pytest tests/test_gitdiff.py tests/test_cli.py tests/test_commands.py -q`
-Expected: all pass.
-
-- [ ] **Step 7: Lint and type-check**
-
-Run: `ruff check plugins/agy-hp/lib/agy_hp tests && ruff format --check plugins/agy-hp/lib/agy_hp tests && mypy`
-Expected: no findings.
-
-- [ ] **Step 8: Commit**
-
-```bash
-git add plugins/agy-hp/lib/agy_hp/gitdiff.py plugins/agy-hp/lib/agy_hp/cli.py plugins/agy-hp/commands/review.md tests/test_gitdiff.py tests/test_cli.py tests/test_commands.py
-git diff --cached | python3 ~/.claude/scripts/realval-scan.py
-git commit -m "feat: add review --staged to review only the index"
-```
-
----
-
 ### Task 5: Setup flow and manifest descriptions
 
 **Risk tier:** standard — rewrites the setup command file that asks the user and writes the config.
 
-**Depends on:** Task 2, Task 3
+**Depends on:** Task 2, Task 4
 
 **Files:**
 - Modify: `plugins/agy-hp/commands/setup.md`
@@ -1603,7 +1668,7 @@ git commit -m "feat: add review --staged to review only the index"
 - Modify: `tests/test_commands.py`
 
 **Interfaces:**
-- Consumes: the `agy-hp config` output shape from Task 2 (`status`, `reason`, `path`, `triggers`; refused entries carry `remove it` in `reason`); the hook from Task 3.
+- Consumes: the `agy-hp config` output shape from Task 2 (`status`, `reason`, `path`, `triggers`; refused entries carry `remove it` in `reason`); the hook from Task 4.
 - Produces: nothing other tasks use.
 
 **Mirror:** the current `plugins/agy-hp/commands/setup.md` (keep its preflight report and settings entries word for word); `tests/test_commands.py:37-42` (`test_setup_prints_both_entries`).
@@ -1740,4 +1805,14 @@ git commit -m "feat: choose agy-hp triggers in /agy-hp:setup"
 
 ## Manual acceptance (after the branch is finished)
 
-The spec's manual acceptance list (Testing > Manual acceptance) runs after a plugin update and is recorded in the hand-back, not in any task: hook delivery on startup, `/clear`, resume and compaction; each of the four triggers; a skip; and the all-off case. It also validates the two spec assumptions and the v1 `${CLAUDE_PLUGIN_ROOT}` expansion assumption.
+This is not an SDD task: it needs a plugin update, new Claude Code sessions, `/clear`, a resume and a compaction, which a subagent inside one session cannot perform. The spec places it "after a plugin update, recorded in the hand-back". The controller runs it with the user once the branch is merged and the plugin updated, and records each result (pass, fail, or not run, with what was observed) in the hand-back:
+
+1. Run `/agy-hp:setup` and turn all four triggers on. In a new session, confirm the session context names all four triggers. Then run `/clear`, resume the session, and force a compaction, confirming the context is present after each.
+2. `change-done`: make a small behaviour change and watch the background review start, its findings get checked, and agy's outcome reach the report.
+3. `commit`: ask for a commit and watch `review --staged` run before it; stage one more change after the review and confirm a second review runs before the commit.
+4. `stuck`: plant a bug whose first two fixes fail and watch the diagnosis request after the second failure.
+5. `design`: ask for a design with alternatives and watch the critique request before it is presented.
+6. Say "skip agy" once and confirm the next trigger moment is skipped.
+7. Turn every trigger off with `/agy-hp:setup` and confirm a new session carries no agy-hp context.
+
+This pass also validates the spec's two assumptions (SessionStart context delivery on every source, and Claude following the procedures) and the v1 assumption that Claude Code expands `${CLAUDE_PLUGIN_ROOT}` in command files. A failed step 2 to 6 means the procedure wording in `session_context.py` is revised before release, as the spec's second assumption says.
