@@ -13,15 +13,16 @@ import os
 import re
 import selectors
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn, Optional, cast
 
-from agy_hp import guards
+from agy_hp import fsafe, guards
 from agy_hp.runner import PROMPT_CAP_BYTES
 
 if TYPE_CHECKING:
@@ -50,6 +51,10 @@ DIFF_CAP_BYTES = PROMPT_CAP_BYTES
 # the prompt cap in a large repository; this only bounds memory.
 LIST_CAP_BYTES = 64 * 1024 * 1024
 _STDERR_CAP_BYTES = 64 * 1024
+# Real indexes of very large repositories are 100-200 MB; the ceiling keeps a
+# sparse regular file at ``.git/index`` from being expanded onto disk.
+INDEX_CAP_BYTES = 1024**3
+_COPY_CHUNK_BYTES = 1024 * 1024
 # Named so the status strings are not bare literals in raise statements.
 _USAGE = "usage-error"
 _ERROR = "error"
@@ -266,20 +271,60 @@ def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
     git reads as empty. Git replaces the index by renaming a new file over
     it, so a single read sees a consistent version.
 
+    The index is repository-controlled, so it is opened without following a
+    symlink or blocking, and only a regular file up to ``INDEX_CAP_BYTES`` is
+    copied (at most the size seen on the opened descriptor).
+
     :param top: Repository top level.
     :returns: Context manager yielding ``{"GIT_INDEX_FILE": <copy>}``.
-    :raises DiffError: When git cannot locate the index.
+    :raises DiffError: When git cannot locate the index, or the index is a
+        symlink, not a regular file, or larger than ``INDEX_CAP_BYTES``.
     """
     raw = _git(top, "rev-parse", "--path-format=absolute", "--git-path", "index")
     source = Path(raw.decode("utf-8", "surrogateescape").strip())
     tmp = tempfile.mkdtemp(prefix="agy-hp-index-")
     try:
         copy = Path(tmp) / "index"
-        with suppress(FileNotFoundError):
-            shutil.copyfile(source, copy)
+        data = _read_index(source)
+        if data is not None:
+            fsafe.write_new_file(copy, data)
         yield {"GIT_INDEX_FILE": str(copy)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _read_index(source: Path) -> Optional[bytes]:
+    """Read the index through one descriptor, or ``None`` if it does not exist."""
+    # O_NONBLOCK keeps a FIFO from blocking the open; O_NOFOLLOW refuses a
+    # symlink (for example to /dev/zero).
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        msg = f"git index {source} is a symlink or cannot be opened"
+        raise DiffError(_ERROR, msg) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            msg = f"git index {source} is not a regular file"
+            raise DiffError(_ERROR, msg)
+        if st.st_size > INDEX_CAP_BYTES:
+            msg = f"git index {source} is larger than {INDEX_CAP_BYTES} bytes"
+            raise DiffError(_ERROR, msg)
+        # Never read past the size seen on this descriptor, so a file that
+        # grows after fstat cannot enlarge the copy.
+        chunks: list[bytes] = []
+        remaining = st.st_size
+        while remaining > 0:
+            chunk = os.read(fd, min(_COPY_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _collect(

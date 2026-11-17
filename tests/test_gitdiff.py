@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -460,6 +462,69 @@ def test_staged_review_leaves_the_repository_index_untouched(repo: Path) -> None
     gitdiff.build_review_diff(repo, None, [], staged=True)
     assert index.read_bytes() == before
     assert not (repo / ".git" / "index.lock").exists()
+
+
+def _staged_review_error(repo: Path, timeout: float = 10.0) -> gitdiff.DiffError:
+    """Run a staged review in a thread so a regression fails instead of hanging."""
+    outcome: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            gitdiff.build_review_diff(repo, None, [], staged=True)
+        except BaseException as exc:  # noqa: BLE001 - handed to the asserting thread
+            outcome.append(exc)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        # O_RDWR on the FIFO succeeds without a peer and wakes a blocked reader.
+        with suppress(OSError):
+            os.close(os.open(repo / ".git" / "index", os.O_RDWR | os.O_NONBLOCK))
+        thread.join(5)
+        pytest.fail("staged review hung on the index")
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], gitdiff.DiffError)
+    return outcome[0]
+
+
+def _replace_index(repo: Path) -> Path:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    index = repo / ".git" / "index"
+    index.unlink()
+    return index
+
+
+def test_fifo_index_is_refused_without_blocking(repo: Path) -> None:
+    os.mkfifo(_replace_index(repo))
+    err = _staged_review_error(repo)
+    assert err.status == "error"
+    assert "index" in err.reason
+
+
+def test_symlinked_index_to_a_device_is_refused(repo: Path) -> None:
+    _replace_index(repo).symlink_to("/dev/zero")
+    err = _staged_review_error(repo)
+    assert err.status == "error"
+    assert "index" in err.reason
+
+
+def test_symlinked_index_to_a_regular_file_is_refused(repo: Path) -> None:
+    index = _replace_index(repo)
+    target = repo / "elsewhere"
+    target.write_bytes(b"x")
+    index.symlink_to(target)
+    assert _staged_review_error(repo).status == "error"
+
+
+def test_oversized_index_is_refused(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", 8, raising=False)
+    err = _staged_review_error(repo)
+    assert err.status == "error"
+    assert "index" in err.reason
 
 
 def test_staged_with_base_is_usage_error(repo: Path) -> None:
