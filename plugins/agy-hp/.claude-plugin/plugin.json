@@ -1,5 +1,5 @@
 {
   "name": "agy-hp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only Antigravity CLI (agy) for Claude Code and hyperpowers: /agy-hp:setup, /agy-hp:ask, /agy-hp:review, and /agy-hp:status, /agy-hp:result, /agy-hp:cancel for background jobs. Enforces agy settings and Claude Code permissions together."
 }
