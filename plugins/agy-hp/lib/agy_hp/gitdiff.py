@@ -247,21 +247,24 @@ def repo_root(start: Path) -> Optional[Path]:
 
 
 def build_review_diff(
-    root: Path, base: Optional[str], patterns: Optional[Sequence[str]]
+    root: Path, base: Optional[str], patterns: Optional[Sequence[str]], *, staged: bool = False
 ) -> ReviewDiff:
     """Build the diff ``review`` sends to agy.
 
     With ``base``: changes since the merge base (committed and uncommitted).
     Without it: ``git diff HEAD``. Untracked, non-ignored files are appended
-    as new-file diffs without touching the index. Paths matching a Claude
-    Read rule are excluded.
+    as new-file diffs without touching the index. With ``staged``: the index
+    against ``HEAD`` only (``git diff --cached``), with no untracked files.
+    Paths matching a Claude Read rule are excluded.
 
     :param root: Repository root.
     :param base: Base ref, or ``None``.
     :param patterns: Patterns from :func:`guards.read_patterns`.
+    :param staged: Review the staged changes only; excludes ``base``.
     :returns: The diff.
     :raises guards.Blocked: When a Claude Read rule is malformed.
-    :raises DiffError: Not a repository, bad base, empty diff, or git failure.
+    :raises DiffError: Not a repository, bad base, ``staged`` with ``base``,
+        empty diff, or git failure.
     """
     if patterns is None:
         msg = (
@@ -270,6 +273,9 @@ def build_review_diff(
             "so review diffs are refused"
         )
         raise guards.Blocked(msg)
+    if staged and base is not None:
+        msg = "--staged cannot be combined with --base"
+        raise DiffError(_USAGE, msg)
     # Paths from --name-only are relative to the top level, so everything
     # below runs from there.
     top = repo_root(root)
@@ -286,6 +292,9 @@ def build_review_diff(
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
         target = proc.stdout.decode().strip()
+    # --cached compares the index with HEAD, or with the empty tree before
+    # the first commit, so the review covers exactly what a commit would take.
+    revs = ("--cached",) if staged else (target,)
     # The spec lists drivers before each diff that reads the working tree, so
     # every such call below takes a fresh listing.
     tracked = _split_z(
@@ -295,7 +304,7 @@ def build_review_diff(
             "--name-only",
             "-z",
             *SAFE_DIFF,
-            target,
+            *revs,
             "--",
             overrides=filter_overrides(top),
         )
@@ -307,11 +316,15 @@ def build_review_diff(
     # A nested repository is listed as "sub/". Diffing /dev/null against a
     # directory compares "sub/null", a path the Read check below never sees,
     # so such entries are skipped.
-    untracked = [
-        p
-        for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
-        if not p.endswith("/")
-    ]
+    untracked = (
+        []
+        if staged
+        else [
+            p
+            for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+            if not p.endswith("/")
+        ]
+    )
     excluded = tuple(
         p for p in [*tracked, *untracked] if guards.path_matches(str(top / p), patterns)
     )
@@ -324,7 +337,7 @@ def build_review_diff(
             top,
             "diff",
             *SAFE_DIFF,
-            target,
+            *revs,
             "--",
             ".",
             *exclude_specs,
@@ -355,6 +368,10 @@ def build_review_diff(
         parts.append(part)
     text = b"".join(parts).decode("utf-8", "replace")
     if not text.strip():
-        msg = "there is nothing to review: the diff is empty"
+        msg = (
+            "no staged changes to review"
+            if staged
+            else "there is nothing to review: the diff is empty"
+        )
         raise DiffError(_USAGE, msg)
     return ReviewDiff(text, excluded)

@@ -126,7 +126,13 @@ def _parser() -> _Parser:
             sp.add_argument("--prompt-file")
             sp.add_argument("text", nargs="*")
         else:
-            sp.add_argument("--base")
+            # Exclusive in the parser so a background launch refuses the pair
+            # at once instead of reporting it as the job's result.
+            source = sp.add_mutually_exclusive_group()
+            source.add_argument("--base")
+            source.add_argument(
+                "--staged", action="store_true", help="review only the staged changes"
+            )
             sp.add_argument("--focus")
     return parser
 
@@ -325,7 +331,7 @@ def _ask_prompt(args: argparse.Namespace, patterns: Optional[list[str]]) -> str:
 def _review_prompt(
     args: argparse.Namespace, root: Path, patterns: Optional[list[str]]
 ) -> tuple[str, tuple[str, ...]]:
-    diff = gitdiff.build_review_diff(root, args.base, patterns)
+    diff = gitdiff.build_review_diff(root, args.base, patterns, staged=args.staged)
     focus = f"Focus: {args.focus}\n\n" if args.focus else ""
     head = f"{REVIEW_PROMPT}\n\n{focus}"
     tail = f"Diff:\n{FENCE}diff\n{diff.text}\n{FENCE}\n"

@@ -706,6 +706,29 @@ def test_review(project: Path, tmp_path: Path) -> None:
     assert "+two" in argv[1]
 
 
+@pytest.mark.usefixtures("fake_agy")
+def test_review_staged_sends_only_the_index(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    code, out = run_json("review", "--format", "json", "--staged")
+    assert (code, out["status"], out["reason"]) == (2, "usage-error", "no staged changes to review")
+    (project / "a.txt").write_text("staged\n")
+    subprocess.run(["git", "-C", str(project), "add", "a.txt"], check=True, capture_output=True)
+    (project / "a.txt").write_text("unstaged\n")
+    code, out = run_json("review", "--format", "json", "--staged")
+    assert (code, out["status"]) == (0, "ok")
+    argv = recorded(tmp_path)["argv"]
+    assert isinstance(argv, list)
+    assert "+staged" in argv[1]
+    assert "unstaged" not in argv[1]
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_review_staged_with_base_is_usage_error() -> None:
+    code, out = run_json("review", "--format", "json", "--staged", "--base", "main")
+    assert (code, out["status"]) == (2, "usage-error")
+    assert set(out) == KEYS
+
+
 @pytest.mark.parametrize("args", [["preflight", "--bogus"], ["validate", "--format", "xml"]])
 @pytest.mark.usefixtures("fake_agy", "project")
 def test_preflight_validate_usage_errors_are_json(args: list[str]) -> None:

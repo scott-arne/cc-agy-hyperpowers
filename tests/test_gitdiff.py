@@ -401,3 +401,53 @@ def test_untracked_nested_repo_is_skipped(repo: Path) -> None:
     diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / "sub" / "null")])
     assert "NESTED-SECRET" not in diff.text
     assert "+two" in diff.text
+
+
+def test_staged_diff_has_only_the_index(repo: Path) -> None:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    (repo / "a.txt").write_text("unstaged\n")
+    (repo / "new.txt").write_text("untracked\n")
+    (repo / "added.txt").write_text("staged new file\n")
+    _git(repo, "add", "added.txt")
+    diff = gitdiff.build_review_diff(repo, None, [], staged=True)
+    assert "+staged" in diff.text
+    assert "+staged new file" in diff.text
+    assert "unstaged" not in diff.text
+    assert "untracked" not in diff.text
+
+
+def test_staged_diff_excludes_read_rule_paths(repo: Path) -> None:
+    (repo / "a.txt").write_text("visible\n")
+    (repo / ".env").write_text("SECRET=1\n")
+    _git(repo, "add", "a.txt", ".env")
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=True)
+    assert "SECRET" not in diff.text
+    assert "+visible" in diff.text
+    assert diff.excluded == (".env",)
+
+
+def test_empty_index_is_usage_error(repo: Path) -> None:
+    (repo / "a.txt").write_text("unstaged only\n")
+    (repo / "new.txt").write_text("untracked\n")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [], staged=True)
+    assert (info.value.status, info.value.reason) == ("usage-error", "no staged changes to review")
+
+
+def test_staged_with_base_is_usage_error(repo: Path) -> None:
+    (repo / "a.txt").write_text("x\n")
+    _git(repo, "add", "a.txt")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, "main", [], staged=True)
+    assert info.value.status == "usage-error"
+
+
+def test_staged_diff_before_the_first_commit(tmp_path: Path) -> None:
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    _git(fresh, "init", "-q", "-b", "main")
+    (fresh / "first.txt").write_text("first\n")
+    _git(fresh, "add", "first.txt")
+    diff = gitdiff.build_review_diff(fresh, None, [], staged=True)
+    assert "+first" in diff.text

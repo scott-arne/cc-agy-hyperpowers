@@ -122,3 +122,10 @@ def test_result_reads_long_answers_with_the_read_tool() -> None:
     body = _body("result")
     assert "with the Read tool, not another Bash call" in body
     assert "without the line numbers" in body
+
+
+def test_review_lists_staged() -> None:
+    head, _, body = _body("review").partition("\n---\n")
+    assert "--staged]" in head
+    assert "`--staged`" in body
+    assert "no staged changes to review" in body
