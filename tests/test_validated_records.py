@@ -20,9 +20,9 @@ def _fp(path: str = "/x/agy", version: str = "1.6.0") -> locate.Fingerprint:
     return locate.Fingerprint(path, 10, 20, version)
 
 
-def test_constant_supports_1_5_8_and_1_5_9() -> None:
-    assert {"1.5.8", "1.5.9"} == locate.SUPPORTED_VERSIONS
-    for version in ("1.5.8", "1.5.9"):
+def test_constant_supports_1_5_8_to_1_5_10() -> None:
+    assert {"1.5.8", "1.5.9", "1.5.10"} == locate.SUPPORTED_VERSIONS
+    for version in ("1.5.8", "1.5.9", "1.5.10"):
         assert locate.support_status(_fp(version=version)) == (True, None)
 
 

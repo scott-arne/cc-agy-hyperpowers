@@ -171,7 +171,7 @@ timeout, and has no way to select the agy binary.
   content a deny rule covers; for diagnostics, `reason` already carries
   the first line of `stderr.txt` for an `error` run.
 
-## Measured agy behaviour (agy 1.5.7, 1.5.8 and 1.5.9, spikes of 2026-11-12, 2026-11-13 and 2026-11-14)
+## Measured agy behaviour (agy 1.5.7 to 1.5.10, spikes of 2026-11-12, 2026-11-13 and 2026-11-14, live suite of 2026-11-17)
 
 1. Headless `-p` with `toolPermission: request-review`: a tool outside the
    allow list is auto-denied, the process exits **0**, and the final text
@@ -228,7 +228,9 @@ timeout, and has no way to select the agy binary.
     generation exists.
 11. agy auto-updates: the binary moved from 1.5.7 to 1.5.8 between
     2026-11-12 and 2026-11-13 without user action. It moved again, to 1.5.9, by
-    2026-11-14.
+    2026-11-14, and to 1.5.10 on 2026-11-17. On 1.5.10 the tool inventory
+    matched 1.5.9's and the live suite passed unchanged, including plan
+    mode performing an allowed write (fact 3).
 12. agy warns that `--mode plan` has no effect while slash-command
     expansion is disabled.
 13. agy 1.5.8 ignores `read_file(regex:...)` deny rules: with

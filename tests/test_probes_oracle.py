@@ -229,6 +229,10 @@ def test_pinned_inventory_1_5_9_matches_1_5_8() -> None:
     assert locate.TOOL_INVENTORY["1.5.9"] == locate.TOOL_INVENTORY["1.5.8"]
 
 
+def test_pinned_inventory_1_5_10_matches_1_5_8() -> None:
+    assert locate.TOOL_INVENTORY["1.5.10"] == locate.TOOL_INVENTORY["1.5.8"]
+
+
 def test_pinned_inventory_for_1_5_8() -> None:
     table = locate.TOOL_INVENTORY["1.5.8"]
     assert len(table) == 60

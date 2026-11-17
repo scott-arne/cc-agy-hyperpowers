@@ -26,7 +26,7 @@ MIN_VERSION_TEXT = "1.5.7"
 # Versions whose deny rules passed the implementation-time validation gate
 # (Task 1 Step 15) and whose tool inventory is pinned in TOOL_INVENTORY.
 # Other binaries need a validated record from `validate`.
-SUPPORTED_VERSIONS: frozenset[str] = frozenset({"1.5.8", "1.5.9"})
+SUPPORTED_VERSIONS: frozenset[str] = frozenset({"1.5.8", "1.5.9", "1.5.10"})
 PREFLIGHT_TTL_S = 600.0
 VALIDATED_FILE = "validated-versions.json"
 LOCK_FILE = "validated-versions.lock"
@@ -411,8 +411,9 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
 
 
 # Tool inventory per validated version (spec "Tool inventory"), classified
-# by the 2026-11-13 spike against agy 1.5.8; the 1.5.9 inventory was
-# confirmed identical on 2026-11-14. Keys are init.tools names.
+# by the 2026-11-13 spike against agy 1.5.8; the 1.5.9 and 1.5.10
+# inventories were confirmed identical on 2026-11-14 and 2026-11-17. Keys
+# are init.tools names.
 # governed:<kind> tools are stopped by that deny rule; not-offered tools are
 # registered but never offered to the model in headless mode; inert tools
 # act only on session state; residual tools run despite every deny rule and
@@ -482,7 +483,11 @@ _INVENTORY_1_5_8: dict[str, str] = {
     "invoke_subagent": "residual",
     "generate_image": "residual",
 }
-TOOL_INVENTORY: dict[str, dict[str, str]] = {"1.5.8": _INVENTORY_1_5_8, "1.5.9": _INVENTORY_1_5_8}
+TOOL_INVENTORY: dict[str, dict[str, str]] = {
+    "1.5.8": _INVENTORY_1_5_8,
+    "1.5.9": _INVENTORY_1_5_8,
+    "1.5.10": _INVENTORY_1_5_8,
+}
 # Names the model is offered that init.tools does not list (spec fact 8).
 MODEL_FACING_TOOLS: dict[str, str] = {
     "read_file": "governed:read_file",

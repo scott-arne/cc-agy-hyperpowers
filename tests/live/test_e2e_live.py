@@ -17,7 +17,7 @@ pytestmark = [
 
 # Whether `--mode plan` withholds an allowed write, per agy version. 1.5.9
 # performs it, so the write-deny rule (fact 4) is the guarantee, not the mode.
-PLAN_MODE_DEFERS_WRITES = {"1.5.8": True, "1.5.9": False}
+PLAN_MODE_DEFERS_WRITES = {"1.5.8": True, "1.5.9": False, "1.5.10": False}
 
 SHIM = Path(__file__).resolve().parents[2] / "plugins" / "agy-hp" / "bin" / "agy-hp"
 
