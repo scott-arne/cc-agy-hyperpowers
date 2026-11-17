@@ -449,24 +449,25 @@ class _BrokenStdout:
         raise BrokenPipeError(32, "Broken pipe")
 
 
-@pytest.mark.usefixtures("fake_agy", "project")
-def test_unprintable_launch_line_cancels_the_job(
-    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("FAKE_AGY_MODE", "slow")
-    monkeypatch.setenv("FAKE_AGY_SLEEP", "30")
+def _launch_with_broken_stdout(monkeypatch: pytest.MonkeyPatch) -> tuple[int, object]:
+    """Launch in this process with a stdout that refuses every write.
+
+    :returns: The exit code and what ``sys.stdout`` was left as.
+    """
     real_stdout = sys.stdout
     monkeypatch.setattr(sys, "stdout", _BrokenStdout())
+    old = os.umask(0o022)
+    os.umask(old)
     try:
         code = cli.main(["ask", "--background", "--", "hi"])
-        swapped = sys.stdout
+        swapped: object = sys.stdout
     finally:
+        os.umask(old)  # cli.main sets umask 077 for the whole test process.
         monkeypatch.setattr(sys, "stdout", real_stdout)
-    assert code == 5
-    # Nothing may touch the broken stream again, shutdown flush included.
-    assert not isinstance(swapped, _BrokenStdout)
-    swapped.flush()
-    err = capsys.readouterr().err
+    return code, swapped
+
+
+def _assert_cancelled_job(err: str) -> None:
     (job_id,) = [i.name for i in runner.runs_root().iterdir()]
     assert job_id in err
     assert "cancelled" in err
@@ -477,3 +478,37 @@ def test_unprintable_launch_line_cancels_the_job(
     code, out = run_json("result", job_id)
     assert (code, out["status"], out["reason"]) == (143, "interrupted", "the job was cancelled")
     assert out["exitCode"] == 143
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_unprintable_launch_line_cancels_the_job(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow")
+    monkeypatch.setenv("FAKE_AGY_SLEEP", "30")
+    code, swapped = _launch_with_broken_stdout(monkeypatch)
+    assert code == 5
+    # Nothing may touch the broken stream again, shutdown flush included.
+    assert not isinstance(swapped, _BrokenStdout)
+    assert hasattr(swapped, "flush")
+    swapped.flush()
+    _assert_cancelled_job(capsys.readouterr().err)
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_unprintable_launch_line_cancels_even_without_devnull(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow")
+    monkeypatch.setenv("FAKE_AGY_SLEEP", "30")
+
+    def no_devnull(*_args: object, **_kwargs: object) -> object:
+        raise OSError(24, "Too many open files")
+
+    # Shadows the builtin for cli only.
+    monkeypatch.setattr(cli, "open", no_devnull, raising=False)
+    code, swapped = _launch_with_broken_stdout(monkeypatch)
+    assert code == 5
+    # None, which print() and the shutdown flush both skip.
+    assert swapped is None
+    _assert_cancelled_job(capsys.readouterr().err)

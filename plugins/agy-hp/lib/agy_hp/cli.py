@@ -676,15 +676,20 @@ def _launch(args: argparse.Namespace, argv: list[str]) -> int:
 
 def _cancel_unannounced(launched: background.Launched) -> int:
     """Cancel a started job whose id could not be printed; nobody else holds it."""
-    # Later writes and the shutdown flush must not hit the broken stream again.
-    sys.stdout = open(os.devnull, "w")  # noqa: SIM115, PTH123 - lives until exit
     reason = "its id could not be printed"
+    # The request comes first, so no later failure can leave the job running.
     try:
         jobs.request_cancel(jobs.read_record(launched.job_id))
     except (OSError, jobs.NoSuchJob) as exc:
         note = f"[agy-hp] job {launched.job_id} is still running: {reason}; cancel failed: {exc}"
     else:
         note = f"[agy-hp] job {launched.job_id} was cancelled: {reason}"
+    # Later writes and the shutdown flush must not hit the broken stream again.
+    try:
+        sys.stdout = open(os.devnull, "w")  # noqa: SIM115, PTH123 - lives until exit
+    except OSError:
+        # print() and the interpreter's shutdown flush both skip a None stdout.
+        sys.stdout = None
     with contextlib.suppress(OSError, ValueError):
         print(note, file=sys.stderr)
     return 5
