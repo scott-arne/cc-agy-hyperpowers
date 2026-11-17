@@ -1,6 +1,6 @@
 # agy-hp: read-only Antigravity CLI plugin for Claude Code and hyperpowers
 
-**Outcome:** implemented 2026-11-15 (2026-11-13-agy-hp.md); 18 decisions under docs/hyperpowers/decisions/.
+**Outcome:** implemented 2026-11-15 (2026-11-13-agy-hp.md); 19 decisions under docs/hyperpowers/decisions/.
 
 ## Goal
 
@@ -170,6 +170,13 @@ timeout, and has no way to select the agy binary.
   may echo tool output. Rejected: keeping those files, which can hold
   content a deny rule covers; for diagnostics, `reason` already carries
   the first line of `stderr.txt` for an `error` run.
+- **Schema answers come from `structured_output`.** Chosen: with
+  `--json-schema`, the answer that the JSON check sees and that `text` and
+  `result.md` carry is the `result` event's `structured_output` object
+  when present, and `result.response` otherwise. Rejected: extracting a
+  trailing JSON object from `response`, which guesses at agy's prose; and
+  validating `response` alone, which failed a conforming review on agy
+  1.5.10 when the model put prose about a denied read before the JSON.
 
 ## Measured agy behaviour (agy 1.5.7 to 1.5.10, spikes of 2026-11-12, 2026-11-13 and 2026-11-14, live suite of 2026-11-17)
 
@@ -755,7 +762,11 @@ the overlay is read by agy from `<run dir>/overlay.json` (`--settings
 `usage-error` before agy starts (below Linux's 128 KiB single-argument
 limit); for `review` the reason suggests a closer `--base`. `--schema FILE` adds `--json-schema <run dir>/schema.json` (the snapshot), which agy applies to
 the final result; with a schema, the final answer must parse as a JSON
-object or the run is `error`. Full JSON Schema validation of the
+object or the run is `error`. With a schema the final answer is the
+`result.structured_output` object when the event carries one, and
+`result.response` otherwise: `response` can wrap the same JSON in prose
+(measured on 1.5.10 after a denied read), while `structured_output` holds
+the object alone. Full JSON Schema validation of the
 result is out of scope for v1. The wrapper never retries or
 replays a prompt.
 
@@ -1148,7 +1159,11 @@ last run, so ordinary runs stay blocked until then.
   preflight against `AGY_BIN` in the live suite.
 - Assumption: `--json-schema` with `--output-format stream-json` makes
   `result.response` a single JSON object, validate via a live run with a
-  two-field schema.
+  two-field schema. Refuted (2026-11-17, agy 1.5.10): after a denied read
+  in a sealed review, `response` held prose followed by the JSON, and the
+  run failed the schema check. The `result` event also carries
+  `structured_output`, the object alone, which the wrapper now uses as the
+  answer when present.
 - Assumption: `sandbox.excludedCommands` accepts the bare shim path as an
   entry that matches calls with arguments. Validated (manual acceptance,
   2026-11-15): a bare path matches only the command with no arguments; the

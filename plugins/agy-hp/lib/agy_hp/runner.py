@@ -195,6 +195,22 @@ def _read(path: Path) -> str:
         return ""
 
 
+def answer_text(stream: events.Stream, *, schema: bool) -> str:
+    """Return the run's answer text.
+
+    With a schema, agy's ``structured_output`` object is the answer when
+    present: ``response`` can wrap the same JSON in prose, which would fail
+    the JSON check although agy produced a conforming object.
+
+    :param stream: The parsed stream.
+    :param schema: Whether the run passed ``--json-schema``.
+    :returns: The answer, or ``""`` when there is no result event.
+    """
+    if schema and stream.structured_output is not None:
+        return json.dumps(stream.structured_output, ensure_ascii=False)
+    return stream.result_text or ""
+
+
 def run_agy(req: RunRequest) -> RunResult:
     """Run agy once.
 
@@ -240,7 +256,7 @@ def run_agy(req: RunRequest) -> RunResult:
         argv, req.workdir, run_dir, req.timeout_s + WATCHDOG_GRACE_S, req.cancel_requested
     )
     stream = events.parse_stream(_read(run_dir / "events.jsonl"))
-    text = stream.result_text or ""
+    text = answer_text(stream, schema=req.schema is not None)
     # result.md is left to the caller: the CLI writes it only after its
     # post-run read check, so a withheld answer never reaches the disk.
     return RunResult(

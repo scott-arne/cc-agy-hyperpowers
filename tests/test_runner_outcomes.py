@@ -321,6 +321,28 @@ def test_answer_check_reason_wins(tmp_path: Path) -> None:
     )
 
 
+PROSE_THEN_JSON = 'I could not read the files.\n{"verdict": "approve"}'
+
+
+def test_answer_text_prefers_structured_output_with_a_schema() -> None:
+    stream = events.parse_stream(ev_result(PROSE_THEN_JSON, structured={"verdict": "approve"}))
+    assert json.loads(runner.answer_text(stream, schema=True)) == {"verdict": "approve"}
+
+
+def test_answer_text_keeps_the_response_without_a_schema() -> None:
+    stream = events.parse_stream(ev_result(PROSE_THEN_JSON, structured={"verdict": "approve"}))
+    assert runner.answer_text(stream, schema=False) == PROSE_THEN_JSON
+
+
+def test_answer_text_falls_back_to_the_response() -> None:
+    stream = events.parse_stream(ev_result('{"a": 1}'))
+    assert runner.answer_text(stream, schema=True) == '{"a": 1}'
+
+
+def test_answer_text_without_a_result_is_empty() -> None:
+    assert runner.answer_text(events.parse_stream(ev_init()), schema=True) == ""
+
+
 def test_answer_check_sees_unparseable_text(tmp_path: Path) -> None:
     lines = (ev_init(), ev_result("not json"))
     c = runner.classify(

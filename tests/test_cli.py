@@ -1214,6 +1214,33 @@ def test_builtin_review_schema_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
+def test_schema_answer_comes_from_structured_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Measured on agy 1.5.10: after a denied read, result.response held prose
+    # followed by the JSON, while structured_output held the object alone.
+    monkeypatch.setenv("FAKE_AGY_MODE", "custom")
+    monkeypatch.setenv("FAKE_AGY_RESPONSE", "Reads were denied.\n" + json.dumps(GOOD_REVIEW))
+    monkeypatch.setenv("FAKE_AGY_STRUCTURED", json.dumps(GOOD_REVIEW))
+    code, out = run_json(
+        "ask", "--sealed", "--format", "json", "--schema", "builtin:review", "--", "hi"
+    )
+    assert (code, out["status"]) == (0, "ok")
+    assert json.loads(str(out["text"])) == GOOD_REVIEW
+    assert json.loads(Path(str(out["resultPath"])).read_text()) == GOOD_REVIEW
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_structured_output_still_gets_the_shape_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "custom")
+    monkeypatch.setenv("FAKE_AGY_RESPONSE", json.dumps(GOOD_REVIEW))
+    monkeypatch.setenv("FAKE_AGY_STRUCTURED", json.dumps({"verdict": "approve"}))
+    code, out = run_json(
+        "ask", "--sealed", "--format", "json", "--schema", "builtin:review", "--", "hi"
+    )
+    assert (code, out["status"]) == (5, "error")
+    assert out["reason"] == "answer does not match the review schema: missing key 'findings' at $"
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
 def test_builtin_review_schema_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     bad = {**GOOD_REVIEW, "findings": [{**GOOD_REVIEW["findings"][0], "line": 0}]}
     monkeypatch.setenv("FAKE_AGY_MODE", "custom")

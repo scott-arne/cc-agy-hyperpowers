@@ -83,6 +83,23 @@ def test_first_init_and_last_result_win() -> None:
     assert stream.result_text == "two"
 
 
+def test_structured_output_object_is_kept() -> None:
+    stream = events.parse_stream(ev_result("prose then JSON", structured={"verdict": "approve"}))
+    assert stream.result_text == "prose then JSON"
+    assert stream.structured_output == {"verdict": "approve"}
+
+
+@pytest.mark.parametrize("structured", [None, [1], "text", 3])
+def test_structured_output_that_is_not_an_object_is_dropped(structured: object) -> None:
+    stream = events.parse_stream(ev_result("answer", structured=structured))
+    assert stream.structured_output is None
+
+
+def test_last_result_wins_for_structured_output() -> None:
+    lines = (ev_result("one", structured={"a": 1}), ev_result("two"))
+    assert events.parse_stream("\n".join(lines)).structured_output is None
+
+
 _TAIL = (
     "\nDo not attempt to circumvent this denial by rephrasing the command, using alternative"
     " tools/scripts (e.g. python, sh, curl), or accessing the same target resource."

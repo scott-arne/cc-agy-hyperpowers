@@ -73,6 +73,10 @@ class Stream:
     steps: tuple[ToolStep, ...]
     result_text: Optional[str]
     result_status: Optional[str]
+    # The result event's structured_output when it is an object. With
+    # --json-schema, agy puts the schema answer here; response may wrap it
+    # in prose (measured on 1.5.10).
+    structured_output: Optional[dict[str, object]] = None
 
 
 def _dict(value: object) -> dict[str, object]:
@@ -100,6 +104,7 @@ def parse_stream(text: str) -> Stream:
     steps: dict[tuple[str, int], ToolStep] = {}
     result_text: Optional[str] = None
     result_status: Optional[str] = None
+    structured: Optional[dict[str, object]] = None
     # Only "\n" ends an event: str.splitlines() also breaks on U+2028, U+2029
     # and U+0085, which JSON allows raw inside strings.
     for line in text.split("\n"):
@@ -133,7 +138,9 @@ def parse_stream(text: str) -> Stream:
         elif event == "result":
             result_text = _str(body.get("response"))
             result_status = _str(body.get("status"))
-    return Stream(init_tools, tuple(steps.values()), result_text, result_status)
+            value = body.get("structured_output")
+            structured = value if isinstance(value, dict) else None
+    return Stream(init_tools, tuple(steps.values()), result_text, result_status, structured)
 
 
 def denials(stream: Stream) -> list[Denial]:

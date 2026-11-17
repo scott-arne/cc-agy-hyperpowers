@@ -59,14 +59,12 @@ def ev_step(
     )
 
 
-def ev_result(response: str, status: str = "SUCCESS") -> str:
-    """Return an agy ``result`` event line."""
-    return json.dumps(
-        {
-            "event": "result",
-            "result": {"conversation_id": "c1", "status": status, "response": response},
-        }
-    )
+def ev_result(response: str, status: str = "SUCCESS", structured: object = None) -> str:
+    """Return an agy ``result`` event line, with ``structured_output`` when given."""
+    body: dict[str, object] = {"conversation_id": "c1", "status": status, "response": response}
+    if structured is not None:
+        body["structured_output"] = structured
+    return json.dumps({"event": "result", "result": body})
 
 
 FAKE_AGY = '''#!{python}
@@ -96,7 +94,10 @@ def step(index, tool, state, parameters, error=None):
 
 
 def result(response):
-    emit("result", {{"conversation_id": "c1", "status": "SUCCESS", "response": response}})
+    body = {{"conversation_id": "c1", "status": "SUCCESS", "response": response}}
+    if os.environ.get("FAKE_AGY_STRUCTURED"):
+        body["structured_output"] = json.loads(os.environ["FAKE_AGY_STRUCTURED"])
+    emit("result", body)
 
 
 args = sys.argv[1:]
