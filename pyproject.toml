@@ -48,3 +48,26 @@ strict = true
 mypy_path = "plugins/agy-hp/lib:tests"
 files = ["plugins/agy-hp/lib", "tests"]
 explicit_package_bases = true
+
+# vrzn keeps these four version strings in step; bump with `vrzn -y bump <part>`.
+[[tool.vrzn.locations]]
+file = "pyproject.toml"
+type = "pyproject-version"
+
+[[tool.vrzn.locations]]
+file = "plugins/agy-hp/.claude-plugin/plugin.json"
+type = "package-json"
+label = "plugin manifest"
+
+# marketplace.json carries two versions, so each template anchors on its neighbour.
+[[tool.vrzn.locations]]
+file = ".claude-plugin/marketplace.json"
+type = "custom"
+label = "marketplace metadata"
+template = '"metadata":\s*\{[^}]*"version":\s*"{version}"'
+
+[[tool.vrzn.locations]]
+file = ".claude-plugin/marketplace.json"
+type = "custom"
+label = "marketplace plugin entry"
+template = '"version":\s*"{version}",\s*"source"'
