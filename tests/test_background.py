@@ -414,6 +414,57 @@ def test_launch_fails_when_the_worker_exits_early(
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
+def test_worker_output_lands_in_job_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = "import sys; print('to stdout'); print('to stderr', file=sys.stderr)"
+    monkeypatch.setattr(background, "_worker_command", lambda *_a: [sys.executable, "-c", script])
+    code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
+    run_dir = _assert_failed_launch(code, out, tmp_path)
+    logged = (run_dir / jobs.STDERR_FILE).read_text().splitlines()
+    assert sorted(logged) == ["to stderr", "to stdout"]
+
+
+class _RecordingStdout:
+    """Pass writes through, noting the SIGINT and SIGTERM handlers at each one."""
+
+    def __init__(self, stream: object) -> None:
+        self.stream = stream
+        self.handlers: list[tuple[object, object]] = []
+
+    def write(self, text: str) -> int:
+        self.handlers.append((signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)))
+        return self.stream.write(text)  # type: ignore[attr-defined, no-any-return]
+
+    def flush(self) -> None:
+        self.stream.flush()  # type: ignore[attr-defined]
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_launcher_ignores_signals_until_the_line_is_printed(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ignored = (signal.SIG_IGN, signal.SIG_IGN)
+    at_record: list[tuple[object, object]] = []
+    real_write = jobs.write_record
+
+    def write_record(*args: object) -> None:
+        # Mid-launch: the worker is running and the id is not yet printed.
+        at_record.append((signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)))
+        real_write(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(jobs, "write_record", write_record)
+    recording = _RecordingStdout(sys.stdout)
+    monkeypatch.setattr(sys, "stdout", recording)
+    code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
+    assert (code, out["status"]) == (0, "started")
+    assert at_record == [ignored]
+    assert recording.handlers
+    assert set(recording.handlers) == {ignored}
+    assert finished(str(out["jobId"]))[0] == 0
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
 def test_launch_fails_when_ps_hangs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

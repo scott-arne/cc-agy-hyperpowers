@@ -483,6 +483,8 @@ def test_finished_agy_ignores_a_late_request(
         [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=only_after_start
     )
     assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
+    # The wait returned only once agy had exited, so no request was read after start.
+    assert calls == 1
 
 
 def test_agy_finishing_during_the_request_check_keeps_its_result(
@@ -509,6 +511,9 @@ def test_agy_finishing_during_the_request_check_keeps_its_result(
         [str(fake_agy)], tmp_path, run_dir, 30.0, cancel_requested=finish_then_cancel
     )
     assert (outcome.returncode, outcome.cancelled, outcome.signal_received) == (0, False, None)
+    # The second check started while agy ran and returned after it exited, so
+    # only the poll guard kept the result.
+    assert calls == 2
 
 
 def _failing_hook(succeed: int) -> Callable[[], bool]:

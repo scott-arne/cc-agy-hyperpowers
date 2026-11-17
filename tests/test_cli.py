@@ -243,10 +243,15 @@ def test_sealed_and_bare_read_do_not_walk(
 
     for name in ("expand", "complement", "launch_denies"):
         monkeypatch.setattr(expand, name, no_walk)
-    settings(project, {"permissions": {"deny": ["Read(.env)"]}})
-    assert cli.main(["overlay", "--sealed"]) == 0
-    settings(project, {"permissions": {"deny": ["Read(.env)", "Read"]}})
-    assert cli.main(["overlay"]) == 0
+    old = os.umask(0o022)
+    os.umask(old)
+    try:
+        settings(project, {"permissions": {"deny": ["Read(.env)"]}})
+        assert cli.main(["overlay", "--sealed"]) == 0
+        settings(project, {"permissions": {"deny": ["Read(.env)", "Read"]}})
+        assert cli.main(["overlay"]) == 0
+    finally:
+        os.umask(old)  # cli.main sets umask 077 for the whole test process.
     capsys.readouterr()
 
 
