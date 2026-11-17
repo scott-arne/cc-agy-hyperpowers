@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Callable, NoReturn, Optional
 from agy_hp import (
     background,
     claude_rules,
+    config,
     contract,
     events,
     expand,
@@ -66,7 +67,7 @@ class _JobSink:
 
 
 _JOB = _JobSink()
-_ALWAYS_JSON = ("preflight", "validate", "status", "wait", "result", "cancel")
+_ALWAYS_JSON = ("preflight", "validate", "config", "status", "wait", "result", "cancel")
 
 
 class UsageError(Exception):
@@ -84,6 +85,10 @@ def _parser() -> _Parser:
     for name in ("preflight", "validate"):
         sp = sub.add_parser(name, allow_abbrev=False)
         sp.add_argument("--format", choices=("text", "json"), default="json")
+    sp = sub.add_parser("config", allow_abbrev=False)
+    sp.add_argument("--triggers", help="comma-separated triggers to turn on, or none")
+    # Accepted and ignored: config always prints JSON.
+    sp.add_argument("--format", choices=("text", "json"), default="json")
     for name in _JOB_COMMANDS:
         sp = sub.add_parser(name, allow_abbrev=False)
         # Accepted and ignored: job commands always print JSON.
@@ -201,8 +206,62 @@ def _write_job_result(path: Path, result: contract.Result) -> int:
     return result.exit_code
 
 
+def _config_object(
+    status: str, code: int, reason: Optional[str], path: Optional[Path], triggers: dict[str, bool]
+) -> dict[str, object]:
+    return {
+        "status": status,
+        "exitCode": code,
+        "reason": reason,
+        "path": None if path is None else str(path),
+        "triggers": triggers,
+    }
+
+
+def _config_path_or_none() -> Optional[Path]:
+    # The error path must print its line even when the path itself is what
+    # failed (Path.home() raises without HOME or a passwd entry).
+    try:
+        return config.config_path()
+    except Exception:  # noqa: BLE001 - the JSON contract must hold on every path.
+        return None
+
+
+def _config(args: argparse.Namespace) -> int:
+    path = config.config_path()
+    status, reason = "ok", None
+    # Signals are held from before the write until the line is printed, as in
+    # _cancel: an interrupt can then neither leave the temporary file nor skip
+    # the directory fsync after the rename, and the line always reports what
+    # is on disk. _print_final ignores both signals, so any that arrived in
+    # the meantime are discarded when the mask is restored.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+    try:
+        try:
+            if args.triggers is None:
+                triggers = config.read_triggers(path)
+            else:
+                triggers = config.write_triggers(path, config.parse_list(args.triggers))
+        except config.NotDurableError as exc:
+            # The rename already happened, so the written settings are what
+            # every reader now sees.
+            status, reason, triggers = exc.status, exc.reason, exc.triggers
+        except config.ConfigError as exc:
+            status, reason, triggers = exc.status, exc.reason, config.all_off()
+        code = contract.STATUS_EXIT[status]
+        _print_final(_config_object(status, code, reason, path, triggers))
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+    return code
+
+
 def _emit_any(command: str, result: contract.Result, as_json: bool) -> int:
     """Emit ``result`` in the output shape of ``command``."""
+    if command == "config":
+        path = _config_path_or_none()
+        triggers = config.all_off()
+        _print_final(_config_object(result.status, result.exit_code, result.reason, path, triggers))
+        return result.exit_code
     if command in _LIST_COMMANDS:
         _print_final(jobs.jobs_object(result.status, result.exit_code, result.reason, []))
         return result.exit_code
@@ -799,6 +858,8 @@ def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
         out = probes.validate_binary(before_launch=_launch_check(_project()))
         _print_final(out)
         return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
+    if args.command == "config":
+        return _config(args)
     if args.command == "overlay":
         return _overlay(args)
     if args.command in _JOB_COMMANDS:
