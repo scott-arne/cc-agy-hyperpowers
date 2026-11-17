@@ -518,6 +518,31 @@ def test_symlinked_index_to_a_regular_file_is_refused(repo: Path) -> None:
     assert _staged_review_error(repo).status == "error"
 
 
+def test_symlink_to_a_valid_index_is_refused_by_nofollow(repo: Path) -> None:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    index = repo / ".git" / "index"
+    real = repo / "realindex"
+    index.rename(real)
+    index.symlink_to(real)
+    err = _staged_review_error(repo)
+    assert err.status == "error"
+    assert "symlink or cannot be opened" in err.reason
+
+
+def test_staged_diff_over_cap_does_not_suggest_base(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitdiff, "DIFF_CAP_BYTES", 50)
+    (repo / "a.txt").write_text("x" * 500 + "\n")
+    _git(repo, "add", "a.txt")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [], staged=True)
+    assert info.value.status == "usage-error"
+    assert "prompt cap" in info.value.reason
+    assert "--base" not in info.value.reason
+
+
 def test_oversized_index_is_refused(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (repo / "a.txt").write_text("staged\n")
     _git(repo, "add", "a.txt")

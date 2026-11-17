@@ -44,6 +44,8 @@ REVIEW_PROMPT = (
 # Built rather than written literally so this file's own Markdown fence stays intact.
 FENCE = "`" * 3
 REVIEW_SIZE_HINT = "try a closer --base or fewer or smaller --input files"
+# --base is refused together with --staged, so staged mode must not suggest it.
+STAGED_REVIEW_SIZE_HINT = "try staging fewer changes or fewer or smaller --input files"
 TIMEOUT_HELP = (
     "seconds agy may run, 1 to 86400 (default %(default)s); with the 30 s watchdog "
     "the default ends within a 600 s caller limit, so use --background for longer "
@@ -337,11 +339,12 @@ def _review_prompt(
     head = f"{REVIEW_PROMPT}\n\n{focus}"
     tail = f"Diff:\n{FENCE}diff\n{diff.text}\n{FENCE}\n"
     budget = runner.PROMPT_CAP_BYTES - len(head.encode()) - len(tail.encode())
-    parts = _input_parts(args.input, patterns, budget, REVIEW_SIZE_HINT)
+    hint = STAGED_REVIEW_SIZE_HINT if args.staged else REVIEW_SIZE_HINT
+    parts = _input_parts(args.input, patterns, budget, hint)
     prompt = head + "".join(f"{part}\n\n" for part in parts) + tail
     oversize = runner.prompt_size_error(prompt)
     if oversize is not None:
-        msg = f"{oversize}; {REVIEW_SIZE_HINT}"
+        msg = f"{oversize}; {hint}"
         raise UsageError(msg)
     return prompt, diff.excluded
 

@@ -2,7 +2,7 @@
 description: Check the agy-hp wrapper, print the Claude Code settings entries it needs, and choose which agy triggers Claude runs on its own
 ---
 
-Make these three Bash calls in this order, each with `dangerouslyDisableSandbox: true`, no `cd`, no environment prefix and no chaining. Make no other Bash calls.
+Make at most these three Bash calls, in this order (step 3 is a question, not a Bash call), each with `dangerouslyDisableSandbox: true`, no `cd`, no environment prefix and no chaining. Make no other Bash calls.
 
 1. Run the preflight:
 

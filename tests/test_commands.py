@@ -158,6 +158,7 @@ def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
     write = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config --triggers')
     assert preflight < read < ask < write
     assert "--triggers none" in body
+    assert "at most these three Bash calls" in body
     for name in TRIGGERS:
         assert f"`{name}`" in body
     assert "remove it" in body

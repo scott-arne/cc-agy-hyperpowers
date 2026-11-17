@@ -1155,6 +1155,19 @@ def test_review_input_blocked_by_read_rule(project: Path, tmp_path: Path) -> Non
 
 
 @pytest.mark.usefixtures("fake_agy")
+def test_staged_review_size_hint_omits_base(project: Path, tmp_path: Path) -> None:
+    _init_repo(project)
+    (project / "a.txt").write_text("two\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=project, check=True)
+    big = tmp_path / "big.md"
+    big.write_text("x" * (100 * 1024))
+    code, out = run_json("review", "--format", "json", "--staged", "--input", str(big))
+    assert (code, out["status"]) == (2, "usage-error")
+    assert "--base" not in str(out["reason"])
+    assert "fewer or smaller --input files" in str(out["reason"])
+
+
+@pytest.mark.usefixtures("fake_agy")
 def test_review_prompt_cap_counts_inputs(project: Path, tmp_path: Path) -> None:
     _init_repo(project)
     (project / "a.txt").write_text("two\n")
