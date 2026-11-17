@@ -644,7 +644,24 @@ def _check_job_args(args: argparse.Namespace, argv: Sequence[str]) -> None:
         raise UsageError(msg)
 
 
+def _stdout_open() -> bool:
+    # Python sets sys.stdout to None when fd 1 is closed at startup.
+    if sys.stdout is None:
+        return False
+    try:
+        os.fstat(1)
+    except OSError:
+        return False
+    return True
+
+
 def _launch(args: argparse.Namespace, argv: list[str]) -> int:
+    if not _stdout_open():
+        # Without stdout the job id cannot reach the caller, and nobody else
+        # could ever follow or cancel the job, so nothing is started.
+        with contextlib.suppress(OSError, ValueError):
+            print("[agy-hp] --background needs an open stdout to print the job id", file=sys.stderr)
+        return 2
     failed = contract.Result("error", profile=args.profile, model=args.model)
     try:
         # Only checks that need no filesystem or repository access run here;

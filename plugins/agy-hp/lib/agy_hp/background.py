@@ -9,6 +9,7 @@ exits without starting agy (spec "Detached jobs > Launch").
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import select
 import signal
@@ -156,6 +157,21 @@ def _close(fds: dict[str, int], *names: str) -> None:
                 os.close(fd)
 
 
+def _above_stdio(fd: int) -> int:
+    """Return ``fd``, or a non-inheritable duplicate above 2 that replaces it.
+
+    A caller that closed stdin, stdout or stderr leaves that number free for
+    a pipe end, and Popen's set-up of the worker's own stdin, stdout and
+    stderr would then overwrite it in the child. The original is closed only
+    after the duplicate exists, so a failure leaves it for the caller's cleanup.
+    """
+    if fd > 2:  # noqa: PLR2004 - stdin, stdout and stderr are 0 to 2
+        return fd
+    moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    os.close(fd)
+    return moved
+
+
 def launch(argv: Sequence[str], command: str) -> Launched:
     """Create the run directory, start the worker, record the job and release it.
 
@@ -181,6 +197,8 @@ def launch(argv: Sequence[str], command: str) -> Launched:
     try:
         fds["go_r"], fds["go_w"] = os.pipe()
         fds["ready_r"], fds["ready_w"] = os.pipe()
+        for name in list(fds):
+            fds[name] = _above_stdio(fds[name])
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_APPEND
         err_fd = os.open(run_dir / jobs.STDERR_FILE, flags, 0o600)
         try:

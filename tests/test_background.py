@@ -222,6 +222,53 @@ def test_background_usage_errors(args: list[str], tmp_path: Path) -> None:
     assert not (tmp_path / "record.json").exists()
 
 
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_background_refuses_a_closed_stdout(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        ["/bin/sh", "-c", 'exec "$0" "$@" >&-', str(SHIM), "ask", "--background", "--", "hi"],
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert proc.returncode == 2
+    assert proc.stderr == "[agy-hp] --background needs an open stdout to print the job id\n"
+    assert not runner.runs_root().exists()
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.parametrize("redirect", ["<&-", "2>&-"], ids=["stdin", "stderr"])
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_background_launches_with_a_closed_stdin_or_stderr(redirect: str) -> None:
+    # A pipe end would otherwise take the free descriptor, and the worker's
+    # stdin or stderr would then replace it. Python runs the shim's bootstrap
+    # directly because bash, reading the shim script, takes a free fd 2 itself.
+    proc = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            f'exec "$0" "$@" {redirect}',
+            sys.executable,
+            "-I",
+            "-c",
+            background.BOOTSTRAP,
+            str(background.LIB_DIR),
+            "ask",
+            "--background",
+            "--",
+            "hi",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    out = json.loads(proc.stdout)
+    assert (proc.returncode, out["status"]) == (0, "started"), out
+    code, result = finished(str(out["jobId"]))
+    assert (code, result["status"]) == (0, "ok")
+
+
 def test_worker_args_rewrite() -> None:
     argv = [
         "ask",
