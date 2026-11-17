@@ -133,13 +133,19 @@ Writing:
 - The new content goes to a temporary file in the config directory,
   created with `O_EXCL | O_NOFOLLOW`, mode 0600, flushed and fsynced,
   then renamed over `config.json`, and the config directory is fsynced
-  after the rename. A crash leaves either the old file or the new one. A
-  failure at any step removes the temporary file when it exists.
+  after the rename. A crash leaves either the old file or the new one.
+  The rename is the commit point.
 - An existing `config.json` that is a symlink or not a regular file is
   refused, never followed or replaced, with a reason naming the entry and
   telling the user to remove it. A malformed regular file is replaced.
-- A write that fails reports status `error`, exit 5, with a reason, and
-  leaves the old file in place.
+- A failure before the rename reports status `error`, exit 5, with a
+  reason, removes the temporary file when it exists, and leaves the old
+  file in place.
+- A failure of the directory fsync after the rename reports status
+  `error`, exit 5, with the reason
+  `the new settings are in place but may not survive a crash: <cause>`,
+  and `triggers` holding the settings that were written, because they are
+  now the settings every reader sees.
 
 ### `agy-hp config`
 
@@ -156,8 +162,10 @@ every exit path, whatever `--format`, as the job commands do:
   triggers on and the rest off, then prints the settings it wrote. An
   unknown name, an empty element, a repeated name, or `none` combined
   with names is status `usage-error`, exit 2, and writes nothing.
-- On every error status, `triggers` holds four `false` values and `path`
-  holds the config path.
+- On every error status, `path` holds the config path and `triggers`
+  holds four `false` values, except after a directory fsync failure
+  following the rename, where it holds the settings written (see
+  Writing).
 
 `config` is added to the commands that always print JSON, alongside
 `preflight`, `validate` and the job commands.
@@ -327,8 +335,10 @@ The plugin and marketplace descriptions mention the triggers.
   and during the config read; the run cache is neither read nor pruned
   (an expired run directory survives a `session-context` call).
 - **Config write durability:** the file and the config directory are
-  fsynced (checked by patching `os.fsync`), and a failure after the
-  temporary file exists removes it.
+  fsynced (checked by patching `os.fsync`); a failure before the rename
+  removes the temporary file and keeps the old file; a directory fsync
+  failure after the rename reports `error` with the written settings in
+  `triggers`, and a following `config` read shows them.
 - **`review --staged`:** in a temporary repository, staged changes are
   in the diff and unstaged and untracked changes are not; a staged path
   matching a Read rule is excluded; an empty index is a usage error;
