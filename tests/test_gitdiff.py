@@ -438,7 +438,7 @@ def test_denied_file_staged_after_the_scans_is_excluded(
         _git(repo, "add", ".env")
 
     # Fires after the last scan of the index, before the content diff.
-    _after_call(monkeypatch, "ls-tree", stage_denied)
+    _after_call(monkeypatch, "ls-files", stage_denied)
     diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=True)
     assert "SECRET" not in diff.text
     assert "+visible" in diff.text
@@ -450,6 +450,16 @@ def test_empty_index_is_usage_error(repo: Path) -> None:
     with pytest.raises(gitdiff.DiffError) as info:
         gitdiff.build_review_diff(repo, None, [], staged=True)
     assert (info.value.status, info.value.reason) == ("usage-error", "no staged changes to review")
+
+
+def test_staged_review_leaves_the_repository_index_untouched(repo: Path) -> None:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+    gitdiff.build_review_diff(repo, None, [], staged=True)
+    assert index.read_bytes() == before
+    assert not (repo / ".git" / "index.lock").exists()
 
 
 def test_staged_with_base_is_usage_error(repo: Path) -> None:

@@ -12,8 +12,11 @@ from __future__ import annotations
 import os
 import re
 import selectors
+import shutil
 import subprocess
+import tempfile
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn, Optional, cast
@@ -22,7 +25,7 @@ from agy_hp import guards
 from agy_hp.runner import PROMPT_CAP_BYTES
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 GIT: tuple[str, ...] = ("git", "--no-pager", "-c", "core.fsmonitor=false")
 # --no-renames lists both sides of a rename or copy as separate paths, so a
@@ -145,6 +148,7 @@ def _run(
     *args: str,
     overrides: Sequence[tuple[str, str]] = (),
     diff_cap: Optional[int] = None,
+    extra_env: Optional[dict[str, str]] = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run git with a time limit and a cap on captured stdout.
 
@@ -154,10 +158,11 @@ def _run(
     """
     limit = LIST_CAP_BYTES if diff_cap is None else diff_cap
     deadline = time.monotonic() + GIT_TIMEOUT_S
+    env = {**_child_env(overrides), **(extra_env or {})}
     proc = subprocess.Popen(
         [*GIT, *args],
         cwd=root,
-        env=_child_env(overrides),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -185,8 +190,9 @@ def _git(
     ok: tuple[int, ...] = (0,),
     overrides: Sequence[tuple[str, str]] = (),
     diff_cap: Optional[int] = None,
+    extra_env: Optional[dict[str, str]] = None,
 ) -> bytes:
-    proc = _run(root, *args, overrides=overrides, diff_cap=diff_cap)
+    proc = _run(root, *args, overrides=overrides, diff_cap=diff_cap, extra_env=extra_env)
     if proc.returncode not in ok:
         detail = proc.stderr.decode("utf-8", "replace").strip()
         msg = f"git {args[0]} failed: {detail}"
@@ -246,26 +252,125 @@ def repo_root(start: Path) -> Optional[Path]:
     return Path(top) if proc.returncode == 0 and top else None
 
 
-def _index_snapshot(top: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Freeze the index into a tree and return the diff revs and tree listing.
+@contextmanager
+def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
+    """Copy the index to a private file and yield the environment that selects it.
 
     The index can change under the scans (an atomic ``git add``), so every
-    scan and the content diff read one immutable tree instead. Diffing it
-    against HEAD, or the empty tree before the first commit, covers exactly
-    what a commit would take.
+    scan and the content diff read one frozen copy. Unlike ``git write-tree``,
+    copying writes nothing under ``.git``: no index rewrite, no
+    ``index.lock`` (which could make the user's own ``git add`` fail) and no
+    tree objects. The tool stays read-only.
+
+    A missing index (nothing ever staged) is mirrored by a missing copy, which
+    git reads as empty. Git replaces the index by renaming a new file over
+    it, so a single read sees a consistent version.
 
     :param top: Repository top level.
-    :returns: The revision arguments for ``git diff`` and the ``git`` arguments
-        that list every path in the snapshot.
-    :raises DiffError: When git cannot write the tree (for example, unmerged paths).
+    :returns: Context manager yielding ``{"GIT_INDEX_FILE": <copy>}``.
+    :raises DiffError: When git cannot locate the index.
     """
-    snapshot = _git(top, "write-tree").decode().strip()
-    head = _run(top, "rev-parse", "--verify", "-q", "HEAD^{tree}")
-    if head.returncode == 0:
-        base = head.stdout.decode().strip()
-    else:
-        base = _git(top, "hash-object", "-t", "tree", "/dev/null").decode().strip()
-    return (base, snapshot), ("ls-tree", "-r", "-z", "--name-only", snapshot)
+    raw = _git(top, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    source = Path(raw.decode("utf-8", "surrogateescape").strip())
+    tmp = tempfile.mkdtemp(prefix="agy-hp-index-")
+    try:
+        copy = Path(tmp) / "index"
+        with suppress(FileNotFoundError):
+            shutil.copyfile(source, copy)
+        yield {"GIT_INDEX_FILE": str(copy)}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _collect(
+    top: Path, patterns: Sequence[str], target: str, env: Optional[dict[str, str]]
+) -> ReviewDiff:
+    # A non-None env is the frozen-index environment of staged mode.
+    staged = env is not None
+    revs = ("--cached",) if staged else (target,)
+    listing = ("ls-files", "-z")
+    # The spec lists drivers before each diff that reads the working tree, so
+    # every such call below takes a fresh listing.
+    tracked = _split_z(
+        _git(
+            top,
+            "diff",
+            "--name-only",
+            "-z",
+            *SAFE_DIFF,
+            *revs,
+            "--",
+            overrides=filter_overrides(top),
+            extra_env=env,
+        )
+    )
+    # Only paths that were changed at scan time are known to the name scan, so
+    # a denied file saved before the content diff would slip through. Excluding
+    # every denied tracked path binds the exclusion to the emitted diff.
+    all_tracked = _split_z(_git(top, *listing, extra_env=env))
+    # A nested repository is listed as "sub/". Diffing /dev/null against a
+    # directory compares "sub/null", a path the Read check below never sees,
+    # so such entries are skipped.
+    untracked = (
+        []
+        if staged
+        else [
+            p
+            for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+            if not p.endswith("/")
+        ]
+    )
+    excluded = tuple(
+        p for p in [*tracked, *untracked] if guards.path_matches(str(top / p), patterns)
+    )
+    denied_tracked = dict.fromkeys(
+        p for p in [*tracked, *all_tracked] if guards.path_matches(str(top / p), patterns)
+    )
+    exclude_specs = [f":(exclude,literal){p}" for p in denied_tracked]
+    parts = [
+        _git(
+            top,
+            "diff",
+            *SAFE_DIFF,
+            *revs,
+            "--",
+            ".",
+            *exclude_specs,
+            overrides=filter_overrides(top),
+            diff_cap=DIFF_CAP_BYTES,
+            extra_env=env,
+        )
+    ]
+    total = len(parts[0])
+    # Untracked paths are each checked against the patterns above, so only
+    # files that passed that check are diffed.
+    for path in untracked:
+        if path in excluded:
+            continue
+        # --no-index exits 1 when the files differ, which is the normal case here.
+        part = _git(
+            top,
+            "diff",
+            "--no-index",
+            *SAFE_DIFF,
+            "--",
+            "/dev/null",
+            path,
+            ok=(0, 1),
+            overrides=filter_overrides(top),
+            diff_cap=DIFF_CAP_BYTES - total,
+        )
+        total += len(part)
+        parts.append(part)
+    text = b"".join(parts).decode("utf-8", "replace")
+    if not text.strip():
+        msg = (
+            "no staged changes to review"
+            if staged
+            else "there is nothing to review: the diff is empty"
+        )
+        raise DiffError(_USAGE, msg)
+    return ReviewDiff(text, excluded)
 
 
 def build_review_diff(
@@ -275,8 +380,9 @@ def build_review_diff(
 
     With ``base``: changes since the merge base (committed and uncommitted).
     Without it: ``git diff HEAD``. Untracked, non-ignored files are appended
-    as new-file diffs without touching the index. With ``staged``: the index
-    against ``HEAD`` only (``git diff --cached``), with no untracked files.
+    as new-file diffs without touching the index. With ``staged``: a frozen
+    copy of the index against ``HEAD`` only (as ``git diff --cached`` would
+    show), with no untracked files; the repository's index is never written.
     Paths matching a Claude Read rule are excluded.
 
     :param root: Repository root.
@@ -314,84 +420,7 @@ def build_review_diff(
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
         target = proc.stdout.decode().strip()
-    revs, listing = _index_snapshot(top) if staged else ((target,), ("ls-files", "-z"))
-    # The spec lists drivers before each diff that reads the working tree, so
-    # every such call below takes a fresh listing.
-    tracked = _split_z(
-        _git(
-            top,
-            "diff",
-            "--name-only",
-            "-z",
-            *SAFE_DIFF,
-            *revs,
-            "--",
-            overrides=filter_overrides(top),
-        )
-    )
-    # Only paths that were changed at scan time are known to the name scan, so
-    # a denied file saved before the content diff would slip through. Excluding
-    # every denied tracked path binds the exclusion to the emitted diff.
-    all_tracked = _split_z(_git(top, *listing))
-    # A nested repository is listed as "sub/". Diffing /dev/null against a
-    # directory compares "sub/null", a path the Read check below never sees,
-    # so such entries are skipped.
-    untracked = (
-        []
-        if staged
-        else [
-            p
-            for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
-            if not p.endswith("/")
-        ]
-    )
-    excluded = tuple(
-        p for p in [*tracked, *untracked] if guards.path_matches(str(top / p), patterns)
-    )
-    denied_tracked = dict.fromkeys(
-        p for p in [*tracked, *all_tracked] if guards.path_matches(str(top / p), patterns)
-    )
-    exclude_specs = [f":(exclude,literal){p}" for p in denied_tracked]
-    parts = [
-        _git(
-            top,
-            "diff",
-            *SAFE_DIFF,
-            *revs,
-            "--",
-            ".",
-            *exclude_specs,
-            overrides=filter_overrides(top),
-            diff_cap=DIFF_CAP_BYTES,
-        )
-    ]
-    total = len(parts[0])
-    # Untracked paths are each checked against the patterns above, so only
-    # files that passed that check are diffed.
-    for path in untracked:
-        if path in excluded:
-            continue
-        # --no-index exits 1 when the files differ, which is the normal case here.
-        part = _git(
-            top,
-            "diff",
-            "--no-index",
-            *SAFE_DIFF,
-            "--",
-            "/dev/null",
-            path,
-            ok=(0, 1),
-            overrides=filter_overrides(top),
-            diff_cap=DIFF_CAP_BYTES - total,
-        )
-        total += len(part)
-        parts.append(part)
-    text = b"".join(parts).decode("utf-8", "replace")
-    if not text.strip():
-        msg = (
-            "no staged changes to review"
-            if staged
-            else "there is nothing to review: the diff is empty"
-        )
-        raise DiffError(_USAGE, msg)
-    return ReviewDiff(text, excluded)
+    if staged:
+        with _index_snapshot(top) as env:
+            return _collect(top, patterns, target, env)
+    return _collect(top, patterns, target, None)
