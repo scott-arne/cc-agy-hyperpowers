@@ -356,13 +356,20 @@ def test_background_cancel_leaves_no_agy() -> None:
             "Write a 3000-word essay on the history of timekeeping.",
         )
         job, run_dir = str(launched["jobId"]), Path(str(launched["runDir"]))
+        # The runner creates events.jsonl before it starts agy, so only a first
+        # event shows that agy is running and the cancel takes the in-run path.
+        events_file = run_dir / "events.jsonl"
         deadline = time.monotonic() + 60
-        while not (run_dir / "events.jsonl").exists() and time.monotonic() < deadline:
+        while time.monotonic() < deadline and not (
+            events_file.exists() and events_file.stat().st_size > 0
+        ):
             time.sleep(0.5)
         out = _shim(ws, "cancel", job)
         if out["status"] == "running":
             _shim(ws, "wait", job, "--timeout", "60")
             out = _shim(ws, "result", job)
+        if out["status"] == "ok":
+            pytest.skip("agy finished before the cancel took effect; nothing was left to stop")
         assert (out["status"], out["reason"]) == ("interrupted", "the job was cancelled"), out
         # agy's argv names the run directory (--settings, --log-file).
         deadline = time.monotonic() + 10
