@@ -340,3 +340,14 @@ def test_cancelled_run_names_the_cancel(tmp_path: Path) -> None:
     assert (c.status, c.reason, c.signal_received) == ("interrupted", "the job was cancelled", 15)
     plain = runner.classify(result, schema=False, timeout_s=600)
     assert plain.reason == "the wrapper received signal 15; agy was terminated"
+
+
+def test_signal_before_start_says_agy_never_ran(tmp_path: Path) -> None:
+    result = _result(tmp_path, rc=None, sig=2, lines=())
+    outcome = dataclasses.replace(result.outcome, agy_started=False)
+    c = runner.classify(dataclasses.replace(result, outcome=outcome), schema=False, timeout_s=600)
+    assert (c.status, c.reason, c.signal_received) == (
+        "interrupted",
+        "the wrapper received signal 2 before agy started",
+        2,
+    )

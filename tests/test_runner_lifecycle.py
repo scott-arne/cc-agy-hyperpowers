@@ -398,6 +398,7 @@ def test_cancel_before_start_never_runs_agy(fake_agy: Path, tmp_path: Path) -> N
         True,
     )
     assert not outcome.timed_out
+    assert not outcome.agy_started
     assert not (tmp_path / "record.json").exists()
 
 
@@ -596,6 +597,7 @@ def test_signal_during_the_pre_start_check_wins_over_its_request(
         False,
     )
     assert not outcome.timed_out
+    assert not outcome.agy_started
     # Reported in the outcome, so not raised again to the caller's handler.
     assert seen == []
     assert not (tmp_path / "record.json").exists()

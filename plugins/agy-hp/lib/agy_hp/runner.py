@@ -97,6 +97,8 @@ class ProcessOutcome:
     elapsed_s: float
     # True when the termination came from a cancel request, not a signal.
     cancelled: bool = False
+    # False when the run ended at the check before agy starts, so no agy ran.
+    agy_started: bool = True
 
 
 @dataclass(frozen=True)
@@ -338,7 +340,9 @@ def _run_process(
             # raised again by the finally below.
             pending.append(_CANCEL_MARKER)
             received, cancelled = _settle(pending)
-            return ProcessOutcome(None, False, received, 0.0, cancelled=cancelled)
+            return ProcessOutcome(
+                None, False, received, 0.0, cancelled=cancelled, agy_started=False
+            )
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -600,6 +604,8 @@ def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads c
     if outcome.signal_received is not None:
         if outcome.cancelled:
             reason = "the job was cancelled"
+        elif not outcome.agy_started:
+            reason = f"the wrapper received signal {outcome.signal_received} before agy started"
         else:
             reason = f"the wrapper received signal {outcome.signal_received}; agy was terminated"
         return Classified("interrupted", reason, None, [], outcome.signal_received, used)
