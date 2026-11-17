@@ -426,7 +426,8 @@ def _proc_state(
     # other failure must not make a live job look lost.
     absent = proc.returncode == 1 and not proc.stdout.strip() and not proc.stderr.strip()
     if strict and proc.returncode != 0 and not absent:
-        message = f"ps failed: {proc.stderr.strip()}"
+        detail = proc.stderr.strip()
+        message = f"ps failed (exit {proc.returncode})" + (f": {detail}" if detail else "")
         raise OSError(message)
     line = proc.stdout.strip()
     if proc.returncode != 0 or not line:
