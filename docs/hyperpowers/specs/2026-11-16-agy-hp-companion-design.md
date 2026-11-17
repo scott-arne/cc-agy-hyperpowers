@@ -125,6 +125,8 @@ an explicit `--format text` is a `usage-error`.
 The launcher checks only what needs no filesystem or repository access:
 argument syntax, the `--format` rule above, the `--timeout` range, and
 that the caller did not pass the internal flags `--job` or `--job-fds`.
+If stdout is closed, so the job id could not be printed, the launcher
+writes one line to stderr, exits 2 and creates no run directory.
 Every other check belongs to the worker and arrives as the job's result:
 reading `--input`, `--prompt-file` and `--schema` files, building the
 prompt and applying the prompt cap, the review diff (including an empty
@@ -142,8 +144,11 @@ The launcher then:
    stdin from `/dev/null`, stdout and stderr appended to
    `<run dir>/job-stderr.txt` (created `0600`, exclusively), the
    launcher's environment and working directory unchanged, `close_fds=True`
-   and `pass_fds` holding only its two pipe ends. From this step until it
-   prints, the launcher ignores SIGINT and SIGTERM;
+   and `pass_fds` holding only its two pipe ends. A pipe end that lands on
+   descriptor 0, 1 or 2 (because the caller closed stdin or stderr) is
+   moved above 2 first, so setting up the worker's stdin, stdout and
+   stderr cannot overwrite it. From this step until it prints, the
+   launcher ignores SIGINT and SIGTERM;
 3. waits up to 10 s for the line `ready` on the `ready` pipe;
 4. reads the worker's start time with the `ps` query the runner uses for
    PID-reuse checks, run with a timeout (see "Launch bound"). The worker
@@ -153,7 +158,10 @@ The launcher then:
    "command": "ask"|"review", "pid", "pidStart", "createdAt"}`;
 6. writes the line `go` to the `go` pipe and closes both pipes;
 7. prints one JSON line, `{"status": "started", "exitCode": 0, "jobId",
-   "runDir"}`, and exits 0.
+   "runDir"}`, and exits 0. If that line cannot be written, the launcher
+   first creates `job.cancel`, then points stdout at `/dev/null` (or drops
+   it when `/dev/null` cannot be opened), names the job on stderr and
+   exits 5.
 
 **Worker arguments.** The launcher rewrites the caller's raw arguments.
 Before the first `--` (or in all of them when there is none) it removes
@@ -199,6 +207,10 @@ In job mode the worker, before anything else:
 4. writes the line `ready` to the `ready` pipe;
 5. reads one line from the `go` pipe.
 
+Before step 3 the worker also checks `--job-fds`: two different open
+pipe descriptors, `go` readable and `ready` writable; anything else exits
+2 like a failure in steps 2 to 4, before `job.lock` exists, and a failed
+read in step 5 counts as the launcher giving up.
 A failure in steps 2 to 4 exits 2 without writing `job-result.json`, so a
 second claimant (any process passing `--job` for a directory whose
 `job.lock` exists) changes nothing. If step 5 reads anything other than
@@ -229,7 +241,12 @@ classification, the post-run read check) with two differences:
   was started, and the result is `interrupted` with exit 143, except that
   the reason is `the job was cancelled`. Before agy starts, a request takes
   effect only at that check, so the pre-run phases (bounded by their v1
-  limits) finish first.
+  limits) finish first. A check that fails counts as no request, so agy
+  is never left running without its wrapper and stays bounded by the
+  watchdog. As in the wait, whichever of a signal and the request was
+  recorded first decides the outcome: a signal recorded while the check
+  before agy starts was running is reported as that signal, agy does not
+  start, and the signal is not delivered a second time.
 
 The review diff is built when the worker reaches that step, normally
 within a second of launch, so it reflects the working tree at that moment.
