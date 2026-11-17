@@ -647,7 +647,7 @@ git commit -m "feat: add the agy-hp trigger config file"
 - Consumes: everything Task 1 produces.
 - Produces: `agy-hp config [--triggers LIST] [--format text|json]`, printing one line `{"status", "exitCode", "reason", "path", "triggers"}` on every exit path (`path` is null only when the path itself cannot be determined). Exit codes: 0 ok, 2 usage-error, 5 error. Task 5's `setup.md` relies on this shape.
 
-**Mirror:** `plugins/agy-hp/lib/agy_hp/cli.py:204-209` (`_emit_any`) and `cli.py:603-620` (`_job_command`); tests mirror `tests/test_cli.py:29-63` and `tests/test_cli.py:383-395`.
+**Mirror:** `plugins/agy-hp/lib/agy_hp/cli.py:204-209` (`_emit_any`), `cli.py:603-620` (`_job_command`) and `cli.py:574-591` (`_cancel`, holding signals with `pthread_sigmask` around a commit point); tests mirror `tests/test_cli.py:29-63` and `tests/test_cli.py:383-395`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -658,13 +658,18 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from agy_hp import cli, config
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
 KEYS = {"status", "exitCode", "reason", "path", "triggers"}
@@ -798,6 +803,24 @@ def test_internal_error_keeps_the_config_shape(
     assert out["reason"] == "internal error: RuntimeError: unexpected"
 
 
+def test_interrupt_during_the_write_reports_what_is_on_disk(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_write = config.write_triggers
+
+    def interrupted_write(path: Path, triggers: Mapping[str, bool]) -> dict[str, bool]:
+        # Delivered while _config holds the signals, so it cannot cut the
+        # write short between creating the temporary file and the fsyncs.
+        os.kill(os.getpid(), signal.SIGINT)
+        return real_write(path, triggers)
+
+    monkeypatch.setattr(config, "write_triggers", interrupted_write)
+    code, out = main_config(capsys, "--triggers", "commit")
+    assert (code, out["status"], out["triggers"]) == (0, "ok", {**ALL_OFF, "commit": True})
+    assert json.loads(_path().read_text())["triggers"] == {**ALL_OFF, "commit": True}
+    assert [p.name for p in _path().parent.iterdir()] == ["config.json"]
+
+
 @pytest.mark.parametrize("args", [[], ["--bogus"]])
 def test_unresolvable_path_keeps_the_config_shape(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, args: list[str]
@@ -865,19 +888,28 @@ def _config_path_or_none() -> Optional[Path]:
 def _config(args: argparse.Namespace) -> int:
     path = config.config_path()
     status, reason = "ok", None
+    # Signals are held from before the write until the line is printed, as in
+    # _cancel: an interrupt can then neither leave the temporary file nor skip
+    # the directory fsync after the rename, and the line always reports what
+    # is on disk. _print_final ignores both signals, so any that arrived in
+    # the meantime are discarded when the mask is restored.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
     try:
-        if args.triggers is None:
-            triggers = config.read_triggers(path)
-        else:
-            triggers = config.write_triggers(path, config.parse_list(args.triggers))
-    except config.NotDurableError as exc:
-        # The rename already happened, so the written settings are what every
-        # reader now sees.
-        status, reason, triggers = exc.status, exc.reason, exc.triggers
-    except config.ConfigError as exc:
-        status, reason, triggers = exc.status, exc.reason, config.all_off()
-    code = contract.STATUS_EXIT[status]
-    _print_final(_config_object(status, code, reason, path, triggers))
+        try:
+            if args.triggers is None:
+                triggers = config.read_triggers(path)
+            else:
+                triggers = config.write_triggers(path, config.parse_list(args.triggers))
+        except config.NotDurableError as exc:
+            # The rename already happened, so the written settings are what
+            # every reader now sees.
+            status, reason, triggers = exc.status, exc.reason, exc.triggers
+        except config.ConfigError as exc:
+            status, reason, triggers = exc.status, exc.reason, config.all_off()
+        code = contract.STATUS_EXIT[status]
+        _print_final(_config_object(status, code, reason, path, triggers))
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
     return code
 ```
 
