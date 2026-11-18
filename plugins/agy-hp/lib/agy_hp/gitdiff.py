@@ -102,6 +102,9 @@ def _child_env(overrides: Sequence[tuple[str, str]]) -> dict[str, str]:
     # protocol.<name>.allow entries cannot override it.
     env["GIT_NO_LAZY_FETCH"] = "1"
     env["GIT_ALLOW_PROTOCOL"] = ""
+    # A replace ref swaps the object behind an id, so one created during the
+    # review could put a tree the scans never saw behind the pinned HEAD.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     if overrides:
         # Unlike "-c key=value", the environment form accepts keys that
         # contain "=".
@@ -366,23 +369,13 @@ def _copy_index(source: Path, dest: Path) -> None:
         os.close(fd)
 
 
-def _collect(  # noqa: PLR0913 - keyword-only mode flags
-    top: Path,
-    patterns: Sequence[str],
-    target: str,
-    env: dict[str, str],
-    *,
-    staged: bool,
-    pinned: bool,
+def _collect(
+    top: Path, patterns: Sequence[str], target: str, env: dict[str, str], *, staged: bool
 ) -> ReviewDiff:
     # env selects the private index copy, so every call that reads the index
-    # sees the same version, in both modes. A staged review names the pinned
-    # commit too; with an unborn HEAD, --cached alone compares against the
-    # empty tree.
-    if staged:
-        revs: tuple[str, ...] = ("--cached", target) if pinned else ("--cached",)
-    else:
-        revs = (target,)
+    # sees the same version, in both modes; target is the commit (or empty
+    # tree) pinned once per review, which a staged review names too.
+    revs = ("--cached", target) if staged else (target,)
     listing = ("ls-files", "-z")
     # The spec lists drivers before each diff that reads the working tree, so
     # every such call below takes a fresh listing.
@@ -513,10 +506,13 @@ def build_review_diff(
     # HEAD is resolved once: a commit made during the review would otherwise
     # move every later diff to a tree holding files the private index copy
     # and the scans never saw, and such a file would appear as a deletion
-    # carrying its whole content. An unborn HEAD keeps the symbolic name.
+    # carrying its whole content. An unborn HEAD is pinned to the empty tree,
+    # since a first commit could land during the review too.
     head = _run(top, "rev-parse", "--verify", "-q", "HEAD^{commit}")
-    pinned = head.stdout.decode().strip() if head.returncode == 0 else None
-    target = pinned or "HEAD"
+    if head.returncode == 0:
+        target = head.stdout.decode().strip()
+    else:
+        target = _git(top, "hash-object", "-t", "tree", "/dev/null").decode().strip()
     if base is not None:
         if base.startswith("-"):
             msg = "--base must not start with '-'"
@@ -529,4 +525,4 @@ def build_review_diff(
     # Both modes read one private copy of the index: a file staged during the
     # review must not join `git diff HEAD` after the scans that would exclude it.
     with _index_snapshot(top) as env:
-        return _collect(top, patterns, target, env, staged=staged, pinned=pinned is not None)
+        return _collect(top, patterns, target, env, staged=staged)

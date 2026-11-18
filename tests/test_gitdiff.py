@@ -677,3 +677,63 @@ def test_staged_review_works_before_the_first_commit(tmp_path: Path) -> None:
     _git(r, "add", "a.txt")
     diff = gitdiff.build_review_diff(r, None, [], staged=True)
     assert "+first" in diff.text
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_replace_ref_made_after_the_scans_is_ignored(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, staged: bool
+) -> None:
+    # git diff <oid> honours refs/replace/<oid>, so a replacement created
+    # during the review could swap in a tree holding a denied file.
+    (repo / "a.txt").write_text("visible\n")
+    if staged:
+        _git(repo, "add", "a.txt")
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    def replace_head() -> None:
+        side = repo.parent / "side"
+        _git(repo.parent, "clone", "-q", str(repo), str(side))
+        (side / ".env").write_text("SECRET=1\n")
+        _git(side, "add", ".env")
+        _git(
+            side,
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        )
+        _git(repo, "fetch", "-q", str(side), "HEAD")
+        _git(repo, "replace", head, "FETCH_HEAD")
+
+    _after_call(monkeypatch, "ls-files", replace_head)
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=staged)
+    assert "SECRET" not in diff.text
+    assert "+visible" in diff.text
+
+
+def test_first_commit_during_a_review_cannot_leak_a_denied_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An unborn HEAD is pinned to the empty tree: a first commit after the pin
+    # and a commit of a denied file after the scans must not reach the diff.
+    r = tmp_path / "fresh"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    _git(r, "config", "user.email", "t@example.invalid")
+    _git(r, "config", "user.name", "t")
+    (r / "a.txt").write_text("first\n")
+    _git(r, "add", "a.txt")
+    _after_call(monkeypatch, "--verify", lambda: _git(r, "commit", "-q", "-m", "first"))
+    _after_call(monkeypatch, "ls-files", lambda: _commit_denied(r))
+    diff = gitdiff.build_review_diff(r, None, [str(r.resolve() / ".env")])
+    assert "SECRET" not in diff.text
+    assert "+first" in diff.text
