@@ -727,7 +727,13 @@ prompt does apply. Matching is conservative:
   which leaves the index untouched; they pass the same Claude `Read` check
   as tracked paths. An untracked entry ending in `/` (a nested repository)
   is skipped: diffing `/dev/null` against a directory would compare a path
-  inside it that the check never saw. An empty diff is a usage error. The diff never passes through Claude. Because the
+  inside it that the check never saw. An empty diff is a usage error.
+  Every git call that reads the index (the name scans, the tracked and
+  untracked listings and the content diff) reads one private copy of it,
+  taken once per review without writing under `.git`, so a file staged
+  during the review cannot join the diff after the scans that would
+  exclude it; a symlinked, non-regular or oversized index is `error`.
+  The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
   core.fsmonitor=false ...` with `GIT_NO_LAZY_FETCH=1` and
   `GIT_ALLOW_PROTOCOL=""` set (a partial clone's missing blob cannot start

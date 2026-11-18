@@ -290,7 +290,10 @@ def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
 
     A missing index (nothing ever staged) is mirrored by a missing copy, which
     git reads as empty. Git replaces the index by renaming a new file over
-    it, so a single read sees a consistent version.
+    it, so a single read sees a consistent version. The copy keeps the index's
+    mtime: git's racy-clean check compares each entry's mtime with the index
+    file's, so a copy with a fresh mtime would hide a same-size edit made in
+    the same second as the last index write.
 
     The index is repository-controlled, so it is opened without following a
     symlink or blocking, and only a regular file up to ``INDEX_CAP_BYTES`` is
@@ -310,16 +313,23 @@ def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
     tmp = tempfile.mkdtemp(prefix="agy-hp-index-")
     try:
         copy = Path(tmp) / "index"
-        data = _read_index(source)
-        if data is not None:
+        read = _read_index(source)
+        if read is not None:
+            data, mtime_ns = read
             fsafe.write_new_file(copy, data)
+            os.utime(copy, ns=(mtime_ns, mtime_ns))
         yield {"GIT_INDEX_FILE": str(copy)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _read_index(source: Path) -> Optional[bytes]:
-    """Read the index through one descriptor, or ``None`` if it does not exist."""
+def _read_index(source: Path) -> Optional[tuple[bytes, int]]:
+    """Read the index through one descriptor.
+
+    :param source: Path of the index.
+    :returns: The contents and the mtime in nanoseconds, both from the opened
+        descriptor, or ``None`` if the index does not exist.
+    """
     # O_NONBLOCK keeps a FIFO from blocking the open; O_NOFOLLOW refuses a
     # symlink (for example to /dev/zero).
     try:
@@ -347,16 +357,16 @@ def _read_index(source: Path) -> Optional[bytes]:
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
-        return b"".join(chunks)
+        return b"".join(chunks), st.st_mtime_ns
     finally:
         os.close(fd)
 
 
 def _collect(
-    top: Path, patterns: Sequence[str], target: str, env: Optional[dict[str, str]]
+    top: Path, patterns: Sequence[str], target: str, env: dict[str, str], *, staged: bool
 ) -> ReviewDiff:
-    # A non-None env is the frozen-index environment of staged mode.
-    staged = env is not None
+    # env selects the private index copy, so every call that reads the index
+    # sees the same version, in both modes.
     revs = ("--cached",) if staged else (target,)
     listing = ("ls-files", "-z")
     # The spec lists drivers before each diff that reads the working tree, so
@@ -386,7 +396,9 @@ def _collect(
         if staged
         else [
             p
-            for p in _split_z(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+            for p in _split_z(
+                _git(top, "ls-files", "--others", "--exclude-standard", "-z", extra_env=env)
+            )
             if not p.endswith("/")
         ]
     )
@@ -451,9 +463,10 @@ def build_review_diff(
 
     With ``base``: changes since the merge base (committed and uncommitted).
     Without it: ``git diff HEAD``. Untracked, non-ignored files are appended
-    as new-file diffs without touching the index. With ``staged``: a frozen
-    copy of the index against ``HEAD`` only (as ``git diff --cached`` would
-    show), with no untracked files; the repository's index is never written.
+    as new-file diffs without touching the index. Every mode reads one private
+    copy of the index, so the repository's index is never written. With
+    ``staged``: that copy against ``HEAD`` only (as ``git diff --cached``
+    would show), with no untracked files.
     Paths matching a Claude Read rule are excluded.
 
     :param root: Repository root.
@@ -491,7 +504,7 @@ def build_review_diff(
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
         target = proc.stdout.decode().strip()
-    if staged:
-        with _index_snapshot(top) as env:
-            return _collect(top, patterns, target, env)
-    return _collect(top, patterns, target, None)
+    # Both modes read one private copy of the index: a file staged during the
+    # review must not join `git diff HEAD` after the scans that would exclude it.
+    with _index_snapshot(top) as env:
+        return _collect(top, patterns, target, env, staged=staged)

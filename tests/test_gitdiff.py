@@ -446,6 +446,62 @@ def test_denied_file_staged_after_the_scans_is_excluded(
     assert "+visible" in diff.text
 
 
+def test_denied_file_staged_after_the_scans_is_excluded_without_staged(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "a.txt").write_text("visible\n")
+
+    def stage_denied() -> None:
+        (repo / ".env").write_text("SECRET=1\n")
+        _git(repo, "add", ".env")
+
+    # Fires after the tracked-file listing, before the untracked listing and
+    # the content diff.
+    _after_call(monkeypatch, "ls-files", stage_denied)
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")])
+    assert "SECRET" not in diff.text
+    assert "+visible" in diff.text
+
+
+def test_review_leaves_the_repository_index_untouched(repo: Path) -> None:
+    (repo / "a.txt").write_text("changed\n")
+    (repo / "new.txt").write_text("untracked\n")
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+    diff = gitdiff.build_review_diff(repo, None, [])
+    assert "+changed" in diff.text
+    assert "+untracked" in diff.text
+    assert index.read_bytes() == before
+    assert not (repo / ".git" / "index.lock").exists()
+
+
+def test_symlinked_index_is_refused_without_staged(repo: Path) -> None:
+    (repo / "a.txt").write_text("changed\n")
+    index = repo / ".git" / "index"
+    index.unlink()
+    index.symlink_to("/dev/zero")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [])
+    assert info.value.status == "error"
+    assert "is a symlink or cannot be opened" in info.value.reason
+
+
+def test_same_size_edit_in_the_index_second_is_seen(repo: Path) -> None:
+    # Git content-checks an entry only when its mtime is not older than the
+    # index file's, so the copy must carry the index's mtime.
+    _git(repo, "config", "core.trustctime", "false")
+    t = 1_700_000_000 * 10**9
+    a = repo / "a.txt"
+    a.write_text("one\n")
+    os.utime(a, ns=(t, t))
+    _git(repo, "add", "a.txt")
+    a.write_text("two\n")
+    os.utime(a, ns=(t, t))
+    os.utime(repo / ".git" / "index", ns=(t, t))
+    diff = gitdiff.build_review_diff(repo, None, [])
+    assert "+two" in diff.text
+
+
 def test_empty_index_is_usage_error(repo: Path) -> None:
     (repo / "a.txt").write_text("unstaged only\n")
     (repo / "new.txt").write_text("untracked\n")
