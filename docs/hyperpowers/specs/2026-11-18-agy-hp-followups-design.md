@@ -1,5 +1,7 @@
 # agy-hp follow-ups: patch releases of agy without a release, a longer stuck diagnosis
 
+**Outcome:** implemented 2026-11-18 (2026-11-18-agy-hp-followups.md); 4 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 Two problems surfaced during the 0.3.x acceptance run:
@@ -60,6 +62,20 @@ flags. agy-hp never edits Claude Code settings files.
   call at 600 s and check 4 timed out at 540 s; rejected: a background job
   with the default 540 s budget, because it lets Claude work in parallel
   but gives agy no more time.
+- **Every review mode reads one private copy of the index.** Chosen:
+  `agy-hp review` reads the index through one private copy in every
+  mode, not only with `--staged`; the copy is streamed in chunks and
+  keeps the index's modification time. Rejected: reading the live index
+  outside staged mode, because a file staged after the scans that would
+  exclude it then joins `git diff HEAD`; rejected: a copy with a fresh
+  modification time, because git's racy-clean check compares each
+  entry's time with the index file's, so a same-size edit made in the
+  second of the last index write would vanish from the diff; rejected:
+  reading the whole index into memory before writing the copy, because
+  an index near the 1 GiB cap is then held whole.
+- **The plugin manifest names its author.** Chosen: `plugin.json`
+  carries `"author": { "name": "Scott Arne Johnson" }`. Rejected: no
+  author field, because `claude plugin validate` warns about it.
 
 ## Patch releases borrow the newest pinned tool inventory
 
