@@ -5,6 +5,7 @@ import subprocess
 import threading
 import time
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -13,7 +14,6 @@ from agy_hp import gitdiff, guards
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -602,10 +602,29 @@ def test_staged_diff_over_cap_does_not_suggest_base(
 def test_oversized_index_is_refused(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (repo / "a.txt").write_text("staged\n")
     _git(repo, "add", "a.txt")
-    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", 8, raising=False)
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", 8)
     err = _staged_review_error(repo)
     assert err.status == "error"
     assert "index" in err.reason
+
+
+def test_index_copy_matches_the_index_across_chunks(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "a.txt").write_text("staged\n")
+    _git(repo, "add", "a.txt")
+    monkeypatch.setattr(gitdiff, "_COPY_CHUNK_BYTES", 7)
+    source = repo / ".git" / "index"
+    with gitdiff._index_snapshot(repo.resolve()) as env:
+        copy = Path(env["GIT_INDEX_FILE"])
+        assert copy.read_bytes() == source.read_bytes()
+        assert copy.stat().st_mode & 0o777 == 0o600
+
+
+def test_missing_index_leaves_no_copy(repo: Path) -> None:
+    (repo / ".git" / "index").unlink()
+    with gitdiff._index_snapshot(repo.resolve()) as env:
+        assert not Path(env["GIT_INDEX_FILE"]).exists()
 
 
 def test_staged_with_base_is_usage_error(repo: Path) -> None:

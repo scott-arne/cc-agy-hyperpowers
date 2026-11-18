@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn, Optional, cast
 
-from agy_hp import fsafe, guards
+from agy_hp import guards
 from agy_hp.runner import PROMPT_CAP_BYTES
 
 if TYPE_CHECKING:
@@ -313,29 +313,31 @@ def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
     tmp = tempfile.mkdtemp(prefix="agy-hp-index-")
     try:
         copy = Path(tmp) / "index"
-        read = _read_index(source)
-        if read is not None:
-            data, mtime_ns = read
-            fsafe.write_new_file(copy, data)
-            os.utime(copy, ns=(mtime_ns, mtime_ns))
+        _copy_index(source, copy)
         yield {"GIT_INDEX_FILE": str(copy)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _read_index(source: Path) -> Optional[tuple[bytes, int]]:
-    """Read the index through one descriptor.
+def _copy_index(source: Path, dest: Path) -> None:
+    """Copy the index to ``dest`` chunk by chunk through one descriptor.
 
-    :param source: Path of the index.
-    :returns: The contents and the mtime in nanoseconds, both from the opened
-        descriptor, or ``None`` if the index does not exist.
+    Nothing is created when the index does not exist. At most one chunk is
+    held in memory, so an index near ``INDEX_CAP_BYTES`` is not buffered
+    whole. The copy keeps the index's mtime, because git's racy-clean check
+    compares it with the entries' mtimes.
+
+    :param source: The repository's index.
+    :param dest: The private copy to create (mode 0600, must not exist).
+    :raises DiffError: When the index is a symlink, cannot be opened, is not
+        a regular file, or is larger than ``INDEX_CAP_BYTES``.
     """
     # O_NONBLOCK keeps a FIFO from blocking the open; O_NOFOLLOW refuses a
     # symlink (for example to /dev/zero).
     try:
         fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except FileNotFoundError:
-        return None
+        return
     except OSError as exc:
         msg = f"git index {source} is a symlink or cannot be opened"
         raise DiffError(_ERROR, msg) from exc
@@ -347,17 +349,19 @@ def _read_index(source: Path) -> Optional[tuple[bytes, int]]:
         if st.st_size > INDEX_CAP_BYTES:
             msg = f"git index {source} is larger than {INDEX_CAP_BYTES} bytes"
             raise DiffError(_ERROR, msg)
-        # Never read past the size seen on this descriptor, so a file that
-        # grows after fstat cannot enlarge the copy.
-        chunks: list[bytes] = []
-        remaining = st.st_size
-        while remaining > 0:
-            chunk = os.read(fd, min(_COPY_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks), st.st_mtime_ns
+        out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(out, "wb") as fh:
+            # Never read past the size seen on this descriptor, so a file that
+            # grows after fstat cannot enlarge the copy.
+            remaining = st.st_size
+            while remaining > 0:
+                chunk = os.read(fd, min(_COPY_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                remaining -= len(chunk)
+        # After the close, so no later write moves the mtime.
+        os.utime(dest, ns=(st.st_mtime_ns, st.st_mtime_ns))
     finally:
         os.close(fd)
 
