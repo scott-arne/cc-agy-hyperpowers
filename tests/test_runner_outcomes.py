@@ -134,6 +134,56 @@ def test_late_auth_failure_is_not_ready(tmp_path: Path) -> None:
     assert runner.classify(r, schema=False, timeout_s=600).status == "not-ready"
 
 
+# agy logs this at every start when it authenticates some other way (an
+# AGY_BIN wrapper), so it says nothing about why a run failed.
+LOGIN_NOISE = (
+    "E1117 19:43:54.035781 83 errorreport.go:307] error getting token source: "
+    "You are not logged into Antigravity.\n"
+)
+PLAN_WARNING = "warning: --mode plan has no effect while slash command expansion is disabled.\n"
+
+
+def test_print_timeout_error_line_is_timeout(tmp_path: Path) -> None:
+    stderr = (
+        PLAN_WARNING + "error: print timeout after 9m0s with the turn still in progress\n"
+        'AGY_ERROR: {"short_error":"print timeout after 9m0s","status":"DEADLINE_EXCEEDED",'
+        '"retryable":false,"reason":"print_timeout"}\n'
+    )
+    r = _result(tmp_path, rc=1, lines=(ev_init(),), stderr=stderr, log=LOGIN_NOISE, elapsed=1.0)
+    c = runner.classify(r, schema=False, timeout_s=540)
+    assert (c.status, c.reason) == ("timeout", "agy's 540 s print timeout elapsed")
+
+
+def test_login_noise_in_the_log_is_not_an_auth_failure(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=7, lines=(), stderr="boom", log=LOGIN_NOISE)
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert (c.status, c.reason) == ("error", "agy exited 7: boom")
+
+
+def test_model_error_in_the_log_is_still_not_ready(tmp_path: Path) -> None:
+    log = LOGIN_NOISE + "E1117 agent.go:1] plan model not specified\n"
+    r = _result(tmp_path, rc=1, lines=(), stderr="boom", log=log)
+    assert runner.classify(r, schema=False, timeout_s=600).status == "not-ready"
+
+
+def test_error_reason_comes_from_the_agy_error_line(tmp_path: Path) -> None:
+    stderr = (
+        PLAN_WARNING + 'AGY_ERROR: {"short_error":"INVALID_ARGUMENT (code 400): bad schema",'
+        '"status":"INVALID_ARGUMENT","retryable":false}\n'
+    )
+    r = _result(tmp_path, rc=1, lines=(), stderr=stderr, log=LOGIN_NOISE)
+    c = runner.classify(r, schema=True, timeout_s=600)
+    assert c.status == "error"
+    assert c.reason == "agy exited 1: INVALID_ARGUMENT (code 400): bad schema"
+
+
+@pytest.mark.parametrize("line", ["AGY_ERROR: {broken", "AGY_ERROR: [1]", 'AGY_ERROR: {"x": 1}'])
+def test_unusable_agy_error_line_falls_back_to_stderr(tmp_path: Path, line: str) -> None:
+    r = _result(tmp_path, rc=1, lines=(), stderr=f"first line\n{line}\n")
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert (c.status, c.reason) == ("error", "agy exited 1: first line")
+
+
 def test_watchdog_beats_auth_signature(tmp_path: Path) -> None:
     r = _result(tmp_path, rc=None, timed_out=True, stderr="authentication required")
     assert runner.classify(r, schema=False, timeout_s=600).status == "timeout"

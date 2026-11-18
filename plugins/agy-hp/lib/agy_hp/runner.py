@@ -33,15 +33,24 @@ MAX_TIMEOUT_S: int = 86400
 # The CLI's default --timeout. With WATCHDOG_GRACE_S the agy phase ends
 # within 570 s, inside a 600 s caller limit such as Claude Code's Bash cap.
 DEFAULT_TIMEOUT_S: int = 540
-# agy reports authentication failures as model errors (spec fact 6).
-AUTH_SIGNATURES: tuple[str, ...] = (
-    "authentication required",
-    "not logged in",
-    "permission_denied",
+# agy reports authentication failures as model errors (spec fact 6). These
+# are searched in agy.log as well as in the answer and stderr.
+MODEL_ERROR_SIGNATURES: tuple[str, ...] = (
     "plan model not specified",
     "is not recognized as a known model",
     "timed out waiting for available models",
 )
+# The rest are searched only in the answer and stderr. agy.log says "You are
+# not logged into Antigravity" at every start when an AGY_BIN wrapper
+# authenticates another way, so a log match would make every failure not-ready.
+AUTH_SIGNATURES: tuple[str, ...] = (
+    "authentication required",
+    "not logged in",
+    "permission_denied",
+    *MODEL_ERROR_SIGNATURES,
+)
+# agy's last stderr line on a failed run: "AGY_ERROR: " and a JSON object.
+AGY_ERROR_PREFIX = "AGY_ERROR: "
 
 # Indirections so tests can observe signals without patching os globally.
 _kill = os.kill
@@ -593,6 +602,23 @@ def timeout_error(timeout_s: int) -> Optional[str]:
     return None
 
 
+def _agy_error(stderr: str) -> dict[str, object]:
+    """Return the object on agy's last ``AGY_ERROR:`` stderr line.
+
+    :param stderr: agy's stderr.
+    :returns: The parsed object, or an empty dict when there is no such line
+        or it does not hold a JSON object.
+    """
+    for line in reversed(stderr.splitlines()):
+        if line.startswith(AGY_ERROR_PREFIX):
+            try:
+                parsed: object = json.loads(line[len(AGY_ERROR_PREFIX) :])
+            except (ValueError, RecursionError):
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
 def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads clearest
     result: RunResult,
     *,
@@ -629,17 +655,25 @@ def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads c
         reason = f"the wrapper watchdog fired after {timeout_s + WATCHDOG_GRACE_S} s"
         return Classified("timeout", reason, None, [], None, used)
     if outcome.returncode != 0:
-        # Auth is checked first: a late auth failure also exceeds the timeout.
-        combined = f"{result.text}\n{result.stderr}\n{result.log_text}".lower()
-        if any(sig in combined for sig in AUTH_SIGNATURES):
+        agy_error = _agy_error(result.stderr)
+        timeout_reason = f"agy's {timeout_s} s print timeout elapsed"
+        if agy_error.get("reason") == "print_timeout":
+            return Classified("timeout", timeout_reason, None, [], None, used)
+        # Auth is checked next: a late auth failure also exceeds the timeout.
+        combined = f"{result.text}\n{result.stderr}".lower()
+        log = result.log_text.lower()
+        if any(sig in combined for sig in AUTH_SIGNATURES) or any(
+            sig in log for sig in MODEL_ERROR_SIGNATURES
+        ):
             reason = "agy reported an authentication or model problem; run `agy-hp preflight`"
             return Classified("not-ready", reason, None, [], None, used)
         if outcome.elapsed_s >= timeout_s:
-            reason = f"agy's {timeout_s} s print timeout elapsed"
-            return Classified("timeout", reason, None, [], None, used)
-        first = next((ln.strip() for ln in result.stderr.splitlines() if ln.strip()), "")
+            return Classified("timeout", timeout_reason, None, [], None, used)
+        detail = agy_error.get("short_error")
+        if not isinstance(detail, str) or not detail.strip():
+            detail = next((ln.strip() for ln in result.stderr.splitlines() if ln.strip()), "")
         return Classified(
-            "error", f"agy exited {outcome.returncode}: {first}", None, [], None, used
+            "error", f"agy exited {outcome.returncode}: {detail.strip()}", None, [], None, used
         )
     if result.stream.result_text is None:
         return Classified("error", "agy produced no result event", None, [], None, used)

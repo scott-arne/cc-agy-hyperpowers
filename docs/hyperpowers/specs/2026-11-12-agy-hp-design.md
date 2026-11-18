@@ -886,9 +886,9 @@ replace the outcome already reported.
 | `ok` | 0 | completed, no denial detected |
 | `denied` | 0 | completed and at least one denial was detected; answer may be incomplete |
 | `usage-error` | 2 | bad arguments, rejected agy flag, prompt too large, empty review diff |
-| `not-installed`, `not-ready` | 3 | binary or python3 missing, Python older than 3.9, version not validated, or not authenticated; known auth signatures (fact 6) map to `not-ready` with a hint to run preflight |
-| `timeout` | 4 | `--print-timeout` or wrapper watchdog (timeout + 30 s) fired; process group terminated |
-| `error` | 5 | any other failure, including unsafe run root, no `result` event or empty answer, schema-invalid output |
+| `not-installed`, `not-ready` | 3 | binary or python3 missing, Python older than 3.9, version not validated, or not authenticated; known auth signatures (fact 6) map to `not-ready` with a hint to run preflight. Only the model-error signatures are searched in `agy.log`, which says "You are not logged into Antigravity" at every start when an `AGY_BIN` wrapper authenticates another way |
+| `timeout` | 4 | `--print-timeout` or wrapper watchdog (timeout + 30 s) fired; process group terminated. agy's last stderr line `AGY_ERROR: {...}` with `"reason": "print_timeout"` is a timeout whatever else the output says |
+| `error` | 5 | any other failure, with the `short_error` of agy's `AGY_ERROR` line as the reason when present, including unsafe run root, no `result` event or empty answer, schema-invalid output |
 | `blocked-by-claude` | 6 | self-check refused the run, a Claude settings file was unreadable, a wrapper-read file matched a Claude read rule, or the post-run read check withheld the answer |
 | `interrupted` | 130 / 143 | the wrapper received SIGINT / SIGTERM; agy was terminated |
 
