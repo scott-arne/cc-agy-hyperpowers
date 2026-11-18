@@ -366,12 +366,23 @@ def _copy_index(source: Path, dest: Path) -> None:
         os.close(fd)
 
 
-def _collect(
-    top: Path, patterns: Sequence[str], target: str, env: dict[str, str], *, staged: bool
+def _collect(  # noqa: PLR0913 - keyword-only mode flags
+    top: Path,
+    patterns: Sequence[str],
+    target: str,
+    env: dict[str, str],
+    *,
+    staged: bool,
+    pinned: bool,
 ) -> ReviewDiff:
     # env selects the private index copy, so every call that reads the index
-    # sees the same version, in both modes.
-    revs = ("--cached",) if staged else (target,)
+    # sees the same version, in both modes. A staged review names the pinned
+    # commit too; with an unborn HEAD, --cached alone compares against the
+    # empty tree.
+    if staged:
+        revs: tuple[str, ...] = ("--cached", target) if pinned else ("--cached",)
+    else:
+        revs = (target,)
     listing = ("ls-files", "-z")
     # The spec lists drivers before each diff that reads the working tree, so
     # every such call below takes a fresh listing.
@@ -470,7 +481,8 @@ def build_review_diff(
     as new-file diffs without touching the index. Every mode reads one private
     copy of the index, so the repository's index is never written. With
     ``staged``: that copy against ``HEAD`` only (as ``git diff --cached``
-    would show), with no untracked files.
+    would show), with no untracked files. ``HEAD`` is resolved to a commit
+    once per review, so a commit made meanwhile cannot change what is diffed.
     Paths matching a Claude Read rule are excluded.
 
     :param root: Repository root.
@@ -498,12 +510,18 @@ def build_review_diff(
     if top is None:
         msg = f"{root} is not a git repository"
         raise DiffError(_USAGE, msg)
-    target = "HEAD"
+    # HEAD is resolved once: a commit made during the review would otherwise
+    # move every later diff to a tree holding files the private index copy
+    # and the scans never saw, and such a file would appear as a deletion
+    # carrying its whole content. An unborn HEAD keeps the symbolic name.
+    head = _run(top, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+    pinned = head.stdout.decode().strip() if head.returncode == 0 else None
+    target = pinned or "HEAD"
     if base is not None:
         if base.startswith("-"):
             msg = "--base must not start with '-'"
             raise DiffError(_USAGE, msg)
-        proc = _run(top, "merge-base", base, "HEAD")
+        proc = _run(top, "merge-base", base, target)
         if proc.returncode != 0:
             msg = f"cannot find a merge base between {base} and HEAD"
             raise DiffError(_USAGE, msg)
@@ -511,4 +529,4 @@ def build_review_diff(
     # Both modes read one private copy of the index: a file staged during the
     # review must not join `git diff HEAD` after the scans that would exclude it.
     with _index_snapshot(top) as env:
-        return _collect(top, patterns, target, env, staged=staged)
+        return _collect(top, patterns, target, env, staged=staged, pinned=pinned is not None)

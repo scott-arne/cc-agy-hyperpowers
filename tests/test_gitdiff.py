@@ -463,6 +463,28 @@ def test_denied_file_staged_after_the_scans_is_excluded_without_staged(
     assert "+visible" in diff.text
 
 
+def _commit_denied(repo: Path) -> None:
+    (repo / ".env").write_text("SECRET=1\n")
+    _git(repo, "add", ".env")
+    _git(repo, "commit", "-q", "-m", "denied")
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_denied_file_committed_after_the_scans_is_excluded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, staged: bool
+) -> None:
+    # The private index copy lacks a file committed during the review. Diffed
+    # against a HEAD that moved to include it, the file would appear as a
+    # deletion carrying its whole content, with no exclusion for it.
+    (repo / "a.txt").write_text("visible\n")
+    if staged:
+        _git(repo, "add", "a.txt")
+    _after_call(monkeypatch, "ls-files", lambda: _commit_denied(repo))
+    diff = gitdiff.build_review_diff(repo, None, [str(repo.resolve() / ".env")], staged=staged)
+    assert "SECRET" not in diff.text
+    assert "+visible" in diff.text
+
+
 def test_review_leaves_the_repository_index_untouched(repo: Path) -> None:
     (repo / "a.txt").write_text("changed\n")
     (repo / "new.txt").write_text("untracked\n")
@@ -642,4 +664,16 @@ def test_staged_diff_before_the_first_commit(tmp_path: Path) -> None:
     (fresh / "first.txt").write_text("first\n")
     _git(fresh, "add", "first.txt")
     diff = gitdiff.build_review_diff(fresh, None, [], staged=True)
+    assert "+first" in diff.text
+
+
+def test_staged_review_works_before_the_first_commit(tmp_path: Path) -> None:
+    # With an unborn HEAD there is no commit to pin; --cached alone compares
+    # the index copy against the empty tree.
+    r = tmp_path / "fresh"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    (r / "a.txt").write_text("first\n")
+    _git(r, "add", "a.txt")
+    diff = gitdiff.build_review_diff(r, None, [], staged=True)
     assert "+first" in diff.text

@@ -734,7 +734,11 @@ prompt does apply. Matching is conservative:
   repository git itself may still touch or add a shared index file under
   `.git` while reading the copy), so a file staged during the review
   cannot join the diff after the scans that would exclude it; a
-  symlinked, non-regular or oversized index is `error`.
+  symlinked, non-regular or oversized index is `error`. `HEAD` is
+  likewise resolved to a commit once per review, so a commit made during
+  the review cannot bring in a file the scans never saw (it would
+  otherwise show as a deletion carrying its content); before the first
+  commit, `--staged` compares against the empty tree.
   The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
   core.fsmonitor=false ...` with `GIT_NO_LAZY_FETCH=1` and
