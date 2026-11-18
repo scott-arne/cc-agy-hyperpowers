@@ -15,6 +15,14 @@ from agy_hp.config import TRIGGERS
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+# The stuck diagnosis runs as a background job. Its agy phase ends within
+# STUCK_TIMEOUT_S plus the wrapper's 30 s watchdog grace, leaving 60 s of two
+# waits for the worker's preparation and result publication; each wait stays
+# within the 600 s Bash cap (spec 2026-11-18 "The stuck diagnosis runs as a
+# background job").
+STUCK_TIMEOUT_S = 990
+WAIT_TIMEOUT_S = 540
+
 # "{shim}" is replaced with the quoted shim path. str.replace is used rather
 # than str.format so a literal brace added to the text later cannot break it.
 _COMMON_LINES: tuple[str, ...] = (
@@ -35,10 +43,12 @@ _COMMON_LINES: tuple[str, ...] = (
     ),
     (
         "- When a call fails (any status other than ok, denied or started), mention it to the "
-        "user once, do not retry, and leave that trigger off for the rest of the session. The "
-        "exception: a review with status usage-error because the change is too large (its "
+        "user once, do not retry, and leave that trigger off for the rest of the session. Two "
+        "exceptions: a review with status usage-error because the change is too large (its "
         "reason mentions the prompt cap or the 100 KiB limit) skips only that moment; tell the "
-        "user the change was too large for an agy review and keep the trigger on."
+        "user the change was too large for an agy review and keep the trigger on. And the first "
+        "wait of a stuck diagnosis that reports running is not a failure; the stuck procedure "
+        "says what follows."
     ),
     (
         "- When the user says to skip agy, skip it for that moment; when they say to stop using "
@@ -69,7 +79,8 @@ PROCEDURES: dict[str, str] = {
         "comment-only, formatting-only and mechanical edits of a few lines do not count. As soon "
         "as the code is written, start `{shim} review --background --schema builtin:review`, "
         "adding `--base <commit before the work started>` when the work is already committed. "
-        "Run the final checks and tests while it runs, then `{shim} wait --timeout 540 <jobId>` "
+        "Run the final checks and tests while it runs, then "
+        f"`{{shim}} wait --timeout {WAIT_TIMEOUT_S} <jobId>` "
         "and `{shim} result <jobId>`. If wait reports the job still running, run "
         "`{shim} cancel <jobId>` and treat the review as a failed call. Check the findings, fix "
         "the ones that hold, rerun the affected checks, and include agy's outcome in your report."
@@ -88,8 +99,13 @@ PROCEDURES: dict[str, str] = {
         "Trigger stuck: after two failed attempts to fix the same bug (a fix was applied and the "
         "failure remains), compose a prompt holding the symptom, the exact error, each attempt "
         "and why it failed, and the relevant file paths, and asking for a diagnosis rather than "
-        "a patch. Run `{shim} ask -- '<prompt>'` in the foreground (the read-only profile, so "
-        "agy can read the repository). Treat the answer as a hypothesis to test. " + _QUOTING
+        f"a patch. Start `{{shim}} ask --background --timeout {STUCK_TIMEOUT_S} -- '<prompt>'` "
+        "(the read-only profile, so agy can read the repository). Keep investigating while it "
+        f"runs, then run `{{shim}} wait --timeout {WAIT_TIMEOUT_S} <jobId>`. The first wait "
+        "reporting status running is not a failed call: wait once more the same way. If the "
+        "second wait also reports running, run `{shim} cancel <jobId>` and treat it as a failed "
+        "call. Otherwise run `{shim} result <jobId>` and treat the answer as a hypothesis to "
+        "test. " + _QUOTING
     ),
     "design": (
         "Trigger design: before presenting a design, plan or comparison of approaches that has "

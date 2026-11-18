@@ -221,10 +221,13 @@ The text tells Claude:
   which findings were acted on and which were rejected, and why.
 - When a call fails (any status other than `ok`, `denied` or `started`),
   mention it to the user once, do not retry, and leave that trigger off
-  for the rest of the session. The exception: a review with status
+  for the rest of the session. Two exceptions: a review with status
   `usage-error` because the change is too large (its reason mentions the
   prompt cap or the 100 KiB limit) skips only that moment; tell the user
   the change was too large for an agy review and keep the trigger on.
+  And the first wait of a stuck diagnosis that reports `running` is not a
+  failure; the stuck procedure says what follows. (Added 2026-11-18,
+  docs/hyperpowers/specs/2026-11-18-agy-hp-followups-design.md.)
   (Added after manual acceptance, 2026-11-17: a large change in another
   project turned change-done off for its whole session.)
 - When the user says to skip agy, skip it for that moment; when they say
@@ -264,10 +267,16 @@ The text tells Claude:
 - **stuck.** After two failed attempts to fix the same bug (a fix was
   applied and the failure remains), compose a prompt holding the symptom,
   the exact error, each attempt and why it failed, and the relevant file
-  paths, and asking for a diagnosis rather than a patch. Run
-  `<shim> ask -- '<prompt>'` in the foreground (the `read-only` profile,
-  so agy can read the repository). Treat the answer as a hypothesis to
-  test.
+  paths, and asking for a diagnosis rather than a patch. Start
+  `<shim> ask --background --timeout 990 -- '<prompt>'` (the `read-only`
+  profile, so agy can read the repository). Keep investigating while it
+  runs, then run `<shim> wait --timeout 540 <jobId>`. The first wait
+  reporting status `running` is not a failed call: wait once more the
+  same way. If the second wait also reports `running`, run
+  `<shim> cancel <jobId>` and treat it as a failed call. Otherwise run
+  `<shim> result <jobId>` and treat the answer as a hypothesis to test.
+  (Changed 2026-11-18 from a foreground `ask`;
+  docs/hyperpowers/specs/2026-11-18-agy-hp-followups-design.md.)
 - **design.** Before presenting a design, plan or comparison of
   approaches that has real alternatives, compose a prompt holding the
   draft and asking for its weaknesses, missed alternatives and risks. Run

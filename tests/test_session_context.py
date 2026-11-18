@@ -59,7 +59,7 @@ def test_procedures_name_their_commands() -> None:
         "/x/agy-hp result <jobId>",
         "/x/agy-hp cancel <jobId>",
         "/x/agy-hp review --staged --schema builtin:review",
-        "/x/agy-hp ask -- '<prompt>'",
+        "/x/agy-hp ask --background --timeout 990 -- '<prompt>'",
         "/x/agy-hp ask --sealed -- '<prompt>'",
     ):
         assert command in text
@@ -75,6 +75,83 @@ def test_an_oversized_review_skips_only_that_moment() -> None:
         "a review with status usage-error because the change is too large (its reason mentions "
         "the prompt cap or the 100 KiB limit) skips only that moment"
     ) in text
+
+
+# The common rules verbatim, so an accidental edit fails a test.
+EXPECTED_COMMON = (
+    (
+        "agy-hp triggers: the user turned the agy-hp triggers below on in the agy-hp config, "
+        "usually through /agy-hp:setup. agy (Antigravity) runs read-only."
+    ),
+    "",
+    "Rules for every trigger below:",
+    (
+        "- Make each shim call as one Bash call to {shim}, with dangerouslyDisableSandbox: true, "
+        "no cd, no environment prefix, no chaining, and a Bash tool timeout of 600000 ms."
+    ),
+    (
+        "- agy's findings are advice. Check each one against the code or the draft before acting "
+        "on it. Afterwards, tell the user in a line or two which findings you acted on and which "
+        "you rejected, and why."
+    ),
+    (
+        "- When a call fails (any status other than ok, denied or started), mention it to the "
+        "user once, do not retry, and leave that trigger off for the rest of the session. Two "
+        "exceptions: a review with status usage-error because the change is too large (its "
+        "reason mentions the prompt cap or the 100 KiB limit) skips only that moment; tell the "
+        "user the change was too large for an agy review and keep the trigger on. And the first "
+        "wait of a stuck diagnosis that reports running is not a failure; the stuck procedure "
+        "says what follows."
+    ),
+    (
+        "- When the user says to skip agy, skip it for that moment; when they say to stop using "
+        "agy, stop for the rest of the session."
+    ),
+    "- Never run a trigger twice on unchanged code or an unchanged draft.",
+    (
+        "- The three rules above depend on what happened earlier in the session, which a "
+        "compaction summary can drop. When it is unclear whether the user stopped agy, a trigger "
+        "failed, or a review already covered the current code, skip the run."
+    ),
+    (
+        "- When a result's text is null, read the answer from the file named by resultPath with "
+        "the Read tool."
+    ),
+)
+
+
+def test_common_rules_are_exact() -> None:
+    assert "\n".join(EXPECTED_COMMON) == session_context.COMMON
+
+
+def test_stuck_runs_in_the_background_with_two_waits() -> None:
+    text = session_context.build_context({**ALL_OFF, "stuck": True}, "/x/agy-hp")
+    assert text is not None
+    stuck = text[text.index("Trigger stuck:") :]
+    steps = [
+        "/x/agy-hp ask --background --timeout 990 -- '<prompt>'",
+        "/x/agy-hp wait --timeout 540 <jobId>",
+        (
+            "The first wait reporting status running is not a failed call: wait once more the "
+            "same way."
+        ),
+        (
+            "If the second wait also reports running, run `/x/agy-hp cancel <jobId>` and treat "
+            "it as a failed call."
+        ),
+        "/x/agy-hp result <jobId>",
+    ]
+    positions = [stuck.index(step) for step in steps]
+    assert positions == sorted(positions)
+    assert "/x/agy-hp ask -- '<prompt>'" not in text
+
+
+def test_stuck_budget_fits_two_waits() -> None:
+    # The agy phase ends within the timeout plus the watchdog grace; 60 s of
+    # the two waits stay for the worker's preparation and publication.
+    budget = session_context.STUCK_TIMEOUT_S + runner.WATCHDOG_GRACE_S + 60
+    assert budget <= 2 * session_context.WAIT_TIMEOUT_S
+    assert session_context.WAIT_TIMEOUT_S <= runner.DEFAULT_TIMEOUT_S
 
 
 def test_shim_path_with_a_space_is_quoted() -> None:
@@ -160,12 +237,9 @@ def test_shim_is_silent_on_a_symlinked_config(tmp_path: Path) -> None:
 
 
 def _main(capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
-    old = os.umask(0o022)
-    os.umask(old)
-    try:
-        code = cli.main(["session-context"])
-    finally:
-        os.umask(old)
+    # session-context is dispatched before main() sets the umask, so there is
+    # nothing to save or restore.
+    code = cli.main(["session-context"])
     return code, capsys.readouterr().out
 
 
