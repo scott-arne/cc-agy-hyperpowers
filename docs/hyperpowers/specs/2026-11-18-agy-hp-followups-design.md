@@ -131,16 +131,18 @@ diagnosis that reports `running` is not a failure; the stuck procedure
 says what follows. The rule already treats `started`, the launch result,
 as success.
 
-The quoting rule shared with `design` is unchanged. The budget fits the
-waits. Before agy starts, a background job's worker runs bounded steps:
-version detection in preflight (10 s), the readiness check (`agy models`,
-20 s, cached for 10 minutes) and version detection again in the runner
-(10 s), at most 40 s together and normally under a second. The agy phase
-then ends within the timeout plus `WATCHDOG_GRACE_S` (30 s). So the whole
-job ends within 40 + 990 + 30 = 1060 s, inside the 1080 s of two waits
-that start after the launcher returns; a cancel is needed only when a
-step hangs past its bound. Each call stays under the 600 s Bash cap that
-the common rules set.
+The quoting rule shared with `design` is unchanged. The budget leaves
+room in the waits rather than promising a whole-job bound. The agy phase
+ends within the timeout plus `WATCHDOG_GRACE_S` (30 s), at 1020 s, leaving
+60 s of the 1080 s of two waits for the worker's preparation (Claude rule
+loading, prompt building, the read-glob expansion) and its result
+publication. Those normally take a second or two but share no deadline:
+the companion spec's "Timeouts" section bounds only the agy phase, and its
+cancel contract says a `cancel` during a pre-run phase can still report
+`running`. Neither changes here. Whatever the second wait or the `cancel`
+reports, a stuck diagnosis that has not finished after the second wait is
+a failed call, so Claude never waits a third time. Each call stays under
+the 600 s Bash cap that the common rules set.
 
 ## Testing
 
@@ -158,10 +160,10 @@ the common rules set.
   call; the common failure rule carries the matching exception.
 - `session_context` defines the stuck timeout and the wait timeout as
   constants used to build the text, and a test ties them to the code: the
-  default `timeout` of `locate.read_version` (twice) plus that of
-  `locate.check_ready`, plus the stuck timeout, plus
-  `runner.WATCHDOG_GRACE_S`, is at most two waits, so changing any of
-  them fails a test rather than a session.
+  stuck timeout plus `runner.WATCHDOG_GRACE_S` leaves at least 60 s of two
+  waits, and the wait timeout is at most `runner.DEFAULT_TIMEOUT_S`
+  (540 s, sized for the 600 s Bash cap), so changing either constant fails
+  a test rather than a session.
 
 ## Manual acceptance
 
