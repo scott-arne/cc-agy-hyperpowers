@@ -230,8 +230,8 @@ borrows that table, and a borrowed table still needs an exact match;
 
 - [ ] **Step 7: Run ruff, mypy and the full suite**
 
-Run: `ruff check plugins/agy-hp/lib/agy_hp/probes.py tests/test_probes_oracle.py tests/test_validated_records.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`, then `.venv/bin/pytest -q tests` (outside the sandbox).
-Expected: clean, clean, all pass.
+Run: `ruff check plugins/agy-hp/lib/agy_hp/probes.py tests/test_probes_oracle.py tests/test_validated_records.py`, `ruff format --check plugins/agy-hp/lib/agy_hp/probes.py tests/test_probes_oracle.py tests/test_validated_records.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`, then `.venv/bin/pytest -q tests` (outside the sandbox).
+Expected: clean (run `ruff format` on any file the check names, then rerun), clean, all pass.
 
 - [ ] **Step 8: Commit**
 
@@ -430,8 +430,8 @@ In "Trigger procedures", replace the whole `- **stuck.** ...` item with:
 
 - [ ] **Step 7: Run ruff and mypy**
 
-Run: `ruff check plugins/agy-hp/lib/agy_hp/session_context.py tests/test_session_context.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`.
-Expected: clean.
+Run: `ruff check plugins/agy-hp/lib/agy_hp/session_context.py tests/test_session_context.py`, `ruff format --check plugins/agy-hp/lib/agy_hp/session_context.py tests/test_session_context.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`.
+Expected: clean (run `ruff format` on any file the check names, then rerun).
 
 - [ ] **Step 8: Commit**
 
@@ -589,8 +589,8 @@ exclude it; a symlinked, non-regular or oversized index is `error`.
 
 - [ ] **Step 6: Run ruff, mypy and the full suite**
 
-Run: `ruff check plugins/agy-hp/lib/agy_hp/gitdiff.py tests/test_gitdiff.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`, then `.venv/bin/pytest -q tests` (outside the sandbox).
-Expected: clean, clean, all pass.
+Run: `ruff check plugins/agy-hp/lib/agy_hp/gitdiff.py tests/test_gitdiff.py`, `ruff format --check plugins/agy-hp/lib/agy_hp/gitdiff.py tests/test_gitdiff.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`, then `.venv/bin/pytest -q tests` (outside the sandbox).
+Expected: clean (run `ruff format` on any file the check names, then rerun), clean, all pass.
 
 - [ ] **Step 7: Commit**
 
@@ -604,7 +604,7 @@ git commit -m "fix: read one private index copy in every review mode"
 
 ### Task 4: Stream the index copy
 
-**Risk tier:** standard — refactors how the index copy is written; behaviour and limits stay the same.
+**Risk tier:** high — rewrites the index copy's symlink, regular-file and size checks and its private-file creation, a security surface.
 
 **Depends on:** Task 3
 
@@ -620,7 +620,7 @@ git commit -m "fix: read one private index copy in every review mode"
 
 - [ ] **Step 1: Write the tests**
 
-Add to `tests/test_gitdiff.py` (add `from pathlib import Path` at module level if only the `TYPE_CHECKING` import exists; the tests below use `Path` at run time):
+Add to `tests/test_gitdiff.py`. The tests below use `Path` at run time, so move its import out of the `if TYPE_CHECKING:` block: add `from pathlib import Path` with the other top-level imports and delete `from pathlib import Path` from that block (keeping a `Path` import in both places fails ruff with TC004).
 
 ```python
 def test_index_copy_matches_the_index_across_chunks(
@@ -725,8 +725,8 @@ Expected: all pass.
 
 - [ ] **Step 5: Run ruff and mypy**
 
-Run: `ruff check plugins/agy-hp/lib/agy_hp/gitdiff.py tests/test_gitdiff.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`.
-Expected: clean.
+Run: `ruff check plugins/agy-hp/lib/agy_hp/gitdiff.py tests/test_gitdiff.py`, `ruff format --check plugins/agy-hp/lib/agy_hp/gitdiff.py tests/test_gitdiff.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`.
+Expected: clean (run `ruff format` on any file the check names, then rerun).
 
 - [ ] **Step 6: Commit**
 
@@ -745,7 +745,7 @@ git commit -m "fix: stream the index copy instead of buffering it whole"
 **Depends on:** none
 
 **Files:**
-- Modify: `plugins/agy-hp/lib/agy_hp/cli.py:85-107` (`_parser`)
+- Modify: `plugins/agy-hp/lib/agy_hp/cli.py:85-107` (`_parser`), `:870-884` (`_dispatch`, before `parse_args`)
 - Modify: `docs/hyperpowers/specs/2026-11-12-agy-hp-design.md` (the `--format` bullets before "Statuses and exit codes")
 - Test: `tests/test_cli.py`
 
@@ -770,6 +770,7 @@ def test_json_only_commands_answer_help_with_one_json_line(command: str, flag: s
     assert len(lines) == 1
     out = json.loads(lines[0])
     assert (proc.returncode, out["status"]) == (2, "usage-error")
+    assert out["reason"] == f"{command} has no -h or --help; it always prints one JSON line"
 ```
 
 - [ ] **Step 2: Run it to verify it fails**
@@ -779,12 +780,25 @@ Expected: FAIL: argparse prints its help text, so `json.loads` fails, and the ex
 
 - [ ] **Step 3: Implement**
 
-In `_parser()` in `plugins/agy-hp/lib/agy_hp/cli.py`, pass `add_help=False` to the three `sub.add_parser(...)` calls for these commands, with one comment above the first:
+In `_dispatch` in `plugins/agy-hp/lib/agy_hp/cli.py`, insert immediately before the `try:` that calls `_parser().parse_args(list(argv))`:
 
 ```python
-    # No -h/--help on the commands that always print JSON: argparse would
-    # print help text, so either flag is an unrecognized argument and a
-    # usage-error JSON line like any other.
+    # The commands that always print JSON have no help text. The flag is
+    # checked before parsing: a job command missing its job id would
+    # otherwise report that instead.
+    command = argv[0] if argv else ""
+    if command in _ALWAYS_JSON and (
+        contract.option_given(argv, "-h") or contract.option_given(argv, "--help")
+    ):
+        reason = f"{command} has no -h or --help; it always prints one JSON line"
+        return _emit_any(command, contract.Result("usage-error", reason=reason), as_json)
+```
+
+Then, so argparse can never print help text for them, pass `add_help=False` to the three `sub.add_parser(...)` calls for these commands in `_parser()`, with one comment above the first:
+
+```python
+    # No argparse help on the commands that always print JSON; _dispatch
+    # answers -h and --help with a usage-error JSON line.
     for name in ("preflight", "validate"):
         sp = sub.add_parser(name, allow_abbrev=False, add_help=False)
         sp.add_argument("--format", choices=("text", "json"), default="json")
@@ -819,14 +833,15 @@ with
 ```markdown
 - `preflight` and `validate` always print their JSON line regardless of
   `--format`. They, `config` and the job commands take no `-h` or
-  `--help`: either is an unrecognized argument and prints a `usage-error`
-  JSON line, so these commands never print text.
+  `--help`: either, before any `--`, prints a `usage-error` JSON line
+  with the reason `<command> has no -h or --help; it always prints one
+  JSON line`, so these commands never print text.
 ```
 
 - [ ] **Step 6: Run ruff and mypy**
 
-Run: `ruff check plugins/agy-hp/lib/agy_hp/cli.py tests/test_cli.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`.
-Expected: clean.
+Run: `ruff check plugins/agy-hp/lib/agy_hp/cli.py tests/test_cli.py`, `ruff format --check plugins/agy-hp/lib/agy_hp/cli.py tests/test_cli.py`, then `mypy --python-executable .venv/bin/python plugins/agy-hp/lib/agy_hp tests`.
+Expected: clean (run `ruff format` on any file the check names, then rerun).
 
 - [ ] **Step 7: Commit**
 
@@ -887,7 +902,7 @@ git commit -m "chore: name the plugin author"
 
 These steps need the live agy, the user's settings and a restart, so the controller runs them after the final review, not a task subagent.
 
-1. Run the full suite, mypy and ruff outside the sandbox; run the live suite with `bash scripts/live-tests` (outside the sandbox).
+1. Run the full suite, mypy, `ruff check .` and `ruff format --check .` outside the sandbox; run the live suite with `bash scripts/live-tests` (outside the sandbox).
 2. Bump with `vrzn -y bump minor` (0.3.4 to 0.4.0: new behaviour) and commit the files it changed with the message `chore: bump version to 0.4.0`. Then run `claude plugin marketplace update cc-agy-hyperpowers` and `claude plugin update agy-hp@cc-agy-hyperpowers` outside the sandbox, and ask the user to restart.
 3. Manual acceptance 1 (spec): copy `~/.cache/agy-hp/validated-versions.json` aside, or note that it is absent. Write a throwaway wrapper under `~/.cache/hyperpowers/agy-accept/` that prints `1.5.99` for `--version` and otherwise runs the installed agy with `exec`. Run `agy-hp validate` with `AGY_BIN` pointing at it; expect `"status": "ok"` with the tool-inventory note `matches the pinned inventory of agy 1.5.10`, then `agy-hp preflight` with the same `AGY_BIN` is `ok`. With no other validate running, restore the copy (or remove the file) and delete the wrapper.
 4. Manual acceptance 2 (spec, needs the user): turn on only the `stuck` trigger with `/agy-hp:setup`; in a new session, reproduce a bug whose two fixes fail and confirm the diagnosis starts with `ask --background --timeout 990`, is waited for with `wait --timeout 540` (at most twice), and its result is fetched and treated as a hypothesis. Afterwards set the triggers as the user wants.
