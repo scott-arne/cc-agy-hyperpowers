@@ -730,9 +730,11 @@ prompt does apply. Matching is conservative:
   inside it that the check never saw. An empty diff is a usage error.
   Every git call that reads the index (the name scans, the tracked and
   untracked listings and the content diff) reads one private copy of it,
-  taken once per review without writing under `.git`, so a file staged
-  during the review cannot join the diff after the scans that would
-  exclude it; a symlinked, non-regular or oversized index is `error`.
+  taken once per review without writing under `.git` (in a split-index
+  repository git itself may still touch or add a shared index file under
+  `.git` while reading the copy), so a file staged during the review
+  cannot join the diff after the scans that would exclude it; a
+  symlinked, non-regular or oversized index is `error`.
   The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
   core.fsmonitor=false ...` with `GIT_NO_LAZY_FETCH=1` and

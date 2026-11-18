@@ -225,11 +225,11 @@ The text tells Claude:
   `usage-error` because the change is too large (its reason mentions the
   prompt cap or the 100 KiB limit) skips only that moment; tell the user
   the change was too large for an agy review and keep the trigger on.
+  (Added after manual acceptance, 2026-11-17: a large change in another
+  project turned change-done off for its whole session.)
   And the first wait of a stuck diagnosis that reports `running` is not a
   failure; the stuck procedure says what follows. (Added 2026-11-18,
   docs/hyperpowers/specs/2026-11-18-agy-hp-followups-design.md.)
-  (Added after manual acceptance, 2026-11-17: a large change in another
-  project turned change-done off for its whole session.)
 - When the user says to skip agy, skip it for that moment; when they say
   to stop using agy, stop for the rest of the session.
 - Never run a trigger twice on unchanged code or an unchanged draft.
