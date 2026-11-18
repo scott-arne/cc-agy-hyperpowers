@@ -35,7 +35,10 @@ _COMMON_LINES: tuple[str, ...] = (
     ),
     (
         "- When a call fails (any status other than ok, denied or started), mention it to the "
-        "user once, do not retry, and leave that trigger off for the rest of the session."
+        "user once, do not retry, and leave that trigger off for the rest of the session. The "
+        "exception: a review with status usage-error because the change is too large (its "
+        "reason mentions the prompt cap or the 100 KiB limit) skips only that moment; tell the "
+        "user the change was too large for an agy review and keep the trigger on."
     ),
     (
         "- When the user says to skip agy, skip it for that moment; when they say to stop using "

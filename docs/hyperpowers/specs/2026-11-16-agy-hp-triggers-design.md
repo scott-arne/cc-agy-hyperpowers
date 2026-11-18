@@ -221,7 +221,12 @@ The text tells Claude:
   which findings were acted on and which were rejected, and why.
 - When a call fails (any status other than `ok`, `denied` or `started`),
   mention it to the user once, do not retry, and leave that trigger off
-  for the rest of the session.
+  for the rest of the session. The exception: a review with status
+  `usage-error` because the change is too large (its reason mentions the
+  prompt cap or the 100 KiB limit) skips only that moment; tell the user
+  the change was too large for an agy review and keep the trigger on.
+  (Added after manual acceptance, 2026-11-17: a large change in another
+  project turned change-done off for its whole session.)
 - When the user says to skip agy, skip it for that moment; when they say
   to stop using agy, stop for the rest of the session.
 - Never run a trigger twice on unchanged code or an unchanged draft.

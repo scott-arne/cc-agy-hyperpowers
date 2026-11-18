@@ -67,6 +67,16 @@ def test_procedures_name_their_commands() -> None:
     assert "'\\''" in text
 
 
+def test_an_oversized_review_skips_only_that_moment() -> None:
+    text = session_context.build_context({**ALL_OFF, "change-done": True}, "/x/agy-hp")
+    assert text is not None
+    assert "leave that trigger off for the rest of the session" in text
+    assert (
+        "a review with status usage-error because the change is too large (its reason mentions "
+        "the prompt cap or the 100 KiB limit) skips only that moment"
+    ) in text
+
+
 def test_shim_path_with_a_space_is_quoted() -> None:
     text = session_context.build_context({**ALL_OFF, "commit": True}, "/a b/agy-hp")
     assert text is not None
