@@ -732,8 +732,20 @@ def test_first_commit_during_a_review_cannot_leak_a_denied_file(
     _git(r, "config", "user.name", "t")
     (r / "a.txt").write_text("first\n")
     _git(r, "add", "a.txt")
-    _after_call(monkeypatch, "--verify", lambda: _git(r, "commit", "-q", "-m", "first"))
+    # hash-object computes the empty tree once HEAD is known to be unborn.
+    _after_call(monkeypatch, "hash-object", lambda: _git(r, "commit", "-q", "-m", "first"))
     _after_call(monkeypatch, "ls-files", lambda: _commit_denied(r))
     diff = gitdiff.build_review_diff(r, None, [str(r.resolve() / ".env")])
     assert "SECRET" not in diff.text
     assert "+first" in diff.text
+
+
+def test_head_naming_a_missing_commit_is_an_error(repo: Path) -> None:
+    # Only an unborn branch falls back to the empty tree; a branch whose
+    # commit cannot be read must not be reviewed as if nothing were committed.
+    (repo / "a.txt").write_text("changed\n")
+    (repo / ".git" / "refs" / "heads" / "main").write_text("12" * 20 + "\n")
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff.build_review_diff(repo, None, [])
+    assert info.value.status == "error"
+    assert "HEAD" in info.value.reason

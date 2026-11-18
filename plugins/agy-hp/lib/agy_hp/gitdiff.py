@@ -512,6 +512,14 @@ def build_review_diff(
     if head.returncode == 0:
         target = head.stdout.decode().strip()
     else:
+        # Unborn means HEAD names a branch that does not exist yet. A branch
+        # or detached HEAD whose commit cannot be read (corruption, a partial
+        # clone) fails closed instead of being reviewed against nothing.
+        ref = _run(top, "symbolic-ref", "-q", "HEAD")
+        name = ref.stdout.decode().strip()
+        if ref.returncode != 0 or _run(top, "rev-parse", "-q", "--verify", name).returncode == 0:
+            msg = "cannot resolve HEAD to a commit"
+            raise DiffError(_ERROR, msg)
         target = _git(top, "hash-object", "-t", "tree", "/dev/null").decode().strip()
     if base is not None:
         if base.startswith("-"):

@@ -738,7 +738,8 @@ prompt does apply. Matching is conservative:
   likewise resolved to a commit once per review, so a commit made during
   the review cannot bring in a file the scans never saw (it would
   otherwise show as a deletion carrying its content); before the first
-  commit the empty tree is pinned instead, and `GIT_NO_REPLACE_OBJECTS=1`
+  commit the empty tree is pinned instead (a HEAD whose commit cannot be
+  read is `error`), and `GIT_NO_REPLACE_OBJECTS=1`
   keeps a replace ref from swapping the object behind the pinned id.
   The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
