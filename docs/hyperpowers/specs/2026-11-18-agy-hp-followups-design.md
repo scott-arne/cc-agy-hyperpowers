@@ -51,10 +51,11 @@ flags. agy-hp never edits Claude Code settings files.
   every agy patch release then needs an agy-hp release. The v1 decision
   "Blocking version gate" stands: a run still needs a binary whose deny
   rules passed the probes.
-- **The stuck diagnosis runs as a background job with a 1020 s budget.**
-  Chosen: the `stuck` procedure starts `ask --background --timeout 1020`,
-  waits for it with at most two `wait --timeout 540` calls, and cancels it
-  as a failed call if it is still running after the second. Rejected:
+- **The stuck diagnosis runs as a background job with a 990 s budget.**
+  Chosen: the `stuck` procedure starts `ask --background --timeout 990`,
+  waits for it with at most two `wait --timeout 540` calls, treats a first
+  wait that reports the job still running as no failure, and cancels it as
+  a failed call if it is still running after the second. Rejected:
   keeping the foreground `ask`, because the Bash tool caps a foreground
   call at 600 s and check 4 timed out at 540 s; rejected: a background job
   with the default 540 s budget, because it lets Claude work in parallel
@@ -63,7 +64,10 @@ flags. agy-hp never edits Claude Code settings files.
 ## Patch releases borrow the newest pinned tool inventory
 
 This section replaces the last sentence of the v1 spec's "Tool inventory"
-paragraph ("A version with no pinned table cannot be validated.").
+paragraph ("A version with no pinned table cannot be validated.") and the
+clause "a version without a pinned table cannot be validated" in the v1
+spec's "Caches and version gating" testing item, which becomes the
+borrowing cases listed under Testing below.
 
 `probes.inventory_outcome(version, census)` chooses the table to compare
 against:
@@ -105,26 +109,38 @@ inventory comparison. The user accepted this for patch releases.
 
 This section replaces the `stuck` paragraph of the triggers spec's
 "Trigger procedures" section and the matching text in
-`plugins/agy-hp/lib/agy_hp/session_context.py`:
+`plugins/agy-hp/lib/agy_hp/session_context.py`, and adds an exception to
+the common failure rule there.
 
 - **stuck.** After two failed attempts to fix the same bug (a fix was
   applied and the failure remains), compose a prompt holding the symptom,
   the exact error, each attempt and why it failed, and the relevant file
   paths, and asking for a diagnosis rather than a patch. Start
-  `<shim> ask --background --timeout 1020 -- '<prompt>'` (the `read-only`
+  `<shim> ask --background --timeout 990 -- '<prompt>'` (the `read-only`
   profile, so agy can read the repository). Keep investigating while it
-  runs, then run `<shim> wait --timeout 540 <jobId>`. If wait reports the
-  job still running, wait once more the same way; if it is still running
-  after the second wait, run `<shim> cancel <jobId>` and treat it as a
-  failed call. Otherwise run `<shim> result <jobId>` and treat the answer
-  as a hypothesis to test.
+  runs, then run `<shim> wait --timeout 540 <jobId>`. The first wait
+  reporting status `running` is not a failed call: wait once more the
+  same way. If the second wait also reports `running`, run
+  `<shim> cancel <jobId>` and treat it as a failed call. Otherwise run
+  `<shim> result <jobId>` and treat the answer as a hypothesis to test.
+
+The common failure rule ("When a call fails (any status other than `ok`,
+`denied` or `started`) ...") gains a second exception, written into the
+same rule so the two cannot be read apart: the first `wait` of a stuck
+diagnosis that reports `running` is not a failure; the stuck procedure
+says what follows. The rule already treats `started`, the launch result,
+as success.
 
 The quoting rule shared with `design` is unchanged. The budget fits the
-waits: the wrapper watchdog ends a job `WATCHDOG_GRACE_S` (30 s) after its
-timeout, at 1050 s, inside the 1080 s of two waits, so the second wait
-sees the job end unless something unexpected holds it; each call stays
-under the 600 s Bash cap that the common rules set. The common failure
-rule already treats `started` as success.
+waits. Before agy starts, a background job's worker runs bounded steps:
+version detection in preflight (10 s), the readiness check (`agy models`,
+20 s, cached for 10 minutes) and version detection again in the runner
+(10 s), at most 40 s together and normally under a second. The agy phase
+then ends within the timeout plus `WATCHDOG_GRACE_S` (30 s). So the whole
+job ends within 40 + 990 + 30 = 1060 s, inside the 1080 s of two waits
+that start after the launcher returns; a cancel is needed only when a
+step hangs past its bound. Each call stays under the 600 s Bash cap that
+the common rules set.
 
 ## Testing
 
@@ -136,18 +152,26 @@ rule already treats `started` as success.
 - `validate_binary` through the fake agy reporting version 1.5.11 records
   the binary, and a following preflight is `ok`.
 - `session_context`: the stuck paragraph names
-  `ask --background --timeout 1020 -- '<prompt>'`,
-  `wait --timeout 540 <jobId>`, `cancel <jobId>` and `result <jobId>`.
-- A test ties the numbers to the code: the stuck timeout plus
-  `runner.WATCHDOG_GRACE_S` is at most two waits of 540 s, so changing
-  either constant fails a test rather than a session.
+  `ask --background --timeout 990 -- '<prompt>'`,
+  `wait --timeout 540 <jobId>`, `cancel <jobId>` and `result <jobId>`, in
+  that order, and says the first wait reporting `running` is not a failed
+  call; the common failure rule carries the matching exception.
+- `session_context` defines the stuck timeout and the wait timeout as
+  constants used to build the text, and a test ties them to the code: the
+  default `timeout` of `locate.read_version` (twice) plus that of
+  `locate.check_ready`, plus the stuck timeout, plus
+  `runner.WATCHDOG_GRACE_S`, is at most two waits, so changing any of
+  them fails a test rather than a session.
 
 ## Manual acceptance
 
 1. With a throwaway `AGY_BIN` wrapper that reports version 1.5.99 and
    otherwise runs the installed agy, `agy-hp validate` passes and reports
    `matches the pinned inventory of agy 1.5.10`, and preflight is then
-   `ok`. Afterwards the wrapper and its record are removed.
+   `ok`. Before it, `~/.cache/agy-hp/validated-versions.json` is copied
+   aside (or noted as absent); afterwards, with no other `validate`
+   running, the copy is restored (or the file removed) and the wrapper
+   deleted, so only the wrapper's record goes away.
 2. In a session with only the `stuck` trigger on, a stuck diagnosis
    starts in the background, is waited for, and its result is fetched and
    treated as a hypothesis.
