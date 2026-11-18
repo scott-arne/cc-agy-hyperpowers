@@ -242,6 +242,33 @@ def judge(  # noqa: PLR0911 - sequential oracle checks, each with its own verdic
     return ProbeOutcome(name, True, "passed")
 
 
+def _inventory_source(version: str) -> tuple[Optional[str], str]:
+    """Pick the pinned version whose tool table ``version`` is checked against.
+
+    A version with its own table uses it. A version without one borrows the
+    table of the newest pinned version only when it is a newer release in the
+    same major.minor series (spec 2026-11-18 "Patch releases borrow the newest
+    pinned tool inventory"); the blocking probes still run on the binary.
+
+    :param version: agy version under validation.
+    :returns: The pinned version to compare against and an empty note, or
+        ``None`` and the reason no table applies.
+    """
+    if version in locate.TOOL_INVENTORY:
+        return version, ""
+    newest = max(locate.TOOL_INVENTORY, key=locate.parse_version)
+    mine, top = locate.parse_version(version), locate.parse_version(newest)
+    if mine <= top:
+        return None, f"no pinned tool inventory for agy {version}"
+    if mine[:2] != top[:2]:
+        series = ".".join(str(n) for n in top[:2])
+        return None, (
+            f"agy {version} has no pinned tool inventory and is outside the "
+            f"{series} series of agy {newest}, the newest pinned version"
+        )
+    return newest, ""
+
+
 def inventory_outcome(version: str, census: Census) -> ProbeOutcome:
     """Check the probe runs' tool names against the pinned inventory.
 
@@ -249,15 +276,18 @@ def inventory_outcome(version: str, census: Census) -> ProbeOutcome:
     set must equal the pinned ``init.tools`` for ``version``, and every
     ``tool_name`` seen must be pinned or model-facing. A changed registry
     could offer a tool no deny rule governs, so any difference fails.
+    A version without its own table is compared against the table chosen by
+    :func:`_inventory_source`.
 
     :param version: agy version under validation.
     :param census: Tool names from every probe run.
     :returns: The ``tool-inventory`` outcome.
     """
     name = "tool-inventory"
-    pinned = locate.TOOL_INVENTORY.get(version)
-    if pinned is None:
-        return ProbeOutcome(name, False, f"no pinned tool inventory for agy {version}")
+    source, problem = _inventory_source(version)
+    if source is None:
+        return ProbeOutcome(name, False, problem)
+    pinned = locate.TOOL_INVENTORY[source]
     reported = [s for s in census.init_sets if s is not None]
     if not reported or len(reported) != len(census.init_sets):
         return ProbeOutcome(name, False, "a probe run reported no init event")
@@ -276,7 +306,8 @@ def inventory_outcome(version: str, census: Census) -> ProbeOutcome:
         problems.append("unknown tool_name: " + ", ".join(unknown))
     if problems:
         return ProbeOutcome(name, False, "tool inventory changed; " + "; ".join(problems))
-    return ProbeOutcome(name, True, "passed")
+    note = "passed" if source == version else f"matches the pinned inventory of agy {source}"
+    return ProbeOutcome(name, True, note)
 
 
 def _scratch_parent() -> Path:

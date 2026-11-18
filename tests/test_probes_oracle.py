@@ -225,6 +225,54 @@ def test_census_merge() -> None:
     )
 
 
+# Computed from the pinned table so the tests keep working when a new
+# version is pinned.
+NEWEST = max(locate.TOOL_INVENTORY, key=locate.parse_version)
+_MAJOR, _MINOR, _PATCH = locate.parse_version(NEWEST)
+NEXT_PATCH = f"{_MAJOR}.{_MINOR}.{_PATCH + 1}"
+NEWEST_NAMES = frozenset(locate.TOOL_INVENTORY[NEWEST])
+
+
+def test_patch_release_borrows_the_newest_pinned_inventory() -> None:
+    runs = census(NEWEST_NAMES, NEWEST_NAMES, seen=frozenset({"read_file", "run_command"}))
+    out = probes.inventory_outcome(NEXT_PATCH, runs)
+    assert (out.passed, out.note) == (True, f"matches the pinned inventory of agy {NEWEST}")
+
+
+@pytest.mark.parametrize(
+    ("runs", "word"),
+    [
+        (census(NEWEST_NAMES | {"new_tool"}), "added: new_tool"),
+        (census(NEWEST_NAMES - {"run_command"}), "removed: run_command"),
+        (census(NEWEST_NAMES, seen=frozenset({"mystery"})), "unknown tool_name: mystery"),
+    ],
+)
+def test_borrowed_inventory_still_needs_an_exact_match(runs: probes.Census, word: str) -> None:
+    out = probes.inventory_outcome(NEXT_PATCH, runs)
+    assert not out.passed
+    assert out.note.startswith("tool inventory changed; ")
+    assert word in out.note
+
+
+@pytest.mark.parametrize("version", [f"{_MAJOR}.{_MINOR + 1}.0", f"{_MAJOR + 1}.0.0"])
+def test_a_new_minor_or_major_version_cannot_borrow(version: str) -> None:
+    out = probes.inventory_outcome(version, census(NEWEST_NAMES))
+    assert not out.passed
+    assert out.note == (
+        f"agy {version} has no pinned tool inventory and is outside the "
+        f"{_MAJOR}.{_MINOR} series of agy {NEWEST}, the newest pinned version"
+    )
+
+
+def test_an_older_unpinned_version_cannot_borrow() -> None:
+    out = probes.inventory_outcome("1.5.7", census(NEWEST_NAMES))
+    assert (out.passed, out.note) == (False, "no pinned tool inventory for agy 1.5.7")
+
+
+def test_a_pinned_version_reports_passed() -> None:
+    assert probes.inventory_outcome(NEWEST, census(NEWEST_NAMES)).note == "passed"
+
+
 def test_pinned_inventory_1_5_9_matches_1_5_8() -> None:
     assert locate.TOOL_INVENTORY["1.5.9"] == locate.TOOL_INVENTORY["1.5.8"]
 

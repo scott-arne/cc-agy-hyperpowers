@@ -402,7 +402,10 @@ with the pinned set for the binary's version, and every `tool_name` seen
 in any probe's events must be a pinned or model-facing name. Any added,
 removed or unknown tool fails validation with a reason listing the
 differences, so the version stays `not-ready` until the table is updated
-in code. A version with no pinned table cannot be validated.
+in code. A version with no pinned table cannot be validated, except a newer
+release in the same major.minor series as the newest pinned version,
+which is compared against that version's table
+(`docs/hyperpowers/specs/2026-11-18-agy-hp-followups-design.md`).
 
 ### Profiles
 
@@ -979,7 +982,10 @@ The commands return agy's answer and the footer, with no added commentary.
   `validate` writes a record only after every blocking probe passes and
   the inventory matches; an added, removed or unknown tool, or probe runs
   whose `init.tools` disagree, fails validation and writes nothing; a
-  version without a pinned table cannot be validated; a record for a
+  version without a pinned table cannot be validated unless it is a
+  newer release in the newest pinned version's major.minor series, which
+  borrows that table, and a borrowed table still needs an exact match;
+  a record for a
   different fingerprint does not validate; an unsafe, unparseable or
   other-schema `validated-versions.json` is ignored and named in
   preflight's `reason`; a malformed record is skipped; two concurrent

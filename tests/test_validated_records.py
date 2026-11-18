@@ -181,19 +181,40 @@ def test_validate_binary_inventory_mismatch_records_nothing(
     assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.6.0"))
 
 
+def test_validate_binary_borrows_for_a_patch_release(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    newest = max(locate.TOOL_INVENTORY, key=locate.parse_version)
+    major, minor, patch = locate.parse_version(newest)
+    version = f"{major}.{minor}.{patch + 1}"
+    names = frozenset(locate.TOOL_INVENTORY[newest])
+    monkeypatch.setenv("FAKE_AGY_VERSION", version)
+    census = probes.Census((names, names), frozenset({"read_file"}))
+    monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (PASSING, census))
+    out = probes.validate_binary()
+    assert out["status"] == "ok"
+    assert out["probes"][-1] == {  # type: ignore[index]
+        "name": "tool-inventory",
+        "passed": True,
+        "note": f"matches the pinned inventory of agy {newest}",
+    }
+    assert locate.is_supported(locate.fingerprint(str(fake_agy), version))
+    assert locate.preflight()["status"] == "ok"
+
+
 def test_validate_binary_without_pinned_inventory_fails(
     fake_agy: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.7")
     monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (PASSING, CENSUS))
     out = probes.validate_binary()
     assert out["status"] == "failed"
     assert out["probes"][-1] == {  # type: ignore[index]
         "name": "tool-inventory",
         "passed": False,
-        "note": "no pinned tool inventory for agy 1.6.0",
+        "note": "no pinned tool inventory for agy 1.5.7",
     }
-    assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.6.0"))
+    assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.5.7"))
 
 
 def test_validate_binary_argv_self_check_stops_probes(
