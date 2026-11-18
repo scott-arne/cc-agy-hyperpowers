@@ -1124,6 +1124,19 @@ def test_timeout_help_names_the_caller_limit() -> None:
     assert "600 s caller limit" in text
 
 
+@pytest.mark.parametrize(
+    "command", ["preflight", "validate", "config", "status", "wait", "result", "cancel"]
+)
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_json_only_commands_answer_help_with_one_json_line(command: str, flag: str) -> None:
+    proc = run(command, flag)
+    lines = proc.stdout.splitlines()
+    assert len(lines) == 1
+    out = json.loads(lines[0])
+    assert (proc.returncode, out["status"]) == (2, "usage-error")
+    assert out["reason"] == f"{command} has no -h or --help; it always prints one JSON line"
+
+
 @pytest.mark.usefixtures("fake_agy")
 def test_review_embeds_inputs_between_focus_and_diff(project: Path, tmp_path: Path) -> None:
     _init_repo(project)

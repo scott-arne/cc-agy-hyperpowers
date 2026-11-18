@@ -886,7 +886,10 @@ replace the outcome already reported.
   one footer line: `[agy-hp] status=<s> profile=<p> run=<runDir>`. On
   failure it prints `[agy-hp] status=<s>: <reason>` to stderr.
 - `preflight` and `validate` always print their JSON line regardless of
-  `--format`.
+  `--format`. They, `config` and the job commands take no `-h` or
+  `--help`: either, before any `--`, prints a `usage-error` JSON line
+  with the reason `<command> has no -h or --help; it always prints one
+  JSON line`, so these commands never print text.
 
 ### Statuses and exit codes
 

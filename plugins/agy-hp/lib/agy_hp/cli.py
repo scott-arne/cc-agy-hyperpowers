@@ -85,15 +85,17 @@ class _Parser(argparse.ArgumentParser):
 def _parser() -> _Parser:
     parser = _Parser(prog="agy-hp", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    # No argparse help on the commands that always print JSON; _dispatch
+    # answers -h and --help with a usage-error JSON line.
     for name in ("preflight", "validate"):
-        sp = sub.add_parser(name, allow_abbrev=False)
+        sp = sub.add_parser(name, allow_abbrev=False, add_help=False)
         sp.add_argument("--format", choices=("text", "json"), default="json")
-    sp = sub.add_parser("config", allow_abbrev=False)
+    sp = sub.add_parser("config", allow_abbrev=False, add_help=False)
     sp.add_argument("--triggers", help="comma-separated triggers to turn on, or none")
     # Accepted and ignored: config always prints JSON.
     sp.add_argument("--format", choices=("text", "json"), default="json")
     for name in _JOB_COMMANDS:
-        sp = sub.add_parser(name, allow_abbrev=False)
+        sp = sub.add_parser(name, allow_abbrev=False, add_help=False)
         # Accepted and ignored: job commands always print JSON.
         sp.add_argument("--format", choices=("text", "json"), default="json")
         if name in _LIST_COMMANDS:
@@ -877,6 +879,15 @@ def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
     if not contract.option_given(argv, "--background"):
         with contextlib.suppress(OSError, fsafe.UnsafePathError):
             runner.prune_runs()
+    # The commands that always print JSON have no help text. The flag is
+    # checked before parsing: a job command missing its job id would
+    # otherwise report that instead.
+    command = argv[0] if argv else ""
+    if command in _ALWAYS_JSON and (
+        contract.option_given(argv, "-h") or contract.option_given(argv, "--help")
+    ):
+        reason = f"{command} has no -h or --help; it always prints one JSON line"
+        return _emit_any(command, contract.Result("usage-error", reason=reason), as_json)
     try:
         args = _parser().parse_args(list(argv))
     except UsageError as exc:
