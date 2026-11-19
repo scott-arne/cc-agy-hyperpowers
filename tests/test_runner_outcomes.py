@@ -157,7 +157,7 @@ def test_print_timeout_error_line_is_timeout(tmp_path: Path) -> None:
 def test_login_noise_in_the_log_is_not_an_auth_failure(tmp_path: Path) -> None:
     r = _result(tmp_path, rc=7, lines=(), stderr="boom", log=LOGIN_NOISE)
     c = runner.classify(r, schema=False, timeout_s=600)
-    assert (c.status, c.reason) == ("error", "agy exited 7: boom")
+    assert (c.status, c.reason) == ("error", f"agy exited 7: boom (see {tmp_path / 'agy.log'})")
 
 
 def test_model_error_in_the_log_is_still_not_ready(tmp_path: Path) -> None:
@@ -174,14 +174,89 @@ def test_error_reason_comes_from_the_agy_error_line(tmp_path: Path) -> None:
     r = _result(tmp_path, rc=1, lines=(), stderr=stderr, log=LOGIN_NOISE)
     c = runner.classify(r, schema=True, timeout_s=600)
     assert c.status == "error"
-    assert c.reason == "agy exited 1: INVALID_ARGUMENT (code 400): bad schema"
+    assert c.reason == (
+        f"agy exited 1: INVALID_ARGUMENT (code 400): bad schema (see {tmp_path / 'agy.log'})"
+    )
 
 
 @pytest.mark.parametrize("line", ["AGY_ERROR: {broken", "AGY_ERROR: [1]", 'AGY_ERROR: {"x": 1}'])
 def test_unusable_agy_error_line_falls_back_to_stderr(tmp_path: Path, line: str) -> None:
     r = _result(tmp_path, rc=1, lines=(), stderr=f"first line\n{line}\n")
     c = runner.classify(r, schema=False, timeout_s=600)
-    assert (c.status, c.reason) == ("error", "agy exited 1: first line")
+    log = tmp_path / "agy.log"
+    assert (c.status, c.reason) == ("error", f"agy exited 1: first line (see {log})")
+
+
+def test_plan_mode_warning_is_not_the_error(tmp_path: Path) -> None:
+    # Every read-only run prints this warning first, so it says nothing about the failure.
+    r = _result(tmp_path, rc=1, lines=(), stderr=PLAN_WARNING + "boom\n")
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert c.reason == f"agy exited 1: boom (see {tmp_path / 'agy.log'})"
+
+
+def test_failure_without_any_error_text_still_names_the_log(tmp_path: Path) -> None:
+    r = _result(tmp_path, rc=7, lines=(), stderr=PLAN_WARNING)
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert (c.status, c.reason) == ("error", f"agy exited 7; see {tmp_path / 'agy.log'}")
+
+
+AUTH_STDERR = (
+    "Error: authentication required. Run 'agy' to log in.\n"
+    "error: authentication failed or timed out\n"
+)
+AUTH_RESULT = ev_result("", status="ERROR", error="authentication failed or timed out")
+
+
+def test_auth_failure_names_agys_error_and_its_log(tmp_path: Path) -> None:
+    # The shape agy 1.5.12 printed when its token refresh could not reach Google.
+    r = _result(tmp_path, rc=1, lines=(AUTH_RESULT,), stderr=AUTH_STDERR)
+    c = runner.classify(r, schema=False, timeout_s=600)
+    assert c.status == "not-ready"
+    assert c.reason == (
+        "agy reported an authentication or model problem: authentication failed or timed out "
+        f"(see {tmp_path / 'agy.log'}); run `agy-hp preflight`"
+    )
+
+
+def test_error_result_after_a_clean_exit_names_agys_error(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_result("", status="ERROR", error="API error: connection reset by peer"))
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.reason) == (
+        "error",
+        f"agy run failed: API error: connection reset by peer (see {tmp_path / 'agy.log'})",
+    )
+
+
+def test_agy_failure_prefers_the_result_error(tmp_path: Path) -> None:
+    stderr = AUTH_STDERR + 'AGY_ERROR: {"short_error":"from the error line"}\n'
+    r = _result(tmp_path, rc=1, lines=(AUTH_RESULT,), stderr=stderr)
+    assert runner.agy_failure(r) == (
+        f"authentication failed or timed out (see {tmp_path / 'agy.log'})"
+    )
+
+
+def test_agy_failure_ignores_the_error_of_a_successful_result(tmp_path: Path) -> None:
+    lines = (ev_init(), ev_result("answer", error="stale"))
+    assert runner.agy_failure(_result(tmp_path, lines=lines)) is None
+
+
+def test_agy_failure_reads_stderr_only_after_a_failed_exit(tmp_path: Path) -> None:
+    assert runner.agy_failure(_result(tmp_path, stderr="error: noise")) is None
+    failed = _result(tmp_path, rc=1, lines=(), stderr="error: real")
+    assert runner.agy_failure(failed) == f"error: real (see {tmp_path / 'agy.log'})"
+
+
+def test_agy_failure_flattens_and_clips_long_errors(tmp_path: Path) -> None:
+    error = "head\n" + "x" * 2000 + "\ntail"
+    lines = (ev_result("", status="ERROR", error=error),)
+    failure = runner.agy_failure(_result(tmp_path, rc=1, lines=lines))
+    assert failure is not None
+    detail = failure.removesuffix(f" (see {tmp_path / 'agy.log'})")
+    assert len(detail) <= runner.AGY_DETAIL_CAP
+    assert detail.startswith("head x")
+    assert detail.endswith("x tail")
+    assert " ... " in detail
+    assert "\n" not in detail
 
 
 def test_watchdog_beats_auth_signature(tmp_path: Path) -> None:
@@ -265,6 +340,36 @@ def test_run_agy_refuses_bad_timeout(fake_agy: Path, tmp_path: Path, timeout_s: 
         runner.run_agy(_timeout_request(fake_agy, tmp_path, timeout_s))
     assert info.value.status == "usage-error"
     assert not runner.runs_root().exists()
+
+
+def test_check_version_passes_a_supported_version(fake_agy: Path) -> None:
+    assert runner.check_version(locate.Resolved(str(fake_agy), "AGY_BIN")) == "1.5.8"
+
+
+def test_check_version_refuses_an_unvalidated_version(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.99")
+    agy = locate.Resolved(str(fake_agy), "AGY_BIN")
+    with pytest.raises(runner.RunRefused) as info:
+        runner.check_version(agy)
+    assert (info.value.status, info.value.reason, info.value.version) == (
+        "not-ready",
+        "agy 1.5.99 has not been validated; run `agy-hp validate`",
+        "1.5.99",
+    )
+    # Validation probes exist to validate such a version.
+    assert runner.check_version(agy, validation=True) == "1.5.99"
+
+
+def test_check_version_refuses_a_version_below_the_floor(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.0.0")
+    with pytest.raises(runner.RunRefused) as info:
+        runner.check_version(locate.Resolved(str(fake_agy), "AGY_BIN"), validation=True)
+    assert info.value.status == "not-ready"
+    assert "older than" in info.value.reason
 
 
 def test_timeout_cap_boundary() -> None:

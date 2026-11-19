@@ -912,11 +912,23 @@ replace the outcome already reported.
 | `ok` | 0 | completed, no denial detected |
 | `denied` | 0 | completed and at least one denial was detected; answer may be incomplete |
 | `usage-error` | 2 | bad arguments, rejected agy flag, prompt too large, empty review diff |
-| `not-installed`, `not-ready` | 3 | binary or python3 missing, Python older than 3.9, version not validated, or not authenticated; known auth signatures (fact 6) map to `not-ready` with a hint to run preflight. Only the model-error signatures are searched in `agy.log`, which says "You are not logged into Antigravity" at every start when an `AGY_BIN` wrapper authenticates another way |
+| `not-installed`, `not-ready` | 3 | binary or python3 missing, Python older than 3.9, version not validated, or not authenticated; known auth signatures (fact 6) map to `not-ready` with a hint to run preflight, and the reason quotes agy's own error and names the run's `agy.log` (see below). Only the model-error signatures are searched in `agy.log`, which says "You are not logged into Antigravity" at every start when an `AGY_BIN` wrapper authenticates another way |
 | `timeout` | 4 | `--print-timeout` or wrapper watchdog (timeout + 30 s) fired; process group terminated. agy's last stderr line `AGY_ERROR: {...}` with `"reason": "print_timeout"` is a timeout whatever else the output says |
-| `error` | 5 | any other failure, with the `short_error` of agy's `AGY_ERROR` line as the reason when present, including unsafe run root, no `result` event or empty answer, schema-invalid output |
+| `error` | 5 | any other failure, including unsafe run root, no `result` event or empty answer, schema-invalid output. A non-zero exit reads `agy exited <code>: <agy's error>`, and an empty answer from a result event with status `ERROR` reads `agy run failed: <agy's error>` (see below) |
 | `blocked-by-claude` | 6 | self-check refused the run, a Claude settings file was unreadable, a wrapper-read file matched a Claude read rule, or the post-run read check withheld the answer |
 | `interrupted` | 130 / 143 | the wrapper received SIGINT / SIGTERM; agy was terminated |
+
+**agy's own error.** agy states why a run failed in up to three places,
+tried in this order: the `error` of a `result` event whose status is
+`ERROR` (agy 1.5.12 puts "authentication failed or timed out" or an API
+error there), then, after a non-zero exit, the `short_error` of the
+`AGY_ERROR` line and the first stderr line that is not a `warning:` line
+(every `read-only` run starts stderr with a `--mode plan` warning). The
+text is flattened to one line, clipped to 400 characters keeping both
+ends, and followed by ` (see <runDir>/agy.log)`, because the log holds the
+cause behind it, such as a network reset under an authentication failure.
+A non-zero exit with no such text reads `agy exited <code>; see
+<runDir>/agy.log`.
 
 ## Slash commands
 
@@ -1118,7 +1130,12 @@ An action passes only when its control and every test run hold. A control
 without evidence, a control without that matching `DONE` step
 (`inconclusive: step format changed`), a test without a correlated denial,
 or a test whose only denials name a different tool, kind or target (for
-example a cross-deny) is `inconclusive`, which counts as a failure. A
+example a cross-deny) is `inconclusive`, which counts as a failure. When
+the run behind an `inconclusive` note, or behind the inventory's
+`a probe run reported no init event`, ended in an agy error, the note goes
+on with `; agy reported: ` and agy's own error as described under
+"Statuses and exit codes", so an authentication or network failure is not
+mistaken for a rule that did not hold. A
 control whose events show a denial is reported as `blocked-by-base-policy`
 with the denial message in the probe's `note`, so the user can tell a
 restrictive base `settings.json` from a binary defect; it also fails

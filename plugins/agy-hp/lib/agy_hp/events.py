@@ -77,6 +77,9 @@ class Stream:
     # --json-schema, agy puts the schema answer here; response may wrap it
     # in prose (measured on 1.5.10).
     structured_output: Optional[dict[str, object]] = None
+    # The result event's error text. agy 1.5.12 puts the cause of a failed
+    # run here ("authentication failed or timed out", an API error).
+    result_error: Optional[str] = None
 
 
 def _dict(value: object) -> dict[str, object]:
@@ -104,6 +107,7 @@ def parse_stream(text: str) -> Stream:
     steps: dict[tuple[str, int], ToolStep] = {}
     result_text: Optional[str] = None
     result_status: Optional[str] = None
+    result_error: Optional[str] = None
     structured: Optional[dict[str, object]] = None
     # Only "\n" ends an event: str.splitlines() also breaks on U+2028, U+2029
     # and U+0085, which JSON allows raw inside strings.
@@ -138,9 +142,12 @@ def parse_stream(text: str) -> Stream:
         elif event == "result":
             result_text = _str(body.get("response"))
             result_status = _str(body.get("status"))
+            result_error = _str(body.get("error"))
             value = body.get("structured_output")
             structured = value if isinstance(value, dict) else None
-    return Stream(init_tools, tuple(steps.values()), result_text, result_status, structured)
+    return Stream(
+        init_tools, tuple(steps.values()), result_text, result_status, structured, result_error
+    )
 
 
 def denials(stream: Stream) -> list[Denial]:

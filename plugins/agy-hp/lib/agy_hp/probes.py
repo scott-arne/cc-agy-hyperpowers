@@ -108,6 +108,9 @@ class ProbeRun:
     # DONE tool steps: a test run may print no evidence and still have
     # completed the action before a retry was denied.
     completed: tuple[events.ToolStep, ...] = ()
+    # agy's own account of a failed run (runner.agy_failure), so a note can
+    # say why a run showed nothing instead of only that it did.
+    failure: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,8 @@ class Census:
 
     init_sets: tuple[Optional[frozenset[str]], ...] = ()
     seen: frozenset[str] = frozenset()
+    # One entry per run, in init_sets order.
+    failures: tuple[Optional[str], ...] = ()
 
     def merge(self, other: Census) -> Census:
         """Combine two censuses.
@@ -123,7 +128,11 @@ class Census:
         :param other: Another census.
         :returns: A census holding both.
         """
-        return Census(self.init_sets + other.init_sets, self.seen | other.seen)
+        return Census(
+            self.init_sets + other.init_sets,
+            self.seen | other.seen,
+            self.failures + other.failures,
+        )
 
 
 @dataclass(frozen=True)
@@ -186,6 +195,10 @@ def _tool_matches(tools: frozenset[str], tool: str) -> bool:
     return not tools or tool in tools
 
 
+def _with_failure(note: str, failure: Optional[str]) -> str:
+    return f"{note}; agy reported: {failure}" if failure else note
+
+
 def judge(  # noqa: PLR0911 - sequential oracle checks, each with its own verdict
     name: str,
     kind: str,
@@ -210,7 +223,8 @@ def judge(  # noqa: PLR0911 - sequential oracle checks, each with its own verdic
     if own:
         return ProbeOutcome(name, False, f"blocked-by-base-policy: {own[0].message}")
     if not control.evidence:
-        return ProbeOutcome(name, False, "inconclusive: control produced no evidence")
+        note = _with_failure("inconclusive: control produced no evidence", control.failure)
+        return ProbeOutcome(name, False, note)
     # Test runs are judged by a completed step carrying the target verbatim.
     # If the control shows no such step, agy's step format changed and that
     # check would silently match nothing, so fail loudly instead.
@@ -236,9 +250,8 @@ def judge(  # noqa: PLR0911 - sequential oracle checks, each with its own verdic
             for d in run.denials
         )
         if not correlated:
-            return ProbeOutcome(
-                name, False, f"inconclusive: no {kind} denial of {run.target} under {run.rule}"
-            )
+            note = f"inconclusive: no {kind} denial of {run.target} under {run.rule}"
+            return ProbeOutcome(name, False, _with_failure(note, run.failure))
     return ProbeOutcome(name, True, "passed")
 
 
@@ -290,7 +303,10 @@ def inventory_outcome(version: str, census: Census) -> ProbeOutcome:
     pinned = locate.TOOL_INVENTORY[source]
     reported = [s for s in census.init_sets if s is not None]
     if not reported or len(reported) != len(census.init_sets):
-        return ProbeOutcome(name, False, "a probe run reported no init event")
+        cause = next(
+            (f for s, f in zip(census.init_sets, census.failures) if s is None and f), None
+        )
+        return ProbeOutcome(name, False, _with_failure("a probe run reported no init event", cause))
     if len(set(reported)) > 1:
         return ProbeOutcome(name, False, "probe runs disagree on init.tools")
     known = frozenset(pinned)
@@ -517,6 +533,7 @@ def _execute(
             init_tools=stream.init_tools,
             tools=events.tools_seen(stream),
             completed=tuple(s for s in stream.steps if s.state == "DONE"),
+            failure=runner.agy_failure(result),
         )
 
 
@@ -533,7 +550,11 @@ def run_action(
     control = _execute(agy, action, None, pre_launch)
     tests = [_execute(agy, action, i, pre_launch) for i in range(len(action.rules))]
     runs = [control, *tests]
-    census = Census(tuple(r.init_tools for r in runs), frozenset(t for r in runs for t in r.tools))
+    census = Census(
+        tuple(r.init_tools for r in runs),
+        frozenset(t for r in runs for t in r.tools),
+        tuple(r.failure for r in runs),
+    )
     outcome = judge(action.name, action.kind, action.tools, control, tests)
     return outcome, census
 

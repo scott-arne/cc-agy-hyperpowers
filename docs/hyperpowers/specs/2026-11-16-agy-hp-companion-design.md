@@ -122,15 +122,29 @@ safety, and the post-run read check.
 omitted or `json` (either spelling, `--format json` or `--format=json`);
 an explicit `--format text` is a `usage-error`.
 
-The launcher checks only what needs no filesystem or repository access:
-argument syntax, the `--format` rule above, the `--timeout` range, and
-that the caller did not pass the internal flags `--job` or `--job-fds`.
-If stdout is closed, so the job id could not be printed, the launcher
-writes one line to stderr, exits 2 and creates no run directory.
+The launcher checks argument syntax, the `--format` rule above, the
+`--timeout` range, and that the caller did not pass the internal flags
+`--job` or `--job-fds`. If stdout is closed, so the job id could not be
+printed, the launcher writes one line to stderr, exits 2 and creates no
+run directory.
+
+It then runs the version gate: it resolves agy, reads its version (the
+10 s `agy --version` bound), and checks the floor and the validated
+versions. A refusal (`not-installed`, or `not-ready` for a version that
+cannot be read, is below the floor, or is not validated) prints the full
+v1 contract object with that status, `agyPath` and `agyVersion` when
+known, and `runDir` null, exits 3, and creates no run directory. A job for
+such an agy could only end in that refusal, and a caller would spend a
+`wait` to learn it. A fingerprint that fails with an OSError (agy replaces
+its binary while it updates) proves nothing about the run, so the launch
+goes ahead. The worker repeats the gate, because agy can update between
+launch and run.
+
 Every other check belongs to the worker and arrives as the job's result:
 reading `--input`, `--prompt-file` and `--schema` files, building the
 prompt and applying the prompt cap, the review diff (including an empty
-diff), preflight and the version gate, and Claude rule loading.
+diff), Claude rule loading and the launch self-check, and the repeated
+version gate.
 
 The launcher then:
 
@@ -188,8 +202,9 @@ block shares one 20 s launch deadline, measured on a monotonic clock: the
 `ready` wait (at most 10 s of it), then the `ps` query (run with a timeout
 of the remaining time, at most 5 s), then writing `job.json` and `go`.
 Running out of the deadline is a launch failure. Cleanup after a failure
-has its own fixed limit of 10 s (the two 5 s waits above). The launcher
-therefore returns within 30 s of starting the worker, plus the local
+has its own fixed limit of 10 s (the two 5 s waits above). The version
+gate runs before the worker starts and adds at most its 10 s version
+read. The launcher therefore returns within 30 s of starting the worker, plus the local
 filesystem calls that create the run directory and write `job.json`,
 which v1 already treats as non-blocking. Writing `go` cannot block: the
 pipe is empty and the line is 3 bytes.

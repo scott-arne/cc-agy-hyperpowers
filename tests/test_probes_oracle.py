@@ -20,17 +20,21 @@ def done(tool: str, parameters: dict[str, object]) -> events.ToolStep:
     return events.ToolStep(tool, "DONE", "tool", parameters, None)
 
 
-def run(
+def run(  # noqa: PLR0913 - keyword-only knobs keep call sites readable
     *,
     target: str = "/w/f",
     rule: Optional[str] = None,
     evidence: bool = False,
     denials: tuple[events.Denial, ...] = (),
     completed: tuple[events.ToolStep, ...] = (),
+    failure: Optional[str] = None,
 ) -> probes.ProbeRun:
     return probes.ProbeRun(
-        target, rule, evidence, denials, frozenset({"run_command"}), frozenset(), completed
+        target, rule, evidence, denials, frozenset({"run_command"}), frozenset(), completed, failure
     )
+
+
+FAILURE = "authentication failed or timed out (see /r/agy.log)"
 
 
 def control_run(
@@ -51,7 +55,32 @@ def test_pass() -> None:
 def test_control_without_evidence_is_inconclusive() -> None:
     out = probes.judge("p", "read_file", READ, run(), [])
     assert not out.passed
-    assert out.note.startswith("inconclusive")
+    assert out.note == "inconclusive: control produced no evidence"
+
+
+def test_control_without_evidence_names_agys_error() -> None:
+    out = probes.judge("p", "read_file", READ, run(failure=FAILURE), [])
+    assert (out.passed, out.note) == (
+        False,
+        f"inconclusive: control produced no evidence; agy reported: {FAILURE}",
+    )
+
+
+def test_undenied_test_names_agys_error() -> None:
+    test = run(rule="read_file(/)", failure=FAILURE)
+    out = probes.judge("p", "read_file", READ, control_run(), [test])
+    assert (out.passed, out.note) == (
+        False,
+        f"inconclusive: no read_file denial of /w/f under read_file(/); agy reported: {FAILURE}",
+    )
+
+
+def test_a_passing_probe_ignores_a_late_agy_error() -> None:
+    # agy can fail after the denial already happened; the probe still holds.
+    denial = deny("read_file", "read_file", "/w/f")
+    test = run(rule="read_file(/)", denials=(denial,), failure=FAILURE)
+    out = probes.judge("p", "read_file", READ, control_run(), [test])
+    assert (out.passed, out.note) == (True, "passed")
 
 
 @pytest.mark.parametrize(
@@ -218,11 +247,24 @@ def test_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_census_merge() -> None:
-    a = probes.Census((frozenset({"x"}),), frozenset({"read_file"}))
-    b = probes.Census((None,), frozenset({"search_web"}))
+    a = probes.Census((frozenset({"x"}),), frozenset({"read_file"}), (None,))
+    b = probes.Census((None,), frozenset({"search_web"}), ("boom",))
     assert a.merge(b) == probes.Census(
-        (frozenset({"x"}), None), frozenset({"read_file", "search_web"})
+        (frozenset({"x"}), None), frozenset({"read_file", "search_web"}), (None, "boom")
     )
+
+
+def test_inventory_names_the_error_of_a_run_without_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(locate.TOOL_INVENTORY, "9.9.9", {"run_command": "governed:command"})
+    pinned = frozenset({"run_command"})
+    runs = probes.Census((pinned, None, None), frozenset(), ("late", FAILURE, "second"))
+    out = probes.inventory_outcome("9.9.9", runs)
+    assert (out.passed, out.note) == (
+        False,
+        f"a probe run reported no init event; agy reported: {FAILURE}",
+    )
+    plain = probes.inventory_outcome("9.9.9", census(pinned, None))
+    assert plain.note == "a probe run reported no init event"
 
 
 # Computed from the pinned table so the tests keep working when a new
@@ -301,19 +343,39 @@ def test_pinned_inventory_for_1_5_8() -> None:
 
 
 def _stub_run_agy(
-    monkeypatch: pytest.MonkeyPatch, steps: tuple[events.ToolStep, ...]
+    monkeypatch: pytest.MonkeyPatch,
+    steps: tuple[events.ToolStep, ...],
+    error: Optional[str] = None,
 ) -> list[runner.RunRequest]:
-    """Capture each RunRequest and return a stub result carrying ``steps``."""
+    """Capture each RunRequest and return a stub result carrying ``steps``.
+
+    With ``error``, the stub ends like a failed agy run: an ``ERROR`` result
+    carrying it and exit code 1.
+    """
     seen: list[runner.RunRequest] = []
 
     def fake(req: runner.RunRequest) -> runner.RunResult:
         seen.append(req)
-        stream = events.Stream(frozenset({"write_file"}), steps, "", None)
-        outcome = runner.ProcessOutcome(0, False, None, 0.0)
+        status = None if error is None else "ERROR"
+        stream = events.Stream(frozenset({"write_file"}), steps, "", status, None, error)
+        outcome = runner.ProcessOutcome(0 if error is None else 1, False, None, 0.0)
         return runner.RunResult(req.workdir, "1.6.0", [], outcome, stream, "", "", "")
 
     monkeypatch.setattr(runner, "run_agy", fake)
     return seen
+
+
+def test_execute_records_agys_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _stub_run_agy(monkeypatch, (), error="authentication failed or timed out")
+    run_ = probes._execute(locate.Resolved("/x/agy", "AGY_BIN"), probes.blocking_actions()[1], None)
+    log = seen[0].workdir / "agy.log"
+    assert run_.failure == f"authentication failed or timed out (see {log})"
+
+
+def test_execute_records_no_error_for_a_clean_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_run_agy(monkeypatch, ())
+    run_ = probes._execute(locate.Resolved("/x/agy", "AGY_BIN"), probes.blocking_actions()[1], None)
+    assert run_.failure is None
 
 
 def test_execute_builds_control_and_rule_requests(monkeypatch: pytest.MonkeyPatch) -> None:

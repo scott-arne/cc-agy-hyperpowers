@@ -59,11 +59,15 @@ def ev_step(
     )
 
 
-def ev_result(response: str, status: str = "SUCCESS", structured: object = None) -> str:
-    """Return an agy ``result`` event line, with ``structured_output`` when given."""
+def ev_result(
+    response: str, status: str = "SUCCESS", structured: object = None, error: object = None
+) -> str:
+    """Return an agy ``result`` event line, with ``structured_output`` and ``error`` when given."""
     body: dict[str, object] = {"conversation_id": "c1", "status": status, "response": response}
     if structured is not None:
         body["structured_output"] = structured
+    if error is not None:
+        body["error"] = error
     return json.dumps({"event": "result", "result": body})
 
 
@@ -159,6 +163,14 @@ elif mode == "noresult":
     pass
 elif mode == "auth":
     print("Error: authentication required. Run 'agy' to log in.", file=sys.stderr)
+    sys.exit(1)
+elif mode == "autherr":
+    # agy 1.5.12 when its token refresh cannot reach Google: no init event,
+    # an ERROR result carrying the cause, and two stderr lines.
+    print("Error: authentication required. Run 'agy' to log in.", file=sys.stderr)
+    print("error: authentication failed or timed out", file=sys.stderr)
+    emit("result", {{"conversation_id": "", "status": "ERROR", "response": "",
+                     "error": "authentication failed or timed out"}})
     sys.exit(1)
 elif mode == "empty":
     pass

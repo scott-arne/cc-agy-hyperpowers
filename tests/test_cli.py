@@ -319,6 +319,18 @@ def test_outcomes(
 
 
 @pytest.mark.usefixtures("fake_agy", "project")
+def test_auth_failure_reason_names_agys_error_and_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_MODE", "autherr")
+    code, out = run_json("ask", "--format", "json", "--", "hi")
+    log = Path(str(out["runDir"])) / "agy.log"
+    assert (code, out["status"]) == (3, "not-ready")
+    assert out["reason"] == (
+        "agy reported an authentication or model problem: authentication failed or timed out "
+        f"(see {log}); run `agy-hp preflight`"
+    )
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
 def test_tools_used_reported(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (project / "note.txt").write_text("x")
     monkeypatch.setenv("FAKE_AGY_MODE", "tools")

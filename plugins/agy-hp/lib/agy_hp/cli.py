@@ -726,6 +726,31 @@ def _stdout_open() -> bool:
     return True
 
 
+def _version_refusal(args: argparse.Namespace) -> Optional[contract.Result]:
+    """Return the refusal for an agy that cannot run at all, or ``None``.
+
+    A job for such an agy could only end in that refusal, and a caller would
+    spend a ``wait`` to learn it. The worker repeats the gate, because agy can
+    update itself between launch and run.
+    """
+    refusal = contract.Result("not-ready", profile=args.profile, model=args.model)
+    try:
+        agy = locate.resolve_agy()
+        refusal.agy_path = agy.path
+        runner.check_version(agy)
+    except locate.LocateError as exc:
+        refusal.status, refusal.reason = exc.status, exc.reason
+        return refusal
+    except runner.RunRefused as exc:
+        refusal.status, refusal.reason, refusal.agy_version = exc.status, exc.reason, exc.version
+        return refusal
+    except OSError:
+        # agy replaces its binary while it updates, so a failed stat proves
+        # nothing about the run; the worker's own gate reports what it finds.
+        return None
+    return None
+
+
 def _launch(args: argparse.Namespace, argv: list[str]) -> int:
     if not _stdout_open():
         # Without stdout the job id cannot reach the caller, and nobody else
@@ -735,11 +760,15 @@ def _launch(args: argparse.Namespace, argv: list[str]) -> int:
         return 2
     failed = contract.Result("error", profile=args.profile, model=args.model)
     try:
-        # Only checks that need no filesystem or repository access run here;
-        # the rest arrive as the job's result (spec "Detached jobs > Launch").
+        # Besides the version gate below, only checks that need no filesystem
+        # or repository access run here; the rest arrive as the job's result
+        # (spec "Detached jobs > Launch").
         _check_values(args)
     except UsageError as exc:
         return _fail(failed, "usage-error", str(exc), True)
+    refusal = _version_refusal(args)
+    if refusal is not None:
+        return _emit(refusal, True)
     try:
         launched = background.launch(argv, args.command)
     except background.LaunchError as exc:

@@ -172,7 +172,7 @@ def test_killed_worker_is_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.usefixtures("fake_agy")
-def test_pre_run_failures_arrive_as_results(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pre_run_failures_arrive_as_results(project: Path) -> None:
     init_repo(project)
     job_id, run_dir = launch("review", "--background")
     code, out = finished(job_id)
@@ -182,10 +182,51 @@ def test_pre_run_failures_arrive_as_results(project: Path, monkeypatch: pytest.M
     )
     code, out = finished(job_id)
     assert (code, out["status"]) == (2, "usage-error")
-    monkeypatch.setenv("FAKE_AGY_VERSION", "1.0.0")
-    job_id, _run_dir = launch("ask", "--background", "--", "hi")
-    code, out = finished(job_id)
-    assert (code, out["status"]) == (3, "not-ready")
+
+
+@pytest.mark.parametrize(
+    ("version", "reason"),
+    [
+        ("1.0.0", "agy 1.0.0 is older than 1.5.7; run `agy update`"),
+        ("1.5.99", "agy 1.5.99 has not been validated; run `agy-hp validate`"),
+    ],
+)
+@pytest.mark.parametrize("command", ["ask", "review"])
+@pytest.mark.usefixtures("project")
+def test_unrunnable_agy_is_refused_before_launch(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch, version: str, reason: str, command: str
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", version)
+    code, out = run_json(command, "--background", *(["--", "hi"] if command == "ask" else []))
+    assert (code, out["status"], out["reason"]) == (3, "not-ready", reason)
+    assert (out["agyPath"], out["agyVersion"], out["runDir"]) == (str(fake_agy), version, None)
+    assert "jobId" not in out
+    assert not runner.runs_root().exists()
+    assert not (fake_agy.parents[1] / "record.json").exists()
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_missing_agy_is_refused_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGY_BIN", str(tmp_path / "missing" / "agy"))
+    code, out = run_json("ask", "--background", "--", "hi")
+    assert (code, out["status"]) == (3, "not-installed")
+    assert not runner.runs_root().exists()
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_launch_proceeds_when_the_version_gate_cannot_stat_agy(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # agy replaces its binary while it updates; the worker repeats the gate.
+    def vanished(*_args: object, **_kwargs: object) -> str:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(runner, "check_version", vanished)
+    code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
+    assert (code, out["status"]) == (0, "started"), out
+    finished(str(out["jobId"]))
 
 
 @pytest.mark.parametrize(
@@ -380,7 +421,9 @@ def test_launch_fails_when_a_pipe_cannot_be_made(
         return real()
 
     before = len(list(Path("/dev/fd").iterdir()))
-    # Nothing between here and the launcher's own pipes calls os.pipe.
+    # The version gate's `agy --version` would take the first pipes; with it
+    # stubbed, nothing between here and the launcher's own pipes calls os.pipe.
+    monkeypatch.setattr(runner, "check_version", lambda *_args, **_kwargs: "1.5.8")
     monkeypatch.setattr(os, "pipe", pipe)
     code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
     _assert_failed_launch(code, out, tmp_path)

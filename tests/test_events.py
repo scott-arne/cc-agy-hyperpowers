@@ -100,6 +100,25 @@ def test_last_result_wins_for_structured_output() -> None:
     assert events.parse_stream("\n".join(lines)).structured_output is None
 
 
+def test_result_error_is_kept() -> None:
+    line = ev_result("", status="ERROR", error="authentication failed or timed out")
+    stream = events.parse_stream(line)
+    assert (stream.result_status, stream.result_error) == (
+        "ERROR",
+        "authentication failed or timed out",
+    )
+
+
+@pytest.mark.parametrize("error", [None, 3, {"message": "x"}])
+def test_result_error_that_is_not_a_string_is_dropped(error: object) -> None:
+    assert events.parse_stream(ev_result("", status="ERROR", error=error)).result_error is None
+
+
+def test_last_result_wins_for_the_error() -> None:
+    lines = (ev_result("", status="ERROR", error="first"), ev_result("answer"))
+    assert events.parse_stream("\n".join(lines)).result_error is None
+
+
 _TAIL = (
     "\nDo not attempt to circumvent this denial by rephrasing the command, using alternative"
     " tools/scripts (e.g. python, sh, curl), or accessing the same target resource."

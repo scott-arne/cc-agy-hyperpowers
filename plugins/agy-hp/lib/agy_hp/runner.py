@@ -51,6 +51,9 @@ AUTH_SIGNATURES: tuple[str, ...] = (
 )
 # agy's last stderr line on a failed run: "AGY_ERROR: " and a JSON object.
 AGY_ERROR_PREFIX = "AGY_ERROR: "
+# Longest agy error text quoted in a reason. An API error carries the whole
+# request URL before its cause, so a clipped text keeps both ends.
+AGY_DETAIL_CAP = 400
 
 # Indirections so tests can observe signals without patching os globally.
 _kill = os.kill
@@ -220,6 +223,28 @@ def answer_text(stream: events.Stream, *, schema: bool) -> str:
     return stream.result_text or ""
 
 
+def check_version(agy: locate.Resolved, *, validation: bool = False) -> str:
+    """Return agy's version once it is new enough and validated.
+
+    :param agy: The binary.
+    :param validation: Whether the run is a validation probe, which runs
+        versions that are not validated yet.
+    :returns: The version.
+    :raises locate.LocateError: If the version cannot be read.
+    :raises RunRefused: If the version is below the floor or not validated.
+    :raises OSError: If the binary cannot be fingerprinted, for example
+        while agy replaces it during an update.
+    """
+    version = locate.read_version(agy.path)
+    if not locate.meets_floor(version):
+        msg = f"agy {version} is older than {locate.MIN_VERSION_TEXT}; run `agy update`"
+        raise RunRefused("not-ready", msg, version)  # noqa: EM101
+    if not validation and not locate.is_supported(locate.fingerprint(agy.path, version)):
+        msg = f"agy {version} has not been validated; run `agy-hp validate`"
+        raise RunRefused("not-ready", msg, version)  # noqa: EM101
+    return version
+
+
 def run_agy(req: RunRequest) -> RunResult:
     """Run agy once.
 
@@ -237,13 +262,7 @@ def run_agy(req: RunRequest) -> RunResult:
     bad_timeout = timeout_error(req.timeout_s)
     if bad_timeout is not None:
         raise RunRefused("usage-error", bad_timeout)  # noqa: EM101
-    version = locate.read_version(req.agy.path)
-    if not locate.meets_floor(version):
-        msg = f"agy {version} is older than {locate.MIN_VERSION_TEXT}; run `agy update`"
-        raise RunRefused("not-ready", msg, version)  # noqa: EM101
-    if not req.validation and not locate.is_supported(locate.fingerprint(req.agy.path, version)):
-        msg = f"agy {version} has not been validated; run `agy-hp validate`"
-        raise RunRefused("not-ready", msg, version)  # noqa: EM101
+    version = check_version(req.agy, validation=req.validation)
     # Signals are held while the directory is created and handed over, so an
     # interruption is never reported without the run directory it belongs to.
     held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
@@ -619,6 +638,50 @@ def _agy_error(stderr: str) -> dict[str, object]:
     return {}
 
 
+def _stderr_error(stderr: str) -> Optional[str]:
+    # Every read-only run starts stderr with a --mode plan warning, which
+    # says nothing about why the run failed.
+    for line in stderr.splitlines():
+        text = line.strip()
+        if text and not text.startswith(("warning:", AGY_ERROR_PREFIX)):
+            return text
+    return None
+
+
+def _clip(text: str) -> str:
+    flat = " ".join(text.split())
+    if len(flat) <= AGY_DETAIL_CAP:
+        return flat
+    keep = (AGY_DETAIL_CAP - len(" ... ")) // 2
+    return f"{flat[:keep]} ... {flat[-keep:]}"
+
+
+def agy_failure(result: RunResult) -> Optional[str]:
+    """Return agy's own account of why a run failed, naming its log.
+
+    agy states a failure in up to three places, tried in this order: the
+    ``error`` of a result event whose status is ``ERROR``, then, after a
+    non-zero exit, the ``short_error`` of the ``AGY_ERROR:`` stderr line and
+    the first stderr line that is not a warning. The log usually holds the
+    cause behind it, such as a network error under an authentication failure.
+
+    :param result: The run result.
+    :returns: ``"<agy's error> (see <run dir>/agy.log)"``, or ``None`` when
+        agy stated no failure.
+    """
+    stream = result.stream
+    detail: Optional[str] = None
+    if stream.result_status == "ERROR" and (stream.result_error or "").strip():
+        detail = stream.result_error
+    elif result.outcome.returncode not in (None, 0):
+        short = _agy_error(result.stderr).get("short_error")
+        detail = short if isinstance(short, str) and short.strip() else None
+        detail = detail or _stderr_error(result.stderr)
+    if detail is None:
+        return None
+    return f"{_clip(detail)} (see {result.run_dir / 'agy.log'})"
+
+
 def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads clearest
     result: RunResult,
     *,
@@ -662,24 +725,29 @@ def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads c
         # Auth is checked next: a late auth failure also exceeds the timeout.
         combined = f"{result.text}\n{result.stderr}".lower()
         log = result.log_text.lower()
+        failure = agy_failure(result)
         if any(sig in combined for sig in AUTH_SIGNATURES) or any(
             sig in log for sig in MODEL_ERROR_SIGNATURES
         ):
-            reason = "agy reported an authentication or model problem; run `agy-hp preflight`"
+            cause = f": {failure}" if failure else ""
+            reason = (
+                f"agy reported an authentication or model problem{cause}; run `agy-hp preflight`"
+            )
             return Classified("not-ready", reason, None, [], None, used)
         if outcome.elapsed_s >= timeout_s:
             return Classified("timeout", timeout_reason, None, [], None, used)
-        detail = agy_error.get("short_error")
-        if not isinstance(detail, str) or not detail.strip():
-            detail = next((ln.strip() for ln in result.stderr.splitlines() if ln.strip()), "")
-        return Classified(
-            "error", f"agy exited {outcome.returncode}: {detail.strip()}", None, [], None, used
-        )
+        if failure is None:
+            reason = f"agy exited {outcome.returncode}; see {result.run_dir / 'agy.log'}"
+        else:
+            reason = f"agy exited {outcome.returncode}: {failure}"
+        return Classified("error", reason, None, [], None, used)
     if result.stream.result_text is None:
         return Classified("error", "agy produced no result event", None, [], None, used)
     text = result.text
     if not text.strip():
-        return Classified("error", "agy returned an empty answer", None, [], None, used)
+        failure = agy_failure(result)
+        reason = "agy returned an empty answer" if failure is None else f"agy run failed: {failure}"
+        return Classified("error", reason, None, [], None, used)
     if schema:
         try:
             parsed: object = json.loads(text)
