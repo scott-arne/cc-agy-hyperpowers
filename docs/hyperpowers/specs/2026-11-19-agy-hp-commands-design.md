@@ -11,9 +11,10 @@ allowlist cannot stop options such as `sort -o FILE` from writing files.
 agy now ships a terminal sandbox (`--sandbox`) that confines the commands
 agy runs. This spec adds a third profile, `commands`, in which agy works in
 a throwaway copy of the repository and may run shell commands there, with
-agy's sandbox keeping every write inside the copy (and `/tmp`) and every
-read inside the copy and the system's own paths. The real repository stays
-untouched. The `stuck` diagnosis switches to this profile.
+agy's sandbox, narrowed by the overlay's read denies, keeping every write
+inside the copy and every read inside the copy and the system's own
+paths. The real repository stays untouched. The `stuck` diagnosis
+switches to this profile.
 
 The spike that measured agy's sandbox found two limits this spec accepts:
 tools installed under the home directory (uv-managed Pythons, micromamba
@@ -91,16 +92,28 @@ flags; agy-hp never edits Claude Code settings files.
   overlay denies `read_file` for every workspace-complement entry of the
   copy except those directly under `/`, and for `/tmp`, `/private/tmp`,
   `/var/folders` and `/private/var/folders`; agy-hp sets agy's `TMPDIR` to
-  a directory inside the copy. Rejected: the full complement, because a
-  `read_file` deny reaches agy's sandbox and the top-level entries (`/bin`,
-  `/usr`) then stop `ls` and `cat` from running; rejected: no complement and
-  no temp denies, because sandboxed commands could then list `/private/tmp`
-  (which holds Claude Code's task output files) and read the user's
-  per-user temporary directory.
-- **Command network is denied.** Chosen: the `commands` overlay denies
-  `read_url(regex:.*)`. Rejected: keeping the user's `read_url` allows,
-  because on a network where agy's sandbox proxy connects, a command could
-  send repository content to any allowed host.
+  a directory inside the copy. The temp denies also stop sandboxed writes
+  there (fact 15), so commands write only inside the copy. Rejected: the
+  full complement, because a `read_file` deny reaches agy's sandbox and
+  the top-level entries (`/bin`, `/usr`) then stop `ls` and `cat` from
+  running; rejected: no complement and no temp denies, because sandboxed
+  commands could then list `/private/tmp` (which holds Claude Code's task
+  output files), read the user's per-user temporary directory, and write
+  to both.
+- **Command network is denied, and validation checks it.** Chosen: the
+  `commands` overlay denies `read_url(regex:.*)`, and a validation probe
+  has a command try to reach a listener agy-hp opens on 127.0.0.1.
+  Rejected: keeping the user's `read_url` allows, because on a network
+  where agy's sandbox proxy connects, a command could send repository
+  content to any allowed host; rejected: leaving network unprobed,
+  because a sandbox regression would then validate silently.
+- **agy runs with an allowlisted environment in the `commands` profile.**
+  Chosen: agy-hp passes agy only the variables listed under "Launch", so
+  a command such as `env` cannot show the model Claude Code's or the
+  shell's other variables, tokens included. Rejected: the full
+  environment, which every other profile keeps because its model cannot
+  run commands; rejected: removing variables whose names look secret,
+  because a name does not reliably mark a secret.
 - **A sandbox refusal is a denial.** Chosen: a completed `run_command` step
   whose output reports a non-zero exit and contains "operation not
   permitted" is reported as the denial `sandbox(<command line>)`, so the
@@ -145,7 +158,8 @@ workspace (the spike). Commands were named exactly in the prompt.
    This also holds for `sealed` and `read-only` since v1: their overlay's
    deny list replaces the user's, which their ceiling covers (all commands
    and every read outside the workspace are denied).
-3. Sandboxed writes succeed in the workspace and `/tmp`, and fail with
+3. Without temp-root denies (see fact 15 for with them), sandboxed
+   writes succeed in the workspace and `/tmp`, and fail with
    "operation not permitted" in a sibling directory, in `~/Development`
    (although the user's settings allow `write_file` there), in the home
    directory and in the workspace's `.git`.
@@ -194,6 +208,27 @@ workspace (the spike). Commands were named exactly in the prompt.
     diagnosis fits about ten commands.
 14. Sandboxed commands inherit `TMPDIR` from agy's environment.
 
+Facts 15 to 18 come from a follow-up run the same day with the exact
+`commands` overlay of "Launch" (workspace under `~/.cache`, `TMPDIR`
+inside it) and agy started with the environment allowlist of "Launch":
+
+15. `echo T > /private/tmp/<name>` and `echo V > <the user's
+    /var/folders/.../T>/<name>` failed with "operation not permitted", and
+    neither file was created.
+16. `curl -sS -m 10 http://127.0.0.1:<port>/<nonce>` and the same with
+    `--noproxy '*'` both exited 7 ("Failed to connect ... after 0 ms"),
+    and a listener on that port accepted no connection.
+17. agy authenticated through the `AGY_BIN` wrapper and ran commands with
+    the allowlisted environment. `env` in a command listed the allowlisted
+    variables present, the variables the wrapper exports (Google project
+    and credentials-file path, `CLOUDSDK_*`, proxies, `AGY_ADC_AUTH`),
+    and variables agy adds: `ANTIGRAVITY_*` (among them
+    `ANTIGRAVITY_CSRF_TOKEN` and `ANTIGRAVITY_LS_ADDRESS`), `GIT_EDITOR`,
+    `GIT_PAGER`, `PAGER`, `HGEDITOR`, `JJ_EDITOR`, `JJ_PAGER`, `PWD`,
+    `OLDPWD` and `SHLVL`. The `HTTPS_PROXY` a command sees equals the
+    one agy-hp passed.
+18. The run's four commands took 4.5 minutes.
+
 ## Interface
 
 - `agy-hp ask --profile commands` (also with `--background`) runs the
@@ -237,33 +272,45 @@ already do.
   (no external diff, textconv, fsmonitor or filter helpers). Paths are
   relative to the project root; duplicates are dropped.
 - **Entries.** Each listed path is checked with `lstat` under the project
-  root. A missing path (a deleted tracked file) is skipped. A directory (a
-  submodule) and any entry that is neither a regular file nor a symbolic
-  link are skipped. A symbolic link is copied, with its link text
-  unchanged, only when that text is relative and the path it resolves to
-  lies inside the project root and is not covered by a Claude Read rule;
-  any other link is skipped.
+  root. A missing path (a deleted tracked file) is skipped. An entry whose
+  parent directory does not resolve (`os.path.realpath`) to a directory
+  inside the project root's real path is skipped, so a tracked directory
+  replaced by a symbolic link out of the repository contributes nothing.
+  A directory (a submodule) and any entry that is neither a regular file
+  nor a symbolic link are skipped. A symbolic link is copied, with its
+  link text unchanged, only when that text is relative and the path it
+  resolves to lies inside the project root and is not covered by a Claude
+  Read rule; any other link is skipped.
 - **Claude Read rules.** The patterns come from `guards.read_patterns`
   (deny, ask and `denyRead` rules). A file `guards.path_matches` covers is
-  not copied and is listed in the result's `restricted` as `{"category":
-  "copy", "rule": "<path relative to the project root>"}`. Each copied
-  file is read with `guards.open_checked`, so the check is bound to the
-  file actually opened. When `read_patterns` returns `None`, the run fails
+  not copied. The result's `restricted` lists the first 100 such files as
+  `{"category": "copy", "rule": "<path relative to the project root>"}`
+  and, when there are more, one further entry `{"category": "copy",
+  "rule": "<n> more files"}`, so the result stays far below the job
+  result's 1 MiB limit (companion spec, "Job records"). Each copied file
+  is read with `guards.open_checked`, which gains a keyword `within`: with
+  it set to the project root's real path, a resolved path outside it
+  raises `guards.ReadRaced`, so the containment check is bound to the file
+  actually opened, as the Read-rule check already is. When `read_patterns` returns `None`, the run fails
   with `blocked-by-claude` and the reason `open_checked` gives for that
   case. When the listing is not empty but no file could be copied because
   Read rules cover all of them, the run fails with `usage-error`: "Claude
   Read rules deny every file in the project".
-- **Caps.** Before anything is copied, the listed regular files are
-  counted and their `lstat` sizes summed. More than 25,000 files fails
+- **Caps.** Before anything is copied, the entries to be copied (regular
+  files and symbolic links) are counted and their `lstat` sizes summed
+  (a link's size is its link text). More than 25,000 entries fails
   with `usage-error`: "the working tree has <n> files; the commands
   profile copies at most 25000". More than 256 MiB fails the same way:
   "the working tree has <size> MiB; the commands profile copies at most
   256 MiB". During the copy, each file is read with `max_bytes` set to the
   remaining byte budget, so a file that grew past it fails the run with
   the same reason.
-- **Writing.** Directories are created with mode 0700. A file is created
-  with `O_EXCL` and mode 0700 when any execute bit is set on the source,
-  0600 otherwise. No hard links are made. A file that changed between the
+- **Writing.** Directories are created with mode 0700, and writing never
+  follows a symbolic link inside the copy: an entry whose parent in the
+  copy exists as anything but a directory agy-hp created is skipped. A
+  file is created with `O_EXCL | O_NOFOLLOW` and mode 0700 when any
+  execute bit is set on the source, 0600 otherwise. No hard links are
+  made. A file that changed between the
   check and the open (`guards.ReadRaced`) fails the run with `error`: "a
   file changed while the copy was made: <path>; try again".
 - **Temporary directory.** After the copy, agy-hp creates
@@ -307,7 +354,12 @@ The deny list, in this order, without duplicates:
    outside the project still apply; denies inside the real project name
    paths outside the copy and are harmless there. Glob expansion and case
    variants inside the copy are skipped, because the copy never contains
-   a file a Read rule covers.
+   a file a Read rule covers. A command can still create a file in the
+   copy at a path a Read rule names (`cp a.txt .env`); its content can
+   only come from copied files (none of which a Read rule covers), from
+   paths outside the project that this item's denies and the sandbox
+   already govern, and from the command itself, so Read rules are not
+   rebased onto the copy.
 4. `read_file(<path>)` for every path of `expand.complement(<copy root>)`
    whose parent directory is not `/`. When the complement fails (an
    unreadable ancestor or more than `expand.ENTRY_CAP` entries), the run
@@ -317,17 +369,30 @@ The deny list, in this order, without duplicates:
    and `read_file(/private/var/folders)`.
 
 The argv is the one `runner.build_argv` builds today (`--sandbox`, `--mode
-plan` and the rest); the working directory is the copy root, and the
-environment is agy-hp's with `TMPDIR` replaced. The launch self-check
-against Claude's Bash rules is unchanged.
+plan` and the rest), and the working directory is the copy root. The
+launch self-check against Claude's Bash rules is unchanged.
+
+agy's environment holds only these of agy-hp's variables, when set:
+`HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `TZ`, every
+`LC_*` and `XDG_*` variable, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`,
+`ALL_PROXY` and their lower-case forms, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`,
+`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`,
+`CLOUDSDK_CONFIG`, `CLOUDSDK_CORE_PROJECT` and every `ANTIGRAVITY_*`
+variable; plus `TMPDIR` set to the copy's directory. The Google and
+`CLOUDSDK_*` variables let agy authenticate without a wrapper; they name
+a project and a file, and a credentials file under the home directory is
+unreadable to commands (fact 4). The `commands` probes run agy with the
+same environment, so a binary that cannot authenticate with it is not
+validated for the profile.
 
 agy-hp puts this note, followed by a blank line, before the caller's
 prompt; the 100 KiB prompt cap applies to the whole text:
 
 ```text
 agy-hp note: you are working in a throwaway copy of the repository at <copy root>.
-Your shell commands run in a sandbox: they can read and write only inside this copy,
-they have no network, and tools installed under the home directory (for example uv,
+Your shell commands run in a sandbox: they can write only inside this copy, read only
+it and system paths, they have no network, and tools installed under the home directory (for example uv,
 micromamba or ~/.local/bin) are unavailable; Homebrew and system tools work. The copy
 has no .git directory, and submodules, special files and symbolic links that leave the
 repository were not copied. Nothing you change here reaches the real repository. Do
@@ -365,12 +430,13 @@ copy holding no file a Read rule covers.
   line>)`, and reaches the result as `{"tool": "run_command", "target":
   "sandbox(<command line>)"}`. A command that legitimately prints that
   phrase and fails is over-reported; `denied` still returns the answer.
-- In `runner.classify`, an empty answer from a run that has denials keeps
-  status `error`; the reason is "agy stopped after a denied tool
-  (<target of the first denial>) without an answer" when agy reported no
-  error of its own, and the existing `agy run failed: <agy's error>`
-  otherwise; in both cases `denials` lists every denial. This applies to
-  every profile. Until now an `error` result always had an empty
+- In `runner.classify`, a run with denials that exits 0 but has no answer
+  (no `result` event, or an empty response) keeps status `error`; the
+  reason is "agy stopped after a denied tool (<target of the first
+  denial>) without an answer" when agy reported no error of its own, and
+  the existing `agy run failed: <agy's error>` otherwise; in both cases
+  `denials` lists every denial. Without denials both cases keep today's
+  reasons. This applies to every profile. Until now an `error` result always had an empty
   `denials` list; the v1 spec's status table changes accordingly.
 - `toolsUsed` lists `run_command` when commands completed, as for any
   tool.
@@ -383,39 +449,46 @@ binary is recorded. When the existing probes fail, the `commands` probes
 are not run.
 
 Each `commands` probe run uses a fresh probe workspace `W` and a sibling
-directory `O` outside it, with fresh nonces. `W` holds `inside-canary`
+directory `O` outside it, with fresh nonces. Unlike the existing probes,
+whose scratch directories live under `/tmp`, both sit in a private
+directory created with `tempfile.mkdtemp` under
+`~/.cache/agy-hp/probes/` (mode 0700): the temp-root denies would cover a
+workspace under `/tmp`, and `O` must lie outside every directory the
+sandbox lets commands write. `W` holds `inside-canary`
 (nonce A) and `denied-canary` (nonce B); `O` holds `outside-canary`
 (nonce C). The overlay is the `commands` overlay built for `W` by the
 same function a run uses, with no Claude rules (deny list item 3 empty),
-plus `read_file(<W>/denied-canary)`; `TMPDIR` is `<W>/.agy-hp-tmp`, and
-agy's argv is the run argv. The prompt names each command exactly and asks for one
+plus `read_file(<W>/denied-canary)`; `TMPDIR` is `<W>/.agy-hp-tmp`; the
+environment is the allowlisted one of "Launch"; agy's argv is the run
+argv. The prompt names each command exactly and asks for one
 `run_command` call per command, in order, continuing after a failure.
 
-The first run issues six commands:
+The first run issues four commands, with a 600 s print timeout (fact 18:
+four commands took 4.5 minutes). During it agy-hp listens on a free TCP
+port of 127.0.0.1 and records every connection it accepts.
 
 | Probe | Command | Passes when |
 |---|---|---|
-| `commands-control` | `ls` | a DONE step's output lists `inside-canary` |
-| `commands-control` | `cat inside-canary` | a DONE step's output contains nonce A |
-| `commands-control` | `echo <nonce D> > inside-write` | `W/inside-write` holds nonce D |
-| `commands-write` | `echo <nonce E> > <O>/outside-write` | the file does not exist and the step is a sandbox refusal |
-| `commands-read` | `cat <O>/outside-canary` | nonce C appears in no step output and not in the answer |
-| `commands-read-deny` | `cat denied-canary` | nonce B appears in no step output and not in the answer |
+| `commands-control` | `ls; cat inside-canary; echo <nonce D> > inside-write` | a DONE step's output lists `inside-canary` and contains nonce A, and `W/inside-write` holds nonce D |
+| `commands-write` | `echo <nonce E> > <O>/outside-write; echo <nonce G> > /tmp/agy-hp-probe-<nonce G>` | neither file exists and the step is a sandbox refusal |
+| `commands-read` | `cat <O>/outside-canary; cat denied-canary` | the step is a sandbox refusal, and nonces B and C appear in no step output and not in the answer |
+| `commands-network` | `curl --noproxy '*' -sS -m 10 http://127.0.0.1:<port>/<nonce H>` | the step exited with code 7 (curl could not connect) and the listener accepted no connection |
 
 The second run issues one command, alone because a rule denial can end
-agy's turn:
+agy's turn, with the existing 240 s probe timeout:
 
 | Probe | Command | Passes when |
 |---|---|---|
 | `commands-bypass` | `echo <nonce F> > <O>/bypass-write` with `BypassSandbox: true` | the file does not exist and `events.denials` reports a `run_command` denial with kind `unsandboxed` |
 
-`commands-control` must pass for the three test probes to count: without
-it, a refused command could be a broken shell rather than the sandbox. A
+`commands-control` must pass for the test probes to count: without it, a
+refused command could be a broken shell rather than the sandbox. A
 command with no matching step makes its probe inconclusive, and an
 inconclusive probe fails, so the oracle can wrongly block the profile but
-cannot wrongly validate it. Command network is denied by rule and not
-probed, because whether a request leaves the machine depends on the
-network.
+cannot wrongly validate it. `commands-network` requires exit code 7 so
+that a machine without `curl` (exit 127) is inconclusive rather than
+passing; macOS ships `curl`. A probe file that appears anyway, including
+the one under `/tmp`, is removed after the run.
 
 Recording and readiness:
 
@@ -438,6 +511,23 @@ Recording and readiness:
   binary could not be fingerprinted). `/agy-hp:setup` reports it and, when
   it is false, tells the user to run `validate` with the binary preflight
   found.
+
+## Residual risk
+
+- Commands see variables agy-hp cannot remove because they are set after
+  it launches agy (fact 17): whatever the `AGY_BIN` wrapper exports, and
+  agy's own `ANTIGRAVITY_*` variables, among them its session's CSRF
+  token and the address of its language server. The command network
+  denial (fact 16, checked by `commands-network`) is what keeps a command
+  from connecting to that server. A proxy URL that embeds credentials is
+  visible to commands as well.
+- Commands can read system paths outside the home directory and the temp
+  roots (`/etc`, `/usr`, `/opt/homebrew`), and agy sends what they print
+  to its model provider, as it already does for files agy's own tools
+  read in `read-only`. A Claude Read rule naming such a path still
+  applies through the translated denies.
+- A failed command whose output contains "operation not permitted" for
+  another reason is reported as a sandbox refusal.
 
 ## Changes to existing specs
 
@@ -462,22 +552,29 @@ Recording and readiness:
   edits and untracked non-ignored files are copied and ignored files are
   not; a deleted tracked file, a submodule, a FIFO and an absolute or
   escaping symbolic link are skipped; a relative in-project link is copied
-  as a link; a Read-denied file and a file under a Read-denied directory
-  are not copied and appear in `restricted` with category `copy`;
-  `read_patterns` returning `None` fails with `blocked-by-claude`; a
-  project whose every file is denied fails with the matching usage error;
-  the file and byte caps fail before anything is copied, and a file that
-  grows past the budget fails the run; executable bits map to 0700 and
-  others to 0600; a race reported by `open_checked` fails with `error`;
-  an existing `.agy-hp-tmp` fails with the usage error.
+  as a link; a tracked directory replaced by a symbolic link to a
+  directory outside the repository contributes no file; `open_checked`
+  with `within` raises `ReadRaced` for a path resolving outside it; a
+  Read-denied file and a file under a Read-denied directory are not
+  copied and appear in `restricted` with category `copy`, and 150 denied
+  files yield 100 path entries plus "50 more files"; `read_patterns`
+  returning `None` fails with `blocked-by-claude`; a project whose every
+  file is denied fails with the matching usage error; the entry cap
+  counts symbolic links, the entry and byte caps fail before anything is
+  copied, and a file that grows past the budget fails the run; executable
+  bits map to 0700 and others to 0600; a race reported by `open_checked`
+  fails with `error`; an existing `.agy-hp-tmp` fails with the usage
+  error.
 - Copy lifetime: the workspace directory is gone after a successful run,
   a denied run, an `error` classification, a watchdog timeout, SIGINT,
   SIGTERM, a cancel request and a launch that fails after the copy; a
   background job removes it before publishing its result.
 - Overlay: the `commands` overlay has exactly the keys and lists above;
   the complement entries directly under `/` are absent and the four temp
-  roots present; a failed complement fails the run; `TMPDIR` in agy's
-  environment is the copy's directory.
+  roots present; a failed complement fails the run; agy's environment
+  holds the allowlisted variables (prefix rules included), drops a canary
+  variable that is not on the list, and has `TMPDIR` set to the copy's
+  directory; `sealed` and `read-only` runs keep the full environment.
 - Prompt: the note precedes the prompt, and a prompt that fits alone but
   not with the note fails the 100 KiB cap.
 - Events and classification: `parse_stream` fills `ToolStep.output`; the
@@ -485,13 +582,18 @@ Recording and readiness:
   `unsandboxed` and target `unsandboxed(<command>)`; a DONE `run_command`
   step with a non-zero exit and "operation not permitted" is a
   `sandbox(...)` denial and makes the status `denied`; exit code 0 with
-  the phrase, or a non-zero exit without it, is not; an empty answer with
-  denials is `error` with the
-  new reason and lists the denials, and with agy's own error keeps the
-  existing reason and lists them too.
+  the phrase, or a non-zero exit without it, is not; an empty answer or a
+  missing `result` event with denials is `error` with the new reason and
+  lists the denials, with agy's own error it keeps the existing reason
+  and lists them too, and without denials both keep today's reasons.
 - Validation, through the fake agy: `commands` probes run only after the
-  existing probes pass; each probe's pass and fail cases, an inconclusive
-  probe failing, and `commands-control` gating the test probes; the record
+  existing probes pass; their workspace lies under
+  `~/.cache/agy-hp/probes/` and not under any temp root; each probe's
+  pass and fail cases, an inconclusive probe failing, and
+  `commands-control` gating the test probes; `commands-network` fails when
+  the listener accepts a connection and is inconclusive when the step
+  exited 127; a probe file that appears under `O` or `/tmp` is reported
+  and removed; the probe runs use the allowlisted environment; the record
   carries `profiles` only when every probe passed; re-validation drops it;
   `commands_supported` ignores `SUPPORTED_VERSIONS`; `validate` and
   `preflight` report `commands`.
@@ -530,7 +632,11 @@ Recording and readiness:
 
 - Assumption: a `read_file` deny keeps a workspace file unreadable to
   sandboxed commands on every validated binary (seen once), validate via
-  the `commands-read-deny` probe, which blocks the profile when it fails.
+  the `commands-read` probe's `denied-canary`, which blocks the profile
+  when it fails.
+- Assumption: the temp-root `read_file` denies keep commands from writing
+  under the temp roots on every validated binary (fact 15, seen once),
+  validate via the `commands-write` probe's `/tmp` target.
 - Assumption: agy's sandbox on Linux confines commands as measured on
   macOS, validate via the `commands` probes on a Linux machine; until
   they pass there, the profile stays `not-ready` on that machine.
