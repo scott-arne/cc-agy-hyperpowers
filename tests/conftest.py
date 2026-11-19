@@ -134,7 +134,8 @@ if record:
             with open(value) as fh:
                 settings = json.load(fh)
     with open(record, "w") as fh:
-        json.dump({{"argv": args, "cwd": os.getcwd(), "settings": settings}}, fh)
+        json.dump({{"argv": args, "cwd": os.getcwd(), "settings": settings,
+                    "env": sorted(os.environ), "tmpdir": os.environ.get("TMPDIR")}}, fh)
 mode = os.environ.get("FAKE_AGY_MODE", "ok")
 pidfile = os.environ.get("FAKE_AGY_PIDFILE")
 if mode in ("ok", "denied", "autodeny", "toolerror", "tools", "noise", "noresult",

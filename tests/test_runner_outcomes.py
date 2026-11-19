@@ -640,3 +640,27 @@ def test_prune_continues_past_a_directory_it_cannot_remove() -> None:
         assert stuck.exists()
     finally:
         locked.chmod(0o700)
+
+
+def test_run_agy_gives_agy_only_the_requested_environment(fake_agy: Path, tmp_path: Path) -> None:
+    record = tmp_path / "env-record.json"
+    req = runner.RunRequest(
+        agy=locate.Resolved(str(fake_agy), "AGY_BIN"),
+        overlay={},
+        prompt="p",
+        workdir=tmp_path,
+        env={"FAKE_AGY_RECORD": str(record), "TMPDIR": str(tmp_path), "KEEP_ME": "1"},
+    )
+    runner.run_agy(req)
+    seen = json.loads(record.read_text())
+    assert {"FAKE_AGY_RECORD", "TMPDIR", "KEEP_ME"} <= set(seen["env"])
+    assert "HOME" not in seen["env"]
+    assert seen["tmpdir"] == str(tmp_path)
+
+
+def test_run_agy_without_env_keeps_the_callers_environment(fake_agy: Path, tmp_path: Path) -> None:
+    req = runner.RunRequest(
+        agy=locate.Resolved(str(fake_agy), "AGY_BIN"), overlay={}, prompt="p", workdir=tmp_path
+    )
+    runner.run_agy(req)
+    assert "HOME" in json.loads((tmp_path / "record.json").read_text())["env"]

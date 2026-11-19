@@ -97,6 +97,9 @@ class RunRequest:
     # check for a cancel request (spec "Detached jobs").
     run_dir: Optional[Path] = None
     cancel_requested: Optional[Callable[[], bool]] = None
+    # agy's whole environment; None inherits the wrapper's. Only the commands
+    # profile sets it (commands spec "Launch").
+    env: Optional[dict[str, str]] = None
     # A commands-profile run, which needs a binary validated for the profile.
     commands: bool = False
 
@@ -291,7 +294,12 @@ def run_agy(req: RunRequest) -> RunResult:
     if req.pre_launch is not None:
         req.pre_launch(argv)
     outcome = _run_process(
-        argv, req.workdir, run_dir, req.timeout_s + WATCHDOG_GRACE_S, req.cancel_requested
+        argv,
+        req.workdir,
+        run_dir,
+        req.timeout_s + WATCHDOG_GRACE_S,
+        req.cancel_requested,
+        req.env,
     )
     stream = events.parse_stream(_read(run_dir / "events.jsonl"))
     text = answer_text(stream, schema=req.schema is not None)
@@ -352,12 +360,13 @@ def _cancel_asked(cancel_requested: Optional[Callable[[], bool]]) -> bool:
         return False
 
 
-def _run_process(
+def _run_process(  # noqa: PLR0913, PLR0917 - env is the brief's trailing knob
     argv: list[str],
     cwd: Path,
     run_dir: Path,
     watchdog_s: float,
     cancel_requested: Optional[Callable[[], bool]] = None,
+    env: Optional[dict[str, str]] = None,
 ) -> ProcessOutcome:
     """Start agy in its own session and wait, terminating it on timeout or signal.
 
@@ -404,6 +413,7 @@ def _run_process(
             stdout=out_fd,
             stderr=err_fd,
             start_new_session=True,
+            env=env,
         )
         deadline = time.monotonic() + watchdog_s
         while not pending and proc.returncode is None:
