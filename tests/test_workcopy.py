@@ -251,3 +251,64 @@ def test_remove_copy(repo: Path, run_dir: Path) -> None:
     assert not made.root.exists()
     # A missing copy is not an error.
     workcopy.remove_copy(run_dir)
+
+
+def test_a_link_replaced_before_it_is_read_is_an_error(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "ln").symlink_to("a.txt")
+    real = os.readlink
+    calls: list[str] = []
+
+    def vanish(path: Any, *args: Any, **kwargs: Any) -> str:
+        if str(path).endswith("/ln") and not calls:
+            calls.append(str(path))
+            raise FileNotFoundError(path)
+        return str(real(path, *args, **kwargs))
+
+    monkeypatch.setattr(os, "readlink", vanish)
+    with pytest.raises(workcopy.CopyError) as info:
+        workcopy.make_copy(repo, run_dir, [])
+    assert (info.value.status, info.value.reason) == (
+        "error",
+        "a file changed while the copy was made: ln; try again",
+    )
+
+
+def test_links_after_a_grown_file_cannot_pass_the_byte_cap(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workcopy, "BYTE_CAP", 64)
+    (repo / "zlink").symlink_to("./" * 15 + "a.txt")
+    # Tracked, so git lists it after the regular files it must not outgrow.
+    _git(repo, "add", "zlink")
+    _git(repo, "commit", "-q", "-m", "link")
+    real = guards.open_checked
+
+    def grow(path: str, *args: Any, **kwargs: Any) -> bytes:
+        if path.endswith("a.txt"):
+            Path(path).write_text("z" * 40)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(guards, "open_checked", grow)
+    with pytest.raises(workcopy.CopyError) as info:
+        workcopy.make_copy(repo, run_dir, [])
+    assert info.value.status == "usage-error"
+    assert info.value.reason.startswith("the working tree has more than ")
+
+
+def test_a_deleted_tracked_agy_hp_tmp_does_not_block_the_copy(repo: Path, run_dir: Path) -> None:
+    (repo / ".agy-hp-tmp").write_text("x\n")
+    _git(repo, "add", ".agy-hp-tmp")
+    _git(repo, "commit", "-q", "-m", "tmp")
+    (repo / ".agy-hp-tmp").unlink()
+    made = workcopy.make_copy(repo, run_dir, [])
+    assert made.tmpdir.is_dir()
+
+
+def test_an_agy_hp_tmp_entry_refuses_whatever_the_read_rules_say(repo: Path, run_dir: Path) -> None:
+    (repo / ".agy-hp-tmp").write_text("x\n")
+    with pytest.raises(workcopy.CopyError) as info:
+        workcopy.make_copy(repo, run_dir, _patterns(repo, "Read(./.agy-hp-tmp)"))
+    assert info.value.status == "usage-error"
+    assert not (run_dir / "workspace").exists()

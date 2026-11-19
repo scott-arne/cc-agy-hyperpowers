@@ -85,6 +85,14 @@ def _raced(rel: str) -> CopyError:
     return CopyError(_ERROR, f"a file changed while the copy was made: {rel}; try again")
 
 
+def _exists(real_root: str, rel: str) -> bool:
+    try:
+        os.lstat(os.path.join(real_root, rel))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _entry(real_root: str, rel: str, patterns: Sequence[str]) -> tuple[Optional[_Entry], bool]:
     """Return the entry to copy for ``rel`` and whether a Read rule covers it."""
     src = os.path.join(real_root, rel)
@@ -99,7 +107,11 @@ def _entry(real_root: str, rel: str, patterns: Sequence[str]) -> tuple[Optional[
         return None, False
     link: Optional[str] = None
     if stat.S_ISLNK(st.st_mode):
-        link = os.readlink(src)
+        try:
+            link = os.readlink(src)
+        except OSError as exc:
+            # Removed or replaced by another kind of entry after the lstat.
+            raise _raced(rel) from exc
         if os.path.isabs(link) or not _inside(os.path.realpath(src), real_root):
             return None, False
     elif not stat.S_ISREG(st.st_mode):
@@ -168,6 +180,12 @@ def _write(
                 raise _raced(entry.rel) from exc
             if text != entry.link:
                 raise _raced(entry.rel)
+            length = len(os.fsencode(text))
+            if length > budget:
+                # Link text counts against the cap like file content, so a
+                # file that grew after the listing cannot leave room for it.
+                size = f"more than {BYTE_CAP // _MIB}"
+                raise _too_large(size)
             try:
                 os.symlink(text, dest)
             except FileExistsError:
@@ -175,7 +193,7 @@ def _write(
                 # (a tracked directory now replaced by an in-project link).
                 continue
             links.append(dest)
-            budget -= len(os.fsencode(text))
+            budget -= length
             continue
         data = _read(src, entry.rel, patterns, real_root, budget)
         mode = 0o700 if entry.mode & 0o111 else 0o600
@@ -242,7 +260,10 @@ def make_copy(project_root: Path, run_dir: Path, patterns: Optional[Sequence[str
     real_root = os.path.realpath(project_root)
     # A nested repository is listed as "<dir>/"; it is a directory and skipped.
     listed = list(dict.fromkeys(p.rstrip("/") for p in gitdiff.list_worktree(project_root)))
-    if any(p == TMP_NAME or p.startswith(TMP_NAME + "/") for p in listed):
+    # Only an entry that exists conflicts with the copy's temporary directory;
+    # a tracked one deleted from the working tree is skipped like any other.
+    present = (p for p in listed if p == TMP_NAME or p.startswith(TMP_NAME + "/"))
+    if any(_exists(real_root, p) for p in present):
         msg = f"the project has an entry named {TMP_NAME}, which the commands profile needs"
         raise CopyError(_USAGE, msg)
     entries: list[_Entry] = []
