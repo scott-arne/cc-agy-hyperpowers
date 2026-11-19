@@ -205,6 +205,27 @@ def test_unrunnable_agy_is_refused_before_launch(
     assert not (fake_agy.parents[1] / "record.json").exists()
 
 
+@pytest.mark.parametrize("command", ["ask", "review"])
+@pytest.mark.usefixtures("fake_agy")
+def test_launch_self_check_runs_before_agy_does(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    # Claude's Bash rules govern `agy --version` too, so the launch gate must
+    # not run it for a denied binary.
+    claude_dir = project / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"permissions": {"deny": ["Bash(agy:*)"]}})
+    )
+    mark = tmp_path / "version-ran"
+    monkeypatch.setenv("FAKE_AGY_MARK", str(mark))
+    code, out = run_json(command, "--background", *(["--", "hi"] if command == "ask" else []))
+    assert (code, out["status"], out["runDir"]) == (6, "blocked-by-claude", None)
+    assert "jobId" not in out
+    assert not mark.exists()
+    assert not runner.runs_root().exists()
+
+
 @pytest.mark.usefixtures("fake_agy", "project")
 def test_missing_agy_is_refused_before_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -421,9 +442,10 @@ def test_launch_fails_when_a_pipe_cannot_be_made(
         return real()
 
     before = len(list(Path("/dev/fd").iterdir()))
-    # The version gate's `agy --version` would take the first pipes; with it
-    # stubbed, nothing between here and the launcher's own pipes calls os.pipe.
-    monkeypatch.setattr(runner, "check_version", lambda *_args, **_kwargs: "1.5.8")
+    # The version gate's git and agy subprocesses would take the first pipes;
+    # with it stubbed, nothing between here and the launcher's own pipes
+    # calls os.pipe.
+    monkeypatch.setattr(cli, "_version_refusal", lambda _args: None)
     monkeypatch.setattr(os, "pipe", pipe)
     code, out = _main_launch(capsys, "ask", "--background", "--", "hi")
     _assert_failed_launch(code, out, tmp_path)

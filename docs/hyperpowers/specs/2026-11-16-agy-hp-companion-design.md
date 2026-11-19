@@ -128,23 +128,30 @@ The launcher checks argument syntax, the `--format` rule above, the
 printed, the launcher writes one line to stderr, exits 2 and creates no
 run directory.
 
-It then runs the version gate: it resolves agy, reads its version (the
-10 s `agy --version` bound), and checks the floor and the validated
-versions. A refusal (`not-installed`, or `not-ready` for a version that
-cannot be read, is below the floor, or is not validated) prints the full
-v1 contract object with that status, `agyPath` and `agyVersion` when
-known, and `runDir` null, exits 3, and creates no run directory. A job for
-such an agy could only end in that refusal, and a caller would spend a
-`wait` to learn it. A fingerprint that fails with an OSError (agy replaces
-its binary while it updates) proves nothing about the run, so the launch
-goes ahead. The worker repeats the gate, because agy can update between
-launch and run.
+It then runs the version gate. It resolves agy and runs the launch
+self-check against the project's Claude rules before anything executes
+agy, because those rules govern `agy --version` too. Then it reads the
+version (the 10 s `agy --version` bound) and checks the floor and the
+validated versions. A refusal prints the full v1 contract object with
+`agyPath` and `agyVersion` when known and `runDir` null, and creates no
+run directory:
+
+- a blocked self-check or unreadable Claude settings is
+  `blocked-by-claude` and exits 6;
+- a missing binary is `not-installed`, and a version that cannot be read,
+  is below the floor, or is not validated is `not-ready`; both exit 3.
+
+A job for such an agy could only end in that refusal, and a caller would
+spend a `wait` to learn it. A fingerprint that fails with an OSError (agy
+replaces its binary while it updates), or a project top level that git
+cannot report in time, proves nothing about the run, so the launch goes
+ahead. The worker repeats the self-check and the gate, because agy and the
+rules can change between launch and run.
 
 Every other check belongs to the worker and arrives as the job's result:
 reading `--input`, `--prompt-file` and `--schema` files, building the
 prompt and applying the prompt cap, the review diff (including an empty
-diff), Claude rule loading and the launch self-check, and the repeated
-version gate.
+diff), and the repeated self-check and version gate.
 
 The launcher then:
 

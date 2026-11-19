@@ -737,6 +737,12 @@ def _version_refusal(args: argparse.Namespace) -> Optional[contract.Result]:
     try:
         agy = locate.resolve_agy()
         refusal.agy_path = agy.path
+        # Claude's Bash rules govern `agy --version` too, so the self-check
+        # comes before the version read, as in preflight.
+        blocked = _launch_check(_project())(agy, None)
+        if blocked is not None:
+            refusal.status, refusal.reason = "blocked-by-claude", blocked
+            return refusal
         runner.check_version(agy)
     except locate.LocateError as exc:
         refusal.status, refusal.reason = exc.status, exc.reason
@@ -744,9 +750,10 @@ def _version_refusal(args: argparse.Namespace) -> Optional[contract.Result]:
     except runner.RunRefused as exc:
         refusal.status, refusal.reason, refusal.agy_version = exc.status, exc.reason, exc.version
         return refusal
-    except OSError:
+    except (OSError, gitdiff.DiffError):
         # agy replaces its binary while it updates, so a failed stat proves
-        # nothing about the run; the worker's own gate reports what it finds.
+        # nothing about the run, and a project that cannot be read fails the
+        # worker the same way; the worker reports what it finds.
         return None
     return None
 
