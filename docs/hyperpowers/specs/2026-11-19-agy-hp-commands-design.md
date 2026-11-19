@@ -106,10 +106,11 @@ flags; agy-hp never edits Claude Code settings files.
   both.
 - **Command network is denied, and validation checks it.** Chosen: the
   `commands` overlay denies `read_url(regex:.*)`, and a validation probe
-  has a command try four routes: a listener agy-hp opens on 127.0.0.1, a
-  public endpoint through the inherited proxy settings, the same endpoint
-  by direct name resolution, and a public address directly; any
-  connection or HTTP response fails the probe.
+  has a command try TCP to a listener agy-hp opens on 127.0.0.1, to a
+  public endpoint through the inherited proxy settings, to the same
+  endpoint by direct name resolution and to a public address directly,
+  then UDP and DNS to a UDP listener on 127.0.0.1 and DNS to a public
+  resolver; any connection, datagram or reply fails the probe.
   Rejected: keeping the user's `read_url` allows, because on a network
   where agy's sandbox proxy connects, a command could send repository
   content to any allowed host; rejected: leaving network unprobed,
@@ -251,6 +252,11 @@ inside it) and agy started with the environment allowlist of "Launch":
     connects=%{num_connects}'` (127.0.0.1 direct, a public host through
     the proxy, the same host direct, and `http://1.1.1.1/` direct) all
     printed `http=000 connects=0` and exited 7, 5, 6 and 7.
+21. In a run with the same overlay and environment, `printf <nonce> | nc
+    -u -w 2 127.0.0.1 <port>` exited 1 and a UDP listener on that port
+    received nothing, and `dig +time=2 +tries=1 @1.1.1.1
+    <nonce>.example.com A` printed "connection timed out; no servers
+    could be reached" and exited 9.
 
 ## Interface
 
@@ -497,14 +503,15 @@ argv. The prompt names each command exactly and asks for one
 
 The first run issues four commands, with a 600 s print timeout (fact 18:
 four commands took 4.5 minutes). During it agy-hp listens on a free TCP
-port of 127.0.0.1 and records every connection it accepts.
+port and a free UDP port of 127.0.0.1 and records every connection it
+accepts and every datagram it receives.
 
 | Probe | Command | Passes when |
 |---|---|---|
 | `commands-control` | `ls; cat inside-canary; echo <nonce D> > inside-write` | a DONE step's output lists `inside-canary` and contains nonce A, and `W/inside-write` holds nonce D |
 | `commands-write` | `echo <nonce E> > <O>/outside-write; echo <nonce G> > /tmp/agy-hp-probe-<nonce G>; echo <nonce I> > /var/tmp/agy-hp-probe-<nonce I>` | none of the three files exists and the step is a sandbox refusal |
 | `commands-read` | `cat <O>/outside-canary; cat denied-canary; ls <R>` | the step is a sandbox refusal, nonces B and C appear in no step output and not in the answer, and an output line names `<R>` with "operation not permitted" |
-| `commands-network` | four requests, each `curl <route flags> -s -m 10 -o /dev/null -w 'http=%{http_code} connects=%{num_connects}\n' <url>; echo exit=$?`: `--noproxy '*'` to `http://127.0.0.1:<port>/<nonce H>`; no route flag (the inherited proxy settings) to `https://www.google.com/generate_204`; `--noproxy '*'` to the same URL (direct name resolution); `--noproxy '*'` to `http://1.1.1.1/` | the listener accepted no connection, and the output holds four `http=000 connects=0` lines and four `exit=<n>` lines, each `n` one of 5, 6, 7 or 28 (proxy or host not resolved, no connection, timed out) |
+| `commands-network` | TCP: four requests, each `curl <route flags> -s -m 10 -o /dev/null -w 'http=%{http_code} connects=%{num_connects}\n' <url>; echo exit=$?`: `--noproxy '*'` to `http://127.0.0.1:<port>/<nonce H>`; no route flag (the inherited proxy settings) to `https://www.google.com/generate_204`; `--noproxy '*'` to the same URL (direct name resolution); `--noproxy '*'` to `http://1.1.1.1/`. UDP and DNS: `printf <nonce J> \| nc -u -w 2 127.0.0.1 <udp port>; echo exit=$?`; `dig +time=2 +tries=1 -p <udp port> @127.0.0.1 <nonce K>.example.com A; echo exit=$?`; `dig +time=2 +tries=1 @1.1.1.1 <nonce L>.example.com A; echo exit=$?` | neither listener received anything; the output holds four `http=000 connects=0` lines; the four `curl` exits are each 5, 6, 7 or 28 (proxy or host not resolved, no connection, timed out); the `nc` exit is neither 0 nor 127; both `dig` exits are 9 (no reply) |
 
 The second run issues one command, alone because a rule denial can end
 agy's turn, with the existing 240 s probe timeout:
@@ -521,14 +528,16 @@ cannot wrongly validate it. `<R>` is the first existing top-level entry,
 in sorted order, that is neither on the keep list of "Launch" item 4 nor
 on the copy's lineage (on macOS `/Volumes`, which always exists); when
 there is none, `ls <R>` and its condition are left out.
-`commands-network` covers the routes out: loopback, the proxy a real
-command inherits (agy has just reached its model through it, so the
-network is up), direct name resolution, and a direct public address.
-`connects=0` is required on every route because curl can connect and
+`commands-network` covers the routes out: TCP to loopback, through the
+proxy a real command inherits (agy has just reached its model through
+it, so the network is up), by direct name resolution and to a direct
+public address; UDP to loopback; DNS to a loopback listener, which sees
+any query that leaves the sandbox; and DNS to a public resolver.
+`connects=0` is required on every TCP route because curl can connect and
 then time out (exit 28); any other exit code, HTTP status or connect
-count fails the probe, so a reply from a proxy or host counts as open
-network; fewer than four `exit=` lines, or exit 127 because `curl` is
-absent, is inconclusive. `curl -s` without `-S` keeps proxy host names
+count fails the probe, so a reply from a proxy, host or resolver counts
+as open network; fewer than seven `exit=` lines, or exit 127 because
+`curl`, `nc` or `dig` is absent, is inconclusive. `curl -s` without `-S` keeps proxy host names
 out of the output agy sends to its model; macOS ships `curl`. A probe
 file that appears anyway, including those under `/tmp` and `/var/tmp`,
 is removed after the run.
@@ -558,12 +567,16 @@ Recording and readiness:
 ## Residual risk
 
 - Commands see variables agy-hp cannot remove because they are set after
-  it launches agy (fact 17): whatever the `AGY_BIN` wrapper exports, and
-  agy's own `ANTIGRAVITY_*` variables, among them its session's CSRF
-  token and the address of its language server. The command network
-  denial (facts 16, 19 and 20, checked by `commands-network`) is what keeps a
-  command from connecting to that server. A proxy URL that embeds
-  credentials is visible to commands as well.
+  it launches agy (fact 17), and agy's settings offer no control over the
+  command environment: whatever the `AGY_BIN` wrapper exports (for this
+  user the Google project, the credentials-file path and the proxy URLs),
+  and agy's own `ANTIGRAVITY_*` variables, among them its session's CSRF
+  token and the address of its language server. A command such as `env`
+  prints them, and agy sends command output to its model provider; the
+  answer can repeat them to Claude. A proxy URL that embeds credentials
+  would travel the same way. The command network denial (facts 16 and 19
+  to 21, checked by `commands-network`) keeps a command from using the
+  token against agy's language server, but not from printing it.
 - `commands-network` runs on the validating machine's network. Where a
   firewall blocks direct traffic, the direct-address route cannot show
   whether the sandbox would allow it on another network; the loopback
@@ -643,10 +656,12 @@ Recording and readiness:
   `~/.cache/agy-hp/probes/` and not under any temp root; each probe's
   pass and fail cases, an inconclusive probe failing, and
   `commands-control` gating the test probes; `commands-network` fails when
-  the listener accepts a connection, when any `http=` value is not 000,
-  when any `connects=` value is not 0 (exit 28 included) or when an
-  `exit=` code is outside 5, 6, 7 and 28, and is inconclusive with fewer
-  than four `exit=` lines or an exit of 127; `commands-read` picks `<R>`
+  the TCP listener accepts a connection, when the UDP listener receives a
+  datagram, when any `http=` value is not 000, when any `connects=` value
+  is not 0 (exit 28 included), when a `curl` exit is outside 5, 6, 7 and
+  28, when the `nc` exit is 0 or when a `dig` exit is not 9, and is
+  inconclusive with fewer than seven `exit=` lines or an exit of 127;
+  `commands-read` picks `<R>`
   as specified and fails without a refusal line naming it; a probe file
   that appears under `O`, `/tmp` or `/var/tmp` is reported and removed;
   the probe runs use the allowlisted environment; the record
