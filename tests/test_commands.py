@@ -42,6 +42,11 @@ def test_setup_prints_both_entries() -> None:
     assert "plugin update" in body
 
 
+def test_setup_validates_the_binary_preflight_found() -> None:
+    # A terminal without Claude's AGY_BIN validates a different agy.
+    assert 'AGY_BIN="<agyPath>" "<shimPath>" validate' in _body("setup")
+
+
 @pytest.mark.parametrize("name", [*RUN_COMMANDS, "result"])
 def test_relay_keeps_the_footer(name: str) -> None:
     # The relay once dropped the footer when the command file did not name it.

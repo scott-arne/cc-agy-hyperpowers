@@ -773,7 +773,11 @@ prompt does apply. Matching is conservative:
 - `agy-hp validate` runs the rule validation probes against the resolved
   binary and, only if all pass, records its fingerprint as validated. It
   prints one JSON line `{"status": "ok"|"failed"|"not-installed",
-  "agyVersion", "probes": [{"name", "passed", "note"}]}`.
+  "agyPath", "agyVersion", "source", "probes": [{"name", "passed",
+  "note"}]}`. `agyPath` and `source` are those of preflight (null only for
+  `not-installed`): a record belongs to the binary validate resolved, so a
+  shell without Claude's `AGY_BIN` validates a different binary than the
+  one Claude's runs use.
 
 ### Prompt delivery
 
@@ -947,8 +951,11 @@ unless an allow rule matches; that is how the first `/agy-hp:setup` runs.
 
   It notes that the entries hold the shim's absolute path, so they must be
   re-added whenever that path changes, for example after a plugin update
-  when the plugin is installed from a versioned marketplace cache. It does
-  not edit any settings.
+  when the plugin is installed from a versioned marketplace cache. When
+  preflight is `not-ready` because the version is not validated, it tells
+  the user to run `validate` once outside Claude's sandbox, with
+  `AGY_BIN` set as in Claude's sessions when preflight's `source` is
+  `AGY_BIN`. It does not edit any settings.
 - `/agy-hp:ask [--sealed] [--model M] <prompt>`: `read-only` by default;
   `--sealed` passes through unchanged as the CLI alias.
 - `/agy-hp:review [--base REF] [focus]`: `sealed` by default.

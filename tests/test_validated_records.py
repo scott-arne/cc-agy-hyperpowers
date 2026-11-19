@@ -146,7 +146,9 @@ def test_validate_binary_records_only_when_all_pass(
     out = probes.validate_binary()
     assert out == {
         "status": "ok",
+        "agyPath": str(fake_agy),
         "agyVersion": "1.6.0",
+        "source": "AGY_BIN",
         "probes": [
             {"name": "command", "passed": True, "note": "passed"},
             {"name": "write_file", "passed": True, "note": "passed"},
@@ -260,17 +262,29 @@ def test_validate_binary_rejects_binary_changed_during_probes(
 
 def test_validate_binary_not_installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGY_BIN", str(tmp_path / "nope"))
-    assert probes.validate_binary()["status"] == "not-installed"
+    out = probes.validate_binary()
+    assert (out["status"], out["agyPath"], out["source"]) == ("not-installed", None, None)
 
 
-@pytest.mark.usefixtures("fake_agy")
-def test_validate_binary_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_validate_binary_floor(fake_agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.6")
     out = probes.validate_binary()
     assert out["status"] == "failed"
+    # An early failure still names the binary, so a wrong AGY_BIN is visible.
+    assert (out["agyPath"], out["source"]) == (str(fake_agy), "AGY_BIN")
     assert out["probes"] == [
         {"name": "version", "passed": False, "note": "agy 1.5.6 is older than 1.5.7"}
     ]
+
+
+def test_validate_binary_names_a_binary_found_on_path(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGY_BIN")
+    monkeypatch.setenv("PATH", str(fake_agy.parent))
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.6")
+    out = probes.validate_binary()
+    assert (out["agyPath"], out["source"]) == (str(fake_agy), "PATH")
 
 
 def test_bad_store_is_named_even_for_builtin_version() -> None:

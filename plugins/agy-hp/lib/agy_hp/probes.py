@@ -622,7 +622,7 @@ def _failed(version: str, name: str, note: str) -> dict[str, object]:
     }
 
 
-def validate_binary(  # noqa: C901, PLR0911, PLR0912 - sequential gates, each with its own early return
+def validate_binary(
     env: Optional[Mapping[str, str]] = None,
     before_launch: Optional[
         Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]
@@ -630,20 +630,41 @@ def validate_binary(  # noqa: C901, PLR0911, PLR0912 - sequential gates, each wi
 ) -> dict[str, object]:
     """Run the blocking probes and the inventory check; record the binary only if all pass.
 
+    The output names the binary and where it came from, as preflight does:
+    a validate run from a shell without the ``AGY_BIN`` that Claude's
+    sessions use records a different binary than the one they run.
+
     :param env: Environment to read; defaults to ``os.environ``.
     :param before_launch: Launch self-check, called with ``None`` up front and
         with each probe's argv before it launches; a returned reason fails
         validation.
-    :returns: ``{"status": "ok"|"failed"|"not-installed", "agyVersion", "probes"}``.
+    :returns: ``{"status": "ok"|"failed"|"not-installed", "agyPath",
+        "agyVersion", "source", "probes"}``.
     """
     try:
         agy = locate.resolve_agy(env)
     except locate.LocateError as exc:
         return {
             "status": "not-installed",
+            "agyPath": None,
             "agyVersion": None,
+            "source": None,
             "probes": [{"name": "resolve", "passed": False, "note": exc.reason}],
         }
+    out = _validate_resolved(agy, before_launch)
+    return {
+        "status": out["status"],
+        "agyPath": agy.path,
+        "agyVersion": out["agyVersion"],
+        "source": agy.source,
+        "probes": out["probes"],
+    }
+
+
+def _validate_resolved(  # noqa: C901, PLR0911 - sequential gates, each with its own early return
+    agy: locate.Resolved,
+    before_launch: Optional[Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]],
+) -> dict[str, object]:
     stop = before_launch(agy, None) if before_launch is not None else None
     if stop is not None:
         return {
