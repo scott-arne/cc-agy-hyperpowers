@@ -894,17 +894,19 @@ def test_symlinked_shared_index_is_refused(tmp_path: Path) -> None:
     assert "symlink or cannot be opened" in err.reason
 
 
-def test_index_and_shared_index_share_one_cap(
+def test_index_and_shared_index_share_half_the_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     r = _split_repo(tmp_path)
     shared = _shared_index(r)
+    # Git writes the merged index beside both copies, so the two inputs get
+    # half the cap.
     both = (r / ".git" / "index").stat().st_size + shared.stat().st_size
-    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", both - 1)
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", 2 * both - 1)
     err = _split_review_error(r, shared)
     assert err.status == "error"
     assert "larger than" in err.reason
-    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", both)
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", 2 * both)
     assert "+staged" in gitdiff.build_review_diff(r, None, []).text
 
 
@@ -937,3 +939,14 @@ def test_index_git_cannot_merge_is_an_error(repo: Path) -> None:
         gitdiff.build_review_diff(repo, None, [])
     assert info.value.status == "error"
     assert "update-index failed" in info.value.reason
+
+
+def test_split_index_over_half_the_cap_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r = _split_repo(tmp_path)
+    size = (r / ".git" / "index").stat().st_size
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", 2 * size - 2)
+    err = _split_review_error(r, _shared_index(r))
+    assert err.status == "error"
+    assert "half the cap" in err.reason

@@ -350,8 +350,9 @@ def _unsplit(top: Path, copy: Path) -> None:
     unsplit copy merges without it, and a split one fails naming the file
     beside the copy. That one shared index is then copied with the index's
     checks and the merge repeated, so git, under its timeout, does all the
-    index parsing. The index and the shared index together stay within
-    ``INDEX_CAP_BYTES``.
+    index parsing. Git writes the merged index beside both copies, so the
+    index and the shared index together stay within half of
+    ``INDEX_CAP_BYTES``, keeping the private directory within the cap.
 
     The merged copy keeps the index's mtime; entries the rewrite found
     racily clean are written with a zero size, so git compares them by
@@ -359,8 +360,8 @@ def _unsplit(top: Path, copy: Path) -> None:
 
     :param top: Repository top level.
     :param copy: The private index copy, which exists.
-    :raises DiffError: When the shared index is missing, a symlink, not a
-        regular file or over the cap, or the merge fails.
+    :raises DiffError: When the shared index is missing, a symlink or not a
+        regular file, the two exceed half the cap, or the merge fails.
     """
     size = copy.stat().st_size
     if size == 0:
@@ -393,7 +394,14 @@ def _unsplit(top: Path, copy: Path) -> None:
         # Relative form for the same reason as the index path above.
         raw = _git(top, "rev-parse", "--git-path", name)
         shared = top / Path(raw.decode("utf-8", "surrogateescape").strip())
-        _copy_index(shared, tmp / name, what="shared index", cap=INDEX_CAP_BYTES - size)
+        budget = INDEX_CAP_BYTES // 2 - size
+        if budget < 0:
+            msg = (
+                f"git index is a split index larger than {INDEX_CAP_BYTES // 2} bytes, "
+                "half the cap, which leaves no room to merge it"
+            )
+            raise DiffError(_ERROR, msg)
+        _copy_index(shared, tmp / name, what="shared index", cap=budget)
         if not (tmp / name).exists():
             msg = f"shared index {shared} named by the split index is missing"
             raise DiffError(_ERROR, msg)
@@ -403,7 +411,7 @@ def _unsplit(top: Path, copy: Path) -> None:
 
 
 def _copy_index(
-    source: Path, dest: Path, *, what: str = "git index", cap: int = INDEX_CAP_BYTES
+    source: Path, dest: Path, *, what: str = "git index", cap: Optional[int] = None
 ) -> None:
     """Copy the index to ``dest`` chunk by chunk through one descriptor.
 
@@ -415,10 +423,12 @@ def _copy_index(
     :param source: The repository's index.
     :param dest: The private copy to create (mode 0600, must not exist).
     :param what: How error messages name ``source``.
-    :param cap: Largest size accepted, in bytes.
+    :param cap: Largest size accepted, in bytes; ``INDEX_CAP_BYTES`` when
+        ``None``, read at call time.
     :raises DiffError: When the index is a symlink, cannot be opened, is not
-        a regular file, or is larger than ``cap``.
+        a regular file, or is larger than the cap.
     """
+    limit = INDEX_CAP_BYTES if cap is None else cap
     # O_NONBLOCK keeps a FIFO from blocking the open; O_NOFOLLOW refuses a
     # symlink (for example to /dev/zero).
     try:
@@ -433,8 +443,8 @@ def _copy_index(
         if not stat.S_ISREG(st.st_mode):
             msg = f"{what} {source} is not a regular file"
             raise DiffError(_ERROR, msg)
-        if st.st_size > cap:
-            msg = f"{what} {source} is larger than {cap} bytes"
+        if st.st_size > limit:
+            msg = f"{what} {source} is larger than {limit} bytes"
             raise DiffError(_ERROR, msg)
         out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(out, "wb") as fh:
