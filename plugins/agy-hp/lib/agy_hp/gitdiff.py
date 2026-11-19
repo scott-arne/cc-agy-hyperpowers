@@ -9,11 +9,13 @@ driver.
 
 from __future__ import annotations
 
+import mmap
 import os
 import re
 import selectors
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -28,7 +30,16 @@ from agy_hp.runner import PROMPT_CAP_BYTES
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-GIT: tuple[str, ...] = ("git", "--no-pager", "-c", "core.fsmonitor=false")
+# core.splitIndex=false: porcelain diff refreshes and rewrites the private
+# index copy it reads, and a split write would add a shared index under .git.
+GIT: tuple[str, ...] = (
+    "git",
+    "--no-pager",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.splitIndex=false",
+)
 # --no-renames lists both sides of a rename or copy as separate paths, so a
 # restricted source path is excluded on its own instead of hiding behind the
 # destination name.
@@ -55,6 +66,12 @@ _STDERR_CAP_BYTES = 64 * 1024
 # sparse regular file at ``.git/index`` from being expanded onto disk.
 INDEX_CAP_BYTES = 1024**3
 _COPY_CHUNK_BYTES = 1024 * 1024
+# Object id length by `rev-parse --show-object-format`, for parsing the index.
+_HASH_BYTES = {"sha1": 20, "sha256": 32}
+_INDEX_VERSIONS = (2, 3, 4)
+_INDEX_V4 = 4
+# Set on an entry followed by 16 more bits of flags (index version 3 and up).
+_EXTENDED_FLAG = 0x4000
 # Named so the status strings are not bare literals in raise statements.
 _USAGE = "usage-error"
 _ERROR = "error"
@@ -300,12 +317,15 @@ def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
 
     The index is repository-controlled, so it is opened without following a
     symlink or blocking, and only a regular file up to ``INDEX_CAP_BYTES`` is
-    copied (at most the size seen on the opened descriptor).
+    copied (at most the size seen on the opened descriptor). A split index is
+    made self-contained (see :func:`_unsplit`), so no later call reads a
+    file under ``.git`` for the index.
 
     :param top: Repository top level.
     :returns: Context manager yielding ``{"GIT_INDEX_FILE": <copy>}``.
-    :raises DiffError: When git cannot locate the index, or the index is a
-        symlink, not a regular file, or larger than ``INDEX_CAP_BYTES``.
+    :raises DiffError: When git cannot locate the index, the index or its
+        shared index is a symlink, not a regular file, or larger than
+        ``INDEX_CAP_BYTES``, or the shared index is missing.
     """
     # Without --path-format, git prints the path as ".git/index" (symlink
     # not resolved), so O_NOFOLLOW below sees a symlinked index; the absolute
@@ -317,12 +337,135 @@ def _index_snapshot(top: Path) -> Iterator[dict[str, str]]:
     try:
         copy = Path(tmp) / "index"
         _copy_index(source, copy)
+        if copy.exists():
+            _unsplit(top, copy)
         yield {"GIT_INDEX_FILE": str(copy)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _copy_index(source: Path, dest: Path) -> None:
+def _unsplit(top: Path, copy: Path) -> None:
+    """Merge a split index copy with its shared index, in place.
+
+    A split index names ``sharedindex.<hash>`` under ``.git``, and git reads
+    that file directly on every call: without the checks applied to the
+    index, without verifying its checksum (so an in-place rewrite between
+    the scans and the content diff could add a path the scans never saw),
+    and touching its mtime. The shared index is copied with the index's
+    checks instead, and ``update-index --no-split-index`` merges the two
+    with ``GIT_DIR`` set to an empty scratch repository: git looks for the
+    shared index in ``GIT_DIR`` first, and beside the index only when it is
+    absent there. The merged copy keeps the index's mtime; entries the
+    rewrite found racily clean are written with a zero size, so git
+    compares them by content.
+
+    :param top: Repository top level.
+    :param copy: The private index copy, which exists.
+    :raises DiffError: When the shared index is missing, a symlink, not a
+        regular file or larger than ``INDEX_CAP_BYTES``, or the merge fails.
+    """
+    fmt = _git(top, "rev-parse", "--show-object-format").decode().strip()
+    if fmt not in _HASH_BYTES:
+        msg = f"unsupported object format {fmt!r}"
+        raise DiffError(_ERROR, msg)
+    base = _shared_index_base(copy, _HASH_BYTES[fmt])
+    if base is None:
+        return
+    name = f"sharedindex.{base}"
+    # Relative form for the same reason as the index path above.
+    raw = _git(top, "rev-parse", "--git-path", name)
+    shared = top / Path(raw.decode("utf-8", "surrogateescape").strip())
+    tmp = copy.parent
+    _copy_index(shared, tmp / name, what="shared index")
+    if not (tmp / name).exists():
+        msg = f"shared index {shared} named by the split index is missing"
+        raise DiffError(_ERROR, msg)
+    mtime = copy.stat().st_mtime_ns
+    scratch = {"GIT_DIR": str(tmp / "scratch"), "GIT_INDEX_FILE": str(copy)}
+    # An empty template copies no hooks; "keep" stops a configured untracked
+    # cache from being built here, where there is no work tree.
+    _git(tmp, "init", "-q", "--bare", "--template=", f"--object-format={fmt}", extra_env=scratch)
+    _git(
+        tmp,
+        "update-index",
+        "--no-split-index",
+        overrides=[("core.untrackedCache", "keep")],
+        extra_env=scratch,
+    )
+    if _shared_index_base(copy, _HASH_BYTES[fmt]) is not None:
+        msg = "git did not merge the split index copy"
+        raise DiffError(_ERROR, msg)
+    os.utime(copy, ns=(mtime, mtime))
+
+
+def _shared_index_base(index: Path, hash_len: int) -> Optional[str]:
+    """Return the hash of the shared index a split index names, or ``None``.
+
+    The index is mapped rather than read, so an index near
+    ``INDEX_CAP_BYTES`` is not held in memory whole. A null hash means not
+    split, as git reads it.
+
+    :param index: An index file of at most ``INDEX_CAP_BYTES``.
+    :param hash_len: Object id length in bytes.
+    :raises DiffError: When the index is malformed.
+    """
+    if index.stat().st_size == 0:
+        return None
+    with index.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        # Without the signature anywhere, there is no link extension to find.
+        if data.find(b"link") < 0:
+            return None
+        try:
+            oid = _link_oid(data, hash_len)
+        except (struct.error, IndexError, ValueError) as exc:
+            msg = f"git index copy {index} is malformed"
+            raise DiffError(_ERROR, msg) from exc
+    return oid.hex() if oid is not None and oid.strip(b"\0") else None
+
+
+def _link_oid(data: mmap.mmap, hash_len: int) -> Optional[bytes]:
+    """Walk the index entries (versions 2 to 4) and return the link extension's id.
+
+    :raises ValueError: When the layout is not a valid index.
+    """
+    sig, version, count = struct.unpack_from(">4sII", data, 0)
+    if sig != b"DIRC" or version not in _INDEX_VERSIONS:
+        raise ValueError(version)
+    pos = 12
+    for _ in range(count):
+        # 40 bytes of stat data, the object id, then 16 bits of flags.
+        flags_at = pos + 40 + hash_len
+        (flags,) = struct.unpack_from(">H", data, flags_at)
+        name_at = flags_at + 2 + (2 if flags & _EXTENDED_FLAG else 0)
+        if version == _INDEX_V4:
+            # A varint (bytes of the previous path to drop), then the rest of
+            # the path, NUL-terminated, with no padding.
+            while data[name_at] & 0x80:
+                name_at += 1
+            pos = _nul(data, name_at + 1) + 1
+        else:
+            # The NUL-terminated path is padded to a multiple of 8 bytes.
+            pos += (_nul(data, name_at) - pos + 8) & ~7
+    # Extensions sit between the entries and the trailing checksum.
+    end = len(data) - hash_len
+    while pos + 8 <= end:
+        ext, size = struct.unpack_from(">4sI", data, pos)
+        if ext == b"link":
+            if pos + 8 + hash_len > end:
+                raise ValueError(size)
+            return data[pos + 8 : pos + 8 + hash_len]
+        pos += 8 + size
+    return None
+
+
+def _nul(data: mmap.mmap, start: int) -> int:
+    at = data.find(b"\0", start)
+    if at < 0:
+        raise ValueError(start)
+    return at
+
+
+def _copy_index(source: Path, dest: Path, *, what: str = "git index") -> None:
     """Copy the index to ``dest`` chunk by chunk through one descriptor.
 
     Nothing is created when the index does not exist. At most one chunk is
@@ -342,15 +485,15 @@ def _copy_index(source: Path, dest: Path) -> None:
     except FileNotFoundError:
         return
     except OSError as exc:
-        msg = f"git index {source} is a symlink or cannot be opened"
+        msg = f"{what} {source} is a symlink or cannot be opened"
         raise DiffError(_ERROR, msg) from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            msg = f"git index {source} is not a regular file"
+            msg = f"{what} {source} is not a regular file"
             raise DiffError(_ERROR, msg)
         if st.st_size > INDEX_CAP_BYTES:
-            msg = f"git index {source} is larger than {INDEX_CAP_BYTES} bytes"
+            msg = f"{what} {source} is larger than {INDEX_CAP_BYTES} bytes"
             raise DiffError(_ERROR, msg)
         out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(out, "wb") as fh:

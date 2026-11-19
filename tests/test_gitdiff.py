@@ -749,3 +749,181 @@ def test_head_naming_a_missing_commit_is_an_error(repo: Path) -> None:
         gitdiff.build_review_diff(repo, None, [])
     assert info.value.status == "error"
     assert "HEAD" in info.value.reason
+
+
+def _split_repo(tmp_path: Path, *, version: int = 2, object_format: str = "sha1") -> Path:
+    """Return a repository whose index links to a shared index under .git."""
+    r = tmp_path / "split"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main", f"--object-format={object_format}")
+    _git(r, "config", "user.email", "t@example.invalid")
+    _git(r, "config", "user.name", "t")
+    _git(r, "config", "core.splitIndex", "true")
+    _git(r, "config", "index.version", str(version))
+    for n in range(20):
+        (r / f"f{n:02}.txt").write_text(f"{n}\n")
+    (r / "a.txt").write_text("one\n")
+    _git(r, "add", ".")
+    _git(r, "commit", "-q", "-m", "init")
+    (r / "a.txt").write_text("staged\n")
+    _git(r, "add", "a.txt")
+    if version == 3:
+        # Git writes version 3 only for an entry with extended flags.
+        (r / "ita.txt").write_text("intent\n")
+        _git(r, "add", "-N", "ita.txt")
+    (r / "f00.txt").write_text("unstaged\n")
+    assert _shared_index(r).is_file()
+    return r
+
+
+def _shared_index(repo: Path, env: dict[str, str] | None = None) -> Path:
+    out = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--shared-index-path"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, **(env or {})},
+    ).stdout.strip()
+    # An unsplit index can still name the null hash, which git ignores.
+    if not out or out.rstrip("0").endswith("sharedindex."):
+        return Path()
+    return repo / out
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize(
+    ("version", "object_format"), [(2, "sha1"), (3, "sha1"), (4, "sha1"), (2, "sha256")]
+)
+def test_split_index_review_matches_the_unsplit_review(
+    tmp_path: Path, staged: bool, version: int, object_format: str
+) -> None:
+    r = _split_repo(tmp_path, version=version, object_format=object_format)
+    # Git would fall back to the shared index under .git if the link were
+    # missed, so the copy itself must no longer name one.
+    with gitdiff._index_snapshot(r.resolve()) as env:
+        assert _shared_index(r, env) == Path()
+    split = gitdiff.build_review_diff(r, None, [], staged=staged)
+    _git(r, "-c", "core.splitIndex=false", "update-index", "--no-split-index")
+    assert _shared_index(r) == Path()
+    assert split == gitdiff.build_review_diff(r, None, [], staged=staged)
+    assert "+staged" in split.text
+
+
+def test_index_snapshot_of_a_split_index_is_self_contained(tmp_path: Path) -> None:
+    r = _split_repo(tmp_path)
+    source = r / ".git" / "index"
+    with gitdiff._index_snapshot(r.resolve()) as env:
+        copy = Path(env["GIT_INDEX_FILE"])
+        assert _shared_index(r, env) == Path()
+        assert copy.stat().st_mtime_ns == source.stat().st_mtime_ns
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_split_index_review_writes_nothing_under_git_dir(tmp_path: Path, staged: bool) -> None:
+    r = _split_repo(tmp_path)
+    git_dir = r / ".git"
+    # A zero threshold makes every index write create a new shared index, and
+    # an old mtime shows whether git freshened the existing one.
+    _git(r, "config", "splitIndex.maxPercentChange", "0")
+    shared = _shared_index(r)
+    t = 1_700_000_000 * 10**9
+    os.utime(shared, ns=(t, t))
+    # A stat-only change makes git refresh, and so rewrite, the index it reads.
+    time.sleep(1)
+    (r / "f01.txt").touch()
+    before = sorted(p.name for p in git_dir.iterdir())
+    gitdiff.build_review_diff(r, None, [], staged=staged)
+    assert sorted(p.name for p in git_dir.iterdir()) == before
+    assert shared.stat().st_mtime_ns == t
+
+
+def test_shared_index_removed_after_the_snapshot_is_not_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    r = _split_repo(tmp_path)
+    shared = _shared_index(r)
+    _after_call(monkeypatch, "--no-split-index", shared.unlink)
+    diff = gitdiff.build_review_diff(r, None, [])
+    assert not shared.exists()
+    assert "+staged" in diff.text
+
+
+def _split_review_error(repo: Path, shared: Path) -> gitdiff.DiffError:
+    """Run a review in a thread so a shared index that blocks fails the test."""
+    outcome: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            gitdiff.build_review_diff(repo, None, [])
+        except BaseException as exc:  # noqa: BLE001 - handed to the asserting thread
+            outcome.append(exc)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(10)
+    if thread.is_alive():
+        with suppress(OSError):
+            os.close(os.open(shared, os.O_RDWR | os.O_NONBLOCK))
+        thread.join(5)
+        pytest.fail("review hung on the shared index")
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], gitdiff.DiffError)
+    return outcome[0]
+
+
+def test_fifo_shared_index_is_refused_without_blocking(tmp_path: Path) -> None:
+    r = _split_repo(tmp_path)
+    shared = _shared_index(r)
+    shared.unlink()
+    os.mkfifo(shared)
+    err = _split_review_error(r, shared)
+    assert err.status == "error"
+    assert "shared index" in err.reason
+
+
+def test_symlinked_shared_index_is_refused(tmp_path: Path) -> None:
+    r = _split_repo(tmp_path)
+    shared = _shared_index(r)
+    real = r / "realshared"
+    shared.rename(real)
+    shared.symlink_to(real)
+    err = _split_review_error(r, shared)
+    assert err.status == "error"
+    assert "symlink or cannot be opened" in err.reason
+
+
+def test_oversized_shared_index_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = _split_repo(tmp_path)
+    shared = _shared_index(r)
+    index_size = (r / ".git" / "index").stat().st_size
+    assert shared.stat().st_size > index_size
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", index_size)
+    err = _split_review_error(r, shared)
+    assert err.status == "error"
+    assert "larger than" in err.reason
+
+
+def test_missing_shared_index_is_an_error(tmp_path: Path) -> None:
+    r = _split_repo(tmp_path)
+    shared = _shared_index(r)
+    shared.unlink()
+    err = _split_review_error(r, shared)
+    assert err.status == "error"
+    assert "shared index" in err.reason
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"DIRC\0\0\0\x09\0\0\0\0link" + b"\0" * 20,
+        b"DIRC\0\0\0\x02\0\0\0\x05link" + b"\0" * 20,
+    ],
+    ids=["unknown-version", "truncated-entries"],
+)
+def test_malformed_index_with_a_link_signature_is_an_error(tmp_path: Path, data: bytes) -> None:
+    index = tmp_path / "index"
+    index.write_bytes(data)
+    with pytest.raises(gitdiff.DiffError) as info:
+        gitdiff._shared_index_base(index, 20)
+    assert info.value.status == "error"
+    assert "malformed" in info.value.reason

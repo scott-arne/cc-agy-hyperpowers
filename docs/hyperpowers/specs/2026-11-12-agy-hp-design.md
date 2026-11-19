@@ -730,11 +730,16 @@ prompt does apply. Matching is conservative:
   inside it that the check never saw. An empty diff is a usage error.
   Every git call that reads the index (the name scans, the tracked and
   untracked listings and the content diff) reads one private copy of it,
-  taken once per review without writing under `.git` (in a split-index
-  repository git itself may still touch or add a shared index file under
-  `.git` while reading the copy), so a file staged during the review
-  cannot join the diff after the scans that would exclude it; a
-  symlinked, non-regular or oversized index is `error`. `HEAD` is
+  taken once per review without writing under `.git`, so a file staged
+  during the review cannot join the diff after the scans that would
+  exclude it; a symlinked, non-regular or oversized index is `error`. A
+  split index is copied with its shared index, under the same checks (a
+  missing shared index is `error` too), and the copy is merged into one
+  self-contained file with `update-index --no-split-index` run against an
+  empty scratch repository, so no later call reads, touches or adds a
+  shared index under `.git`; every call also sets
+  `core.splitIndex=false`, so the refresh a diff writes into the copy
+  stays unsplit. `HEAD` is
   likewise resolved to a commit once per review, so a commit made during
   the review cannot bring in a file the scans never saw (it would
   otherwise show as a deletion carrying its content); before the first
@@ -743,15 +748,14 @@ prompt does apply. Matching is conservative:
   keeps a replace ref from swapping the object behind the pinned id.
   The diff never passes through Claude. Because the
   wrapper is unsandboxed, every git call runs as `git --no-pager -c
-  core.fsmonitor=false ...` with `GIT_NO_LAZY_FETCH=1` and
+  core.fsmonitor=false -c core.splitIndex=false ...` with `GIT_NO_LAZY_FETCH=1` and
   `GIT_ALLOW_PROTOCOL=""` set (a partial clone's missing blob cannot start
   a fetch or a transport helper), a 60 s timeout, and a cap on its captured
   output: a diff over the 100 KiB prompt cap is `usage-error`, and any other
   output (path and config listings) over 64 MiB is `error`. Diffs add
   `--no-ext-diff --no-textconv --no-renames --ignore-submodules=all`.
   Before each diff that reads the working tree, the wrapper lists the
-  configured filter drivers with `git --no-pager -c core.fsmonitor=false
-  config --null --get-regexp
+  configured filter drivers with `git ... config --null --get-regexp
   '^filter\..+\.(clean|smudge|process|required)$'` (driver names may
   contain dots) and, for every driver name found, sets
   `filter.<name>.clean`, `filter.<name>.smudge` and `filter.<name>.process`
