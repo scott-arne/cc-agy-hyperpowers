@@ -528,3 +528,17 @@ def test_signal_before_start_says_agy_never_ran(tmp_path: Path) -> None:
         "the wrapper received signal 2 before agy started",
         2,
     )
+
+
+def test_sandbox_refusal_makes_the_run_denied(tmp_path: Path) -> None:
+    output = (
+        "Command exited with code 1.\n\nCommand output:\nls: /Volumes: Operation not permitted\r\n"
+    )
+    lines = (
+        ev_init(),
+        ev_step(1, "run_command", "DONE", {"CommandLine": "ls /Volumes"}, output=output),
+        ev_result("partial"),
+    )
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.text) == ("denied", "partial")
+    assert c.denials == [{"tool": "run_command", "target": "sandbox(ls /Volumes)"}]

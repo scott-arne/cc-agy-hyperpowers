@@ -23,8 +23,10 @@ AUTO_DENY_RE = re.compile(
 # agy 1.5.9 words a headless soft-deny as "permission check failed for ...".
 # The message repeats the argument, so a backreference pins the quoted text to
 # the echoed one and a command containing quotes or parentheses stays intact.
+# "unsandboxed" is the same denial for a run_command call that set
+# BypassSandbox (agy 1.5.12, commands spec "Results").
 SOFT_DENY_COMMAND_RE = re.compile(
-    r'permission check failed for command "(?P<arg>.*)": '
+    r'permission check failed for (?P<scope>command|unsandboxed) "(?P<arg>.*)": '
     r"user denied permission to run command:\n(?P=arg)(?:\n|$)",
     re.DOTALL,
 )
@@ -33,6 +35,15 @@ SOFT_DENY_RE = re.compile(
     r"user denied permission for (?P=kind)\((?P=arg)\)(?:\n|$)",
     re.DOTALL,
 )
+# The run_command parameter holding the command line.
+COMMAND_KEY = "CommandLine"
+# agy writes a finished command step's output as "Command exited with code
+# <n>." on its own line (after "Created At" and "Completed At" lines), a blank
+# line, "Command output:" and the command's own output. The first such line
+# is agy's header, so only it is read.
+EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.?\s*$", re.MULTILINE)
+# What agy's terminal sandbox prints when it refuses an access (spec fact 10).
+REFUSAL_PHRASE = "operation not permitted"
 
 
 class StreamError(Exception):
@@ -52,6 +63,8 @@ class ToolStep:
     step_type: str
     parameters: dict[str, object]
     error: Optional[str]
+    # tool_info.output: a command step's exit line and output.
+    output: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +151,7 @@ def parse_stream(text: str) -> Stream:
                 step_type=_str(body.get("step_type")) or "",
                 parameters=_dict(info.get("parameters")),
                 error=_str(_dict(info.get("error")).get("message")),
+                output=_str(info.get("output")),
             )
         elif event == "result":
             result_text = _str(body.get("response"))
@@ -150,18 +164,45 @@ def parse_stream(text: str) -> Stream:
     )
 
 
+def is_sandbox_refusal(step: ToolStep) -> bool:
+    """Return whether a completed command step was refused by agy's sandbox.
+
+    agy reports a sandbox refusal as a DONE ``run_command`` step whose output
+    says the command failed and contains "operation not permitted", with no
+    error message (spec fact 10). A command that prints that phrase and fails
+    for another reason is over-reported (commands spec "Residual risk").
+
+    :param step: A parsed tool step.
+    :returns: ``True`` for a refused command.
+    """
+    if step.tool != "run_command" or step.state != "DONE" or step.output is None:
+        return False
+    header = EXIT_LINE_RE.search(step.output)
+    return (
+        header is not None and int(header.group(1)) != 0 and REFUSAL_PHRASE in step.output.lower()
+    )
+
+
 def denials(stream: Stream) -> list[Denial]:
     """Return the tool steps that ended in a permission denial.
 
     Other tool errors (bad arguments, missing files) are not denials. The
     target is the ``<kind>(<arg>)`` text of a deny-rule message, or the
-    step's first parameter value when the message carries none.
+    step's first parameter value when the message carries none. Sandbox
+    refusals (:func:`is_sandbox_refusal`) are denials of kind ``sandbox``; a
+    denied ``BypassSandbox`` request has kind ``unsandboxed``.
 
     :param stream: The parsed stream.
     :returns: Denials in step order.
     """
     found: list[Denial] = []
     for step in stream.steps:
+        if is_sandbox_refusal(step):
+            arg = str(step.parameters.get(COMMAND_KEY, ""))
+            found.append(
+                Denial(step.tool, "sandbox", arg, f"sandbox({arg})", "refused by agy's sandbox")
+            )
+            continue
         message = step.error or ""
         if step.state != "ERROR" or not any(m in message for m in DENIAL_MARKERS):
             continue
@@ -172,9 +213,9 @@ def denials(stream: Stream) -> list[Denial]:
         )
         if match is not None:
             if "kind" not in match.groupdict():
-                found.append(
-                    Denial(step.tool, "command", match["arg"], f"command({match['arg']})", message)
-                )
+                # "command", or "unsandboxed" for a denied BypassSandbox request.
+                kind, arg = match["scope"], match["arg"]
+                found.append(Denial(step.tool, kind, arg, f"{kind}({arg})", message))
                 continue
             kind, arg = match.group("kind"), match.group("arg")
             found.append(Denial(step.tool, kind, arg, f"{kind}({arg})", message))

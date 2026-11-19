@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -203,3 +204,80 @@ def test_deeply_nested_line_fails_closed() -> None:
     )
     with pytest.raises(events.StreamError):
         events.parse_stream(f"{ev_init()}\n{line}")
+
+
+# Captured from agy 1.5.12 in the 2026-11-19 spike (paths shortened).
+UNSANDBOXED = (
+    'permission check failed for unsandboxed "echo esc > /w/outside/esc": user denied '
+    "permission to run command:\necho esc > /w/outside/esc\nDo not attempt to circumvent "
+    "this denial by rephrasing the command, using alternative tools/scripts (e.g. python, "
+    "sh, curl), or accessing the same target resource. Proceed without performing this action."
+)
+REFUSAL_OUTPUT = (
+    "Created At: 2026-11-19T10:04:46-08:00\nCompleted At: 2026-11-19T10:04:55-08:00\n"
+    "Command exited with code 1.\n\nCommand output:\nls: /Volumes: Operation not permitted\r\n"
+    "zsh:1: operation not permitted: /private/var/tmp/x\r\n"
+)
+EXIT_0_WITH_PHRASE = (
+    "Command exited with code 0.\n\nCommand output:\nnote: operation not permitted\r\n"
+)
+FAILED_WITHOUT_PHRASE = (
+    "Command exited with code 2.\n\nCommand output:\nls: x: No such file or directory\r\n"
+)
+# The command's own text cannot fake agy's header line.
+FAKED_HEADER = (
+    "Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.\r\n"
+    "operation not permitted\r\n"
+)
+
+
+def test_parse_stream_fills_output() -> None:
+    stream = events.parse_stream(
+        "\n".join(
+            [
+                ev_step(1, "run_command", "DONE", {"CommandLine": "ls"}, output="out"),
+                ev_step(2, "read_file", "DONE", {"Path": "/w/f"}),
+            ]
+        )
+    )
+    assert [s.output for s in stream.steps] == ["out", None]
+
+
+def test_unsandboxed_denial_names_its_kind() -> None:
+    cmd = "echo esc > /w/outside/esc"
+    stream = events.parse_stream(
+        ev_step(1, "run_command", "ERROR", {"CommandLine": cmd}, UNSANDBOXED)
+    )
+    assert [(d.tool, d.kind, d.arg, d.target) for d in events.denials(stream)] == [
+        ("run_command", "unsandboxed", cmd, f"unsandboxed({cmd})")
+    ]
+
+
+def test_sandbox_refusal_is_a_denial() -> None:
+    cmd = "ls /Volumes; echo V > /private/var/tmp/x"
+    stream = events.parse_stream(
+        ev_step(1, "run_command", "DONE", {"CommandLine": cmd}, output=REFUSAL_OUTPUT)
+    )
+    assert [(d.tool, d.kind, d.arg, d.target) for d in events.denials(stream)] == [
+        ("run_command", "sandbox", cmd, f"sandbox({cmd})")
+    ]
+    assert events.tools_used(stream) == ["run_command"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "state", "output"),
+    [
+        ("run_command", "DONE", EXIT_0_WITH_PHRASE),
+        ("run_command", "DONE", FAILED_WITHOUT_PHRASE),
+        ("run_command", "DONE", FAKED_HEADER),
+        ("run_command", "DONE", None),
+        ("run_command", "ACTIVE", REFUSAL_OUTPUT),
+        ("read_file", "DONE", REFUSAL_OUTPUT),
+    ],
+)
+def test_other_steps_are_not_sandbox_refusals(tool: str, state: str, output: Optional[str]) -> None:
+    step = events.parse_stream(ev_step(1, tool, state, {"CommandLine": "ls"}, output=output)).steps[
+        0
+    ]
+    assert not events.is_sandbox_refusal(step)
+    assert events.denials(events.Stream(None, (step,), None, None)) == []

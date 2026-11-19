@@ -33,17 +33,20 @@ def ev_init(tools: tuple[str, ...] = ("run_command", "search_web")) -> str:
     )
 
 
-def ev_step(
+def ev_step(  # noqa: PLR0913, PLR0917 - mirrors agy's step fields
     index: int,
     tool: str,
     state: str,
     parameters: Optional[dict[str, object]] = None,
     error: Optional[str] = None,
+    output: Optional[str] = None,
 ) -> str:
     """Return an agy ``step_update`` event line for a tool step."""
     info: dict[str, object] = {"name": tool, "parameters": parameters or {}}
     if error is not None:
         info["error"] = {"type": "TOOL_ERROR", "message": error}
+    if output is not None:
+        info["output"] = output
     return json.dumps(
         {
             "event": "step_update",
