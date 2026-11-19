@@ -542,3 +542,47 @@ def test_sandbox_refusal_makes_the_run_denied(tmp_path: Path) -> None:
     c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
     assert (c.status, c.text) == ("denied", "partial")
     assert c.denials == [{"tool": "run_command", "target": "sandbox(ls /Volumes)"}]
+
+
+RULE_DENY = DENY_MESSAGE.format(kind="read_file", arg="/w/.env")
+DENIED_READ = [{"tool": "read_file", "target": "read_file(/w/.env)"}]
+
+
+def _denied_step() -> str:
+    return ev_step(1, "read_file", "ERROR", {"Path": "/w/.env"}, RULE_DENY)
+
+
+@pytest.mark.parametrize("tail", [(ev_result(""),), (ev_result("  \n"),), ()])
+def test_no_answer_after_a_denial_names_it(tmp_path: Path, tail: tuple[str, ...]) -> None:
+    lines = (ev_init(), _denied_step(), *tail)
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.text) == ("error", None)
+    assert c.reason == "agy stopped after a denied tool (read_file(/w/.env)) without an answer"
+    assert c.denials == DENIED_READ
+
+
+def test_agys_own_error_after_a_denial_keeps_its_reason(tmp_path: Path) -> None:
+    lines = (ev_init(), _denied_step(), ev_result("", status="ERROR", error="API error: reset"))
+    c = runner.classify(_result(tmp_path, lines=lines), schema=False, timeout_s=600)
+    assert (c.status, c.reason) == (
+        "error",
+        f"agy run failed: API error: reset (see {tmp_path / 'agy.log'})",
+    )
+    assert c.denials == DENIED_READ
+
+
+def test_no_answer_without_denials_keeps_todays_reasons(tmp_path: Path) -> None:
+    empty = runner.classify(
+        _result(tmp_path, lines=(ev_init(), ev_result(" "))), schema=False, timeout_s=600
+    )
+    missing = runner.classify(_result(tmp_path, lines=(ev_init(),)), schema=False, timeout_s=600)
+    assert (empty.status, empty.reason, empty.denials) == (
+        "error",
+        "agy returned an empty answer",
+        [],
+    )
+    assert (missing.status, missing.reason, missing.denials) == (
+        "error",
+        "agy produced no result event",
+        [],
+    )

@@ -682,7 +682,7 @@ def agy_failure(result: RunResult) -> Optional[str]:
     return f"{_clip(detail)} (see {result.run_dir / 'agy.log'})"
 
 
-def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads clearest
+def classify(  # noqa: C901, PLR0911, PLR0912, PLR0915 - one flat decision ladder reads clearest
     result: RunResult,
     *,
     schema: bool,
@@ -741,13 +741,22 @@ def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads c
         else:
             reason = f"agy exited {outcome.returncode}: {failure}"
         return Classified("error", reason, None, [], None, used)
-    if result.stream.result_text is None:
-        return Classified("error", "agy produced no result event", None, [], None, used)
+    denied = [{"tool": d.tool, "target": d.target} for d in events.denials(result.stream)]
     text = result.text
-    if not text.strip():
+    if result.stream.result_text is None or not text.strip():
+        # After a denial agy sometimes ends its turn with no answer (spec
+        # fact 11); naming the denial tells the caller why. Without one, the
+        # v1 reasons stand.
         failure = agy_failure(result)
-        reason = "agy returned an empty answer" if failure is None else f"agy run failed: {failure}"
-        return Classified("error", reason, None, [], None, used)
+        if failure is not None and (denied or result.stream.result_text is not None):
+            reason = f"agy run failed: {failure}"
+        elif denied:
+            reason = f"agy stopped after a denied tool ({denied[0]['target']}) without an answer"
+        elif result.stream.result_text is None:
+            reason = "agy produced no result event"
+        else:
+            reason = "agy returned an empty answer"
+        return Classified("error", reason, None, denied, None, used)
     if schema:
         try:
             parsed: object = json.loads(text)
@@ -760,10 +769,9 @@ def classify(  # noqa: C901, PLR0911, PLR0912 - one flat decision ladder reads c
         elif not isinstance(parsed, dict):
             reason = "agy's output is not a JSON object (schema-invalid)"
             return Classified("error", reason, None, [], None, used)
-    denials = [{"tool": d.tool, "target": d.target} for d in events.denials(result.stream)]
-    if denials:
+    if denied:
         reason = "a tool was denied; the answer may be incomplete"
-        return Classified("denied", reason, text, denials, None, used)
+        return Classified("denied", reason, text, denied, None, used)
     return Classified("ok", None, text, [], None, used)
 
 
