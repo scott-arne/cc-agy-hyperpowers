@@ -337,3 +337,80 @@ def test_an_agy_hp_tmp_that_reappears_after_the_name_check_is_a_usage_error(
         "the project has an entry named .agy-hp-tmp, which the commands profile needs",
     )
     assert not (run_dir / "workspace").exists()
+
+
+_AS_ROOT = os.geteuid() == 0
+
+
+@pytest.mark.skipif(_AS_ROOT, reason="root reads files whatever their mode")
+def test_a_file_the_copy_cannot_read_is_an_error(repo: Path, run_dir: Path) -> None:
+    (repo / "a.txt").chmod(0)
+    try:
+        with pytest.raises(workcopy.CopyError) as info:
+            workcopy.make_copy(repo, run_dir, [])
+    finally:
+        (repo / "a.txt").chmod(0o644)
+    assert (info.value.status, info.value.reason) == (
+        "error",
+        "cannot read a.txt: Permission denied",
+    )
+
+
+def test_an_os_error_without_strerror_is_named_by_its_text(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = guards.open_checked
+
+    def fail(path: str, *args: Any, **kwargs: Any) -> bytes:
+        if path.endswith("/a.txt"):
+            # An OSError built from a message alone has no strerror.
+            msg = "device went away"
+            raise OSError(msg)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(guards, "open_checked", fail)
+    with pytest.raises(workcopy.CopyError) as info:
+        workcopy.make_copy(repo, run_dir, [])
+    assert (info.value.status, info.value.reason) == (
+        "error",
+        "cannot read a.txt: device went away",
+    )
+
+
+@pytest.mark.skipif(_AS_ROOT, reason="root searches directories whatever their mode")
+def test_a_file_under_an_unsearchable_directory_fails_before_copying(
+    repo: Path, run_dir: Path
+) -> None:
+    (repo / "src").chmod(0)
+    try:
+        with pytest.raises(workcopy.CopyError) as info:
+            workcopy.make_copy(repo, run_dir, [])
+    finally:
+        (repo / "src").chmod(0o755)
+    assert (info.value.status, info.value.reason) == (
+        "error",
+        "cannot read src/m.py: Permission denied",
+    )
+    assert not (run_dir / "workspace").exists()
+
+
+@pytest.mark.skipif(_AS_ROOT, reason="root searches directories whatever their mode")
+def test_an_unsearchable_agy_hp_tmp_directory_fails_before_copying(
+    repo: Path, run_dir: Path
+) -> None:
+    tmp = repo / ".agy-hp-tmp"
+    tmp.mkdir()
+    (tmp / "x").write_text("x\n")
+    _git(repo, "add", ".agy-hp-tmp")
+    _git(repo, "commit", "-q", "-m", "tmp")
+    tmp.chmod(0)
+    try:
+        with pytest.raises(workcopy.CopyError) as info:
+            workcopy.make_copy(repo, run_dir, [])
+    finally:
+        tmp.chmod(0o755)
+    assert (info.value.status, info.value.reason) == (
+        "error",
+        "cannot read .agy-hp-tmp/x: Permission denied",
+    )
+    assert not (run_dir / "workspace").exists()

@@ -85,11 +85,18 @@ def _raced(rel: str) -> CopyError:
     return CopyError(_ERROR, f"a file changed while the copy was made: {rel}; try again")
 
 
+def _cannot_read(rel: str, exc: OSError) -> CopyError:
+    text = exc.strerror if exc.strerror is not None else str(exc)
+    return CopyError(_ERROR, f"cannot read {rel}: {text}")
+
+
 def _exists(real_root: str, rel: str) -> bool:
     try:
         os.lstat(os.path.join(real_root, rel))
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as exc:
+        raise _cannot_read(rel, exc) from exc
     return True
 
 
@@ -109,6 +116,11 @@ def _entry(real_root: str, rel: str, patterns: Sequence[str]) -> tuple[Optional[
         st = os.lstat(src)
     except (FileNotFoundError, NotADirectoryError):
         return None, False
+    except OSError as exc:
+        # A path git lists but agy-hp cannot look at (under a directory
+        # without search permission) fails the run rather than being left out
+        # silently; the scan runs before the workspace exists.
+        raise _cannot_read(rel, exc) from exc
     # A tracked directory replaced by a link out of the repository must
     # contribute nothing.
     parent = os.path.realpath(os.path.dirname(src))
@@ -164,6 +176,12 @@ def _read(src: str, rel: str, patterns: Sequence[str], real_root: str, budget: i
         # Replaced by another kind of file, by a link out of the project or
         # to a Read-denied file, or removed, after it was listed.
         raise _raced(rel) from exc
+    except OSError as exc:
+        # The guards exceptions are not OSError subclasses and
+        # FileNotFoundError is caught above, so what reaches here is a file
+        # that exists but cannot be read (no permission, an I/O error), which
+        # trying again does not fix.
+        raise _cannot_read(rel, exc) from exc
 
 
 def _write(
@@ -261,7 +279,8 @@ def make_copy(project_root: Path, run_dir: Path, patterns: Optional[Sequence[str
     :returns: The copy, its temporary directory and the Read-rule exclusions.
     :raises guards.Blocked: When ``patterns`` is ``None``.
     :raises CopyError: For the caps, an all-denied tree, a ``.agy-hp-tmp``
-        entry, or a file that changed while the copy was made.
+        entry, a file that changed while the copy was made, or a file the
+        copy cannot read.
     :raises gitdiff.DiffError: When git cannot list the working tree.
     """
     if patterns is None:
