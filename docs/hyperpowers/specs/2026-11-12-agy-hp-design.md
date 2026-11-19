@@ -733,8 +733,9 @@ prompt does apply. Matching is conservative:
   taken once per review without writing under `.git`, so a file staged
   during the review cannot join the diff after the scans that would
   exclude it; a symlinked, non-regular or oversized index is `error`. A
-  split index is copied with its shared index, under the same checks (a
-  missing shared index is `error` too), and the copy is merged into one
+  split index is copied with its shared index, under the same checks and
+  with the two together within the index's size cap (a missing shared
+  index is `error` too), and the copy is merged into one
   self-contained file with `update-index --no-split-index` run against an
   empty scratch repository, so no later call reads, touches or adds a
   shared index under `.git`; every call also sets

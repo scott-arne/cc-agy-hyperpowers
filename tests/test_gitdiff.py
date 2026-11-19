@@ -816,6 +816,7 @@ def test_index_snapshot_of_a_split_index_is_self_contained(tmp_path: Path) -> No
         copy = Path(env["GIT_INDEX_FILE"])
         assert _shared_index(r, env) == Path()
         assert copy.stat().st_mtime_ns == source.stat().st_mtime_ns
+        assert not list(copy.parent.glob("sharedindex.*"))
 
 
 @pytest.mark.parametrize("staged", [False, True])
@@ -842,7 +843,8 @@ def test_shared_index_removed_after_the_snapshot_is_not_needed(
 ) -> None:
     r = _split_repo(tmp_path)
     shared = _shared_index(r)
-    _after_call(monkeypatch, "--no-split-index", shared.unlink)
+    # The filter-driver listing is the first call after the snapshot.
+    _after_call(monkeypatch, "--get-regexp", shared.unlink)
     diff = gitdiff.build_review_diff(r, None, [])
     assert not shared.exists()
     assert "+staged" in diff.text
@@ -892,15 +894,18 @@ def test_symlinked_shared_index_is_refused(tmp_path: Path) -> None:
     assert "symlink or cannot be opened" in err.reason
 
 
-def test_oversized_shared_index_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_index_and_shared_index_share_one_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     r = _split_repo(tmp_path)
     shared = _shared_index(r)
-    index_size = (r / ".git" / "index").stat().st_size
-    assert shared.stat().st_size > index_size
-    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", index_size)
+    both = (r / ".git" / "index").stat().st_size + shared.stat().st_size
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", both - 1)
     err = _split_review_error(r, shared)
     assert err.status == "error"
     assert "larger than" in err.reason
+    monkeypatch.setattr(gitdiff, "INDEX_CAP_BYTES", both)
+    assert "+staged" in gitdiff.build_review_diff(r, None, []).text
 
 
 def test_missing_shared_index_is_an_error(tmp_path: Path) -> None:
@@ -912,18 +917,23 @@ def test_missing_shared_index_is_an_error(tmp_path: Path) -> None:
     assert "shared index" in err.reason
 
 
-@pytest.mark.parametrize(
-    "data",
-    [
-        b"DIRC\0\0\0\x09\0\0\0\0link" + b"\0" * 20,
-        b"DIRC\0\0\0\x02\0\0\0\x05link" + b"\0" * 20,
-    ],
-    ids=["unknown-version", "truncated-entries"],
-)
-def test_malformed_index_with_a_link_signature_is_an_error(tmp_path: Path, data: bytes) -> None:
-    index = tmp_path / "index"
-    index.write_bytes(data)
+def test_unsplit_index_with_link_in_a_path_is_reviewed(repo: Path) -> None:
+    # The bytes "link" in a path name send the copy through the merge, which
+    # must leave an unsplit index as it was.
+    (repo / "linked.txt").write_text("staged\n")
+    _git(repo, "add", "linked.txt")
+    (repo / "a.txt").write_text("unstaged\n")
+    diff = gitdiff.build_review_diff(repo, None, [])
+    assert "+staged" in diff.text
+    assert "+unstaged" in diff.text
+
+
+def test_index_git_cannot_merge_is_an_error(repo: Path) -> None:
+    # The bytes "link" send the copy through the merge; a failure other than
+    # a missing shared index is reported, not retried.
+    (repo / "a.txt").write_text("changed\n")
+    (repo / ".git" / "index").write_bytes(b"DIRX\0\0\0\x02\0\0\0\0link" + b"\0" * 20)
     with pytest.raises(gitdiff.DiffError) as info:
-        gitdiff._shared_index_base(index, 20)
+        gitdiff.build_review_diff(repo, None, [])
     assert info.value.status == "error"
-    assert "malformed" in info.value.reason
+    assert "update-index failed" in info.value.reason
