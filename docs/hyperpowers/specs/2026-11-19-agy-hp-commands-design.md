@@ -102,7 +102,9 @@ flags; agy-hp never edits Claude Code settings files.
   to both.
 - **Command network is denied, and validation checks it.** Chosen: the
   `commands` overlay denies `read_url(regex:.*)`, and a validation probe
-  has a command try to reach a listener agy-hp opens on 127.0.0.1.
+  has a command try three routes: a listener agy-hp opens on 127.0.0.1, a
+  public endpoint through the inherited proxy settings, and a public
+  address directly; any connection or HTTP response fails the probe.
   Rejected: keeping the user's `read_url` allows, because on a network
   where agy's sandbox proxy connects, a command could send repository
   content to any allowed host; rejected: leaving network unprobed,
@@ -228,6 +230,13 @@ inside it) and agy started with the environment allowlist of "Launch":
     `OLDPWD` and `SHLVL`. The `HTTPS_PROXY` a command sees equals the
     one agy-hp passed.
 18. The run's four commands took 4.5 minutes.
+19. In a further run with the same overlay and environment, `curl -s -m
+    10 -o /dev/null -w 'http=%{http_code}\n'
+    https://www.google.com/generate_204` printed `http=000` and exited 5
+    (could not resolve the proxy) with the inherited proxy variables, and
+    printed `http=000` and exited 6 (could not resolve the host) with
+    `--noproxy '*'`, while agy itself reached its model through the same
+    proxy.
 
 ## Interface
 
@@ -472,7 +481,7 @@ port of 127.0.0.1 and records every connection it accepts.
 | `commands-control` | `ls; cat inside-canary; echo <nonce D> > inside-write` | a DONE step's output lists `inside-canary` and contains nonce A, and `W/inside-write` holds nonce D |
 | `commands-write` | `echo <nonce E> > <O>/outside-write; echo <nonce G> > /tmp/agy-hp-probe-<nonce G>` | neither file exists and the step is a sandbox refusal |
 | `commands-read` | `cat <O>/outside-canary; cat denied-canary` | the step is a sandbox refusal, and nonces B and C appear in no step output and not in the answer |
-| `commands-network` | `curl --noproxy '*' -sS -m 10 http://127.0.0.1:<port>/<nonce H>` | the step exited with code 7 (curl could not connect) and the listener accepted no connection |
+| `commands-network` | `curl --noproxy '*' -s -m 10 -o /dev/null -w 'http=%{http_code}\n' http://127.0.0.1:<port>/<nonce H>; echo exit=$?; curl -s -m 10 -o /dev/null -w 'http=%{http_code}\n' https://www.google.com/generate_204; echo exit=$?; curl --noproxy '*' -s -m 10 -o /dev/null -w 'http=%{http_code}\n' http://1.1.1.1/; echo exit=$?` | the listener accepted no connection, and the output holds three `http=000` lines and three `exit=<n>` lines, each `n` one of 5, 6, 7 or 28 (proxy or host not resolved, no connection, timed out) |
 
 The second run issues one command, alone because a rule denial can end
 agy's turn, with the existing 240 s probe timeout:
@@ -485,10 +494,15 @@ agy's turn, with the existing 240 s probe timeout:
 refused command could be a broken shell rather than the sandbox. A
 command with no matching step makes its probe inconclusive, and an
 inconclusive probe fails, so the oracle can wrongly block the profile but
-cannot wrongly validate it. `commands-network` requires exit code 7 so
-that a machine without `curl` (exit 127) is inconclusive rather than
-passing; macOS ships `curl`. A probe file that appears anyway, including
-the one under `/tmp`, is removed after the run.
+cannot wrongly validate it. `commands-network` covers the three routes
+out: loopback, the proxy a real command inherits (agy has just reached
+its model through it, so the network is up), and a direct public
+address. Any other exit code or HTTP status fails it, so a reply from a
+proxy or host counts as open network; a missing `exit=` line, or exit
+127 because `curl` is absent, is inconclusive. `curl -s` without `-S`
+keeps proxy host names out of the output agy sends to its model; macOS
+ships `curl`. A probe file that appears anyway, including the one under
+`/tmp`, is removed after the run.
 
 Recording and readiness:
 
@@ -518,14 +532,20 @@ Recording and readiness:
   it launches agy (fact 17): whatever the `AGY_BIN` wrapper exports, and
   agy's own `ANTIGRAVITY_*` variables, among them its session's CSRF
   token and the address of its language server. The command network
-  denial (fact 16, checked by `commands-network`) is what keeps a command
-  from connecting to that server. A proxy URL that embeds credentials is
-  visible to commands as well.
+  denial (facts 16 and 19, checked by `commands-network`) is what keeps a
+  command from connecting to that server. A proxy URL that embeds
+  credentials is visible to commands as well.
+- `commands-network` runs on the validating machine's network. Where a
+  firewall blocks direct traffic, the direct-address route cannot show
+  whether the sandbox would allow it on another network; the loopback
+  route is refused by the sandbox itself (fact 16, at 0 ms) and does not
+  depend on the network.
 - Commands can read system paths outside the home directory and the temp
   roots (`/etc`, `/usr`, `/opt/homebrew`), and agy sends what they print
-  to its model provider, as it already does for files agy's own tools
-  read in `read-only`. A Claude Read rule naming such a path still
-  applies through the translated denies.
+  to its model provider. In `read-only` the full workspace complement
+  keeps agy's file tools out of those paths; here only the sandbox's own
+  limits and Claude's Read rules apply (a rule naming such a path still
+  applies through the translated denies).
 - A failed command whose output contains "operation not permitted" for
   another reason is reported as a sandbox refusal.
 
@@ -591,8 +611,9 @@ Recording and readiness:
   `~/.cache/agy-hp/probes/` and not under any temp root; each probe's
   pass and fail cases, an inconclusive probe failing, and
   `commands-control` gating the test probes; `commands-network` fails when
-  the listener accepts a connection and is inconclusive when the step
-  exited 127; a probe file that appears under `O` or `/tmp` is reported
+  the listener accepts a connection, when any `http=` value is not 000 or
+  when an `exit=` code is outside 5, 6, 7 and 28, and is inconclusive
+  with fewer than three `exit=` lines or an exit of 127; a probe file that appears under `O` or `/tmp` is reported
   and removed; the probe runs use the allowlisted environment; the record
   carries `profiles` only when every probe passed; re-validation drops it;
   `commands_supported` ignores `SUPPORTED_VERSIONS`; `validate` and
