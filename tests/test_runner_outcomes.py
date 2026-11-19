@@ -624,3 +624,19 @@ def test_run_agy_refuses_a_commands_request_before_agy_starts(
         runner.run_agy(req)
     assert info.value.reason == COMMANDS_NOT_READY
     assert not (tmp_path / "record.json").exists()
+
+
+def test_prune_continues_past_a_directory_it_cannot_remove() -> None:
+    stuck, old = runner.create_run_dir(), runner.create_run_dir()
+    locked = stuck / "workspace" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "f").write_text("x")
+    locked.chmod(0)
+    try:
+        _aged(stuck, 8)
+        _aged(old, 8)
+        assert runner.prune_runs() == 1
+        assert not old.exists()
+        assert stuck.exists()
+    finally:
+        locked.chmod(0o700)

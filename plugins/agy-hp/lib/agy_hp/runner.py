@@ -833,6 +833,11 @@ def prune_runs(now: Optional[float] = None) -> int:
                 and st.st_uid == os.getuid()
                 and current - st.st_mtime > PRUNE_AGE_S
             ):
-                shutil.rmtree(entry.path)
+                try:
+                    shutil.rmtree(entry.path)
+                except OSError:
+                    # A command in a commands run can make part of its copy
+                    # unremovable; the other runs must still be pruned.
+                    continue
                 removed += 1
     return removed

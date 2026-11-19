@@ -243,6 +243,21 @@ def _split_z(raw: bytes) -> list[str]:
     return [p for p in raw.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def list_worktree(root: Path) -> list[str]:
+    """List tracked and untracked, not ignored, paths relative to ``root``.
+
+    Runs ``git ls-files -z --cached --others --exclude-standard`` through the
+    hardened invocation every call here uses; ``ls-files`` runs no diff,
+    textconv or filter helper.
+
+    :param root: Repository top level.
+    :returns: Distinct paths in git's order.
+    :raises DiffError: When git fails, times out or lists too much.
+    """
+    raw = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    return list(dict.fromkeys(_split_z(raw)))
+
+
 def filter_overrides(root: Path) -> list[tuple[str, str]]:
     """Return config entries that disable every configured filter driver.
 

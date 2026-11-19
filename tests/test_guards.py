@@ -286,3 +286,30 @@ def test_refused_wrapper_read_message_names_glob_characters() -> None:
     with pytest.raises(guards.Blocked) as info:
         guards.open_checked("/x", None)
     assert "glob character" in info.value.reason
+
+
+def test_open_checked_within_refuses_a_path_resolving_outside(tmp_path: Path) -> None:
+    inside, outside = tmp_path / "proj", tmp_path / "elsewhere"
+    inside.mkdir()
+    outside.mkdir()
+    (outside / "f").write_text("x")
+    (inside / "link").symlink_to(outside / "f")
+    (inside / "g").write_text("y")
+    real = os.path.realpath(inside)
+    with pytest.raises(guards.ReadRaced):
+        guards.open_checked(str(inside / "link"), [], within=real)
+    assert guards.open_checked(str(inside / "g"), [], within=real) == b"y"
+
+
+def test_open_checked_too_large_is_an_unreadable_subclass(tmp_path: Path) -> None:
+    f = tmp_path / "f"
+    f.write_text("abc")
+    with pytest.raises(guards.TooLarge):
+        guards.open_checked(str(f), [], max_bytes=2)
+    assert issubclass(guards.TooLarge, guards.Unreadable)
+
+
+def test_unusable_read_rules_reason_is_shared() -> None:
+    with pytest.raises(guards.Blocked) as info:
+        guards.open_checked("/x", None)
+    assert info.value.reason == guards.READ_RULES_UNUSABLE

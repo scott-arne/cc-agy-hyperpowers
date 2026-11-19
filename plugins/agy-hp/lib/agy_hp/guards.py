@@ -192,12 +192,32 @@ def path_matches(path: str, patterns: Sequence[str]) -> bool:
     return any(globmatch.covers(p, c) for c in candidates for p in patterns)
 
 
+# Why every wrapper read is refused when read_patterns returns None.
+READ_RULES_UNUSABLE = (
+    "a Claude Read rule is malformed or uses braces, or resolves against a "
+    "directory whose name contains a glob character (*, ? or [), "
+    "so the wrapper reads no files"
+)
+
+
+def _inside(path: str, base: str) -> bool:
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
 class Unreadable(Exception):  # noqa: N818 - contract name, not an error suffix
     """A wrapper read is refused because of the file's kind or size."""
 
 
+class TooLarge(Unreadable):
+    """A wrapper read is refused because the file exceeds its byte limit."""
+
+
 def open_checked(
-    path: str, patterns: Optional[Sequence[str]], *, max_bytes: Optional[int] = None
+    path: str,
+    patterns: Optional[Sequence[str]],
+    *,
+    max_bytes: Optional[int] = None,
+    within: Optional[str] = None,
 ) -> bytes:
     """Read a file Claude named, after applying Claude's Read rules to it.
 
@@ -208,23 +228,25 @@ def open_checked(
     :param patterns: Globs from :func:`read_patterns`.
     :param max_bytes: When set, accept only a regular file of at most this many
         bytes. The open never blocks, so a FIFO is refused rather than awaited.
+    :param within: When set, a real path the file must resolve inside; the
+        check is made on the same resolved path that is opened.
     :returns: The file's bytes.
     :raises Blocked: When a Read rule matches or a Read rule is malformed.
-    :raises ReadRaced: When the file changed between check and open.
-    :raises Unreadable: When ``max_bytes`` is set and the file is not regular
-        or is larger than the limit.
+    :raises ReadRaced: When the file changed between check and open, or
+        resolves outside ``within``.
+    :raises TooLarge: When ``max_bytes`` is set and the file is larger, a
+        subclass of :class:`Unreadable`.
+    :raises Unreadable: When ``max_bytes`` is set and the file is not regular.
     """
     if patterns is None:
-        msg = (
-            "a Claude Read rule is malformed or uses braces, or resolves against a "
-            "directory whose name contains a glob character (*, ? or [), "
-            "so the wrapper reads no files"
-        )
-        raise Blocked(msg)
+        raise Blocked(READ_RULES_UNUSABLE)
     # Resolve once: the same resolved path is checked, stat'ed and opened, so
     # a symlink retargeted after the check cannot substitute an unchecked file.
     lexical = os.path.normpath(os.path.abspath(path))
     real = os.path.realpath(path)
+    if within is not None and not _inside(real, within):
+        msg = f"{path} resolves outside {within}"
+        raise ReadRaced(msg)
     if any(globmatch.covers(p, c) for c in (lexical, real) for p in patterns):
         msg = f"{path} matches a Claude Read deny or ask rule"
         raise Blocked(msg)
@@ -249,7 +271,7 @@ def open_checked(
             total += len(chunk)
             if max_bytes is not None and total > max_bytes:
                 msg = f"{path} is larger than the {max_bytes} bytes still allowed"
-                raise Unreadable(msg)
+                raise TooLarge(msg)
             chunks.append(chunk)
     finally:
         os.close(fd)

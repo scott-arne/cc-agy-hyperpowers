@@ -950,3 +950,10 @@ def test_split_index_over_half_the_cap_is_refused(
     err = _split_review_error(r, _shared_index(r))
     assert err.status == "error"
     assert "half the cap" in err.reason
+
+
+def test_list_worktree_lists_tracked_and_untracked_once(repo: Path) -> None:
+    (repo / ".gitignore").write_text("ignored.txt\n")
+    (repo / "ignored.txt").write_text("i\n")
+    (repo / "new.txt").write_text("n\n")
+    assert sorted(gitdiff.list_worktree(repo)) == [".gitignore", "a.txt", "new.txt"]
