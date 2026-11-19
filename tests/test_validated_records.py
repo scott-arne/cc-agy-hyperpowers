@@ -384,3 +384,43 @@ def test_validate_binary_stream_error_in_probe_fails_in_validate_shape(
     assert out["agyVersion"] == "1.6.0"
     assert out["probes"][0]["name"] == "probe-run"  # type: ignore[index]
     assert not locate.is_supported(locate.fingerprint(str(fake_agy), "1.6.0"))
+
+
+def test_record_carries_profiles_only_when_given() -> None:
+    locate.record_validated(_fp(), profiles=("commands",))
+    records, _ = locate.load_validated()
+    assert records[0]["profiles"] == ["commands"]
+    assert locate.is_supported(_fp())
+    assert locate.commands_supported(_fp())
+    # Re-validating replaces the record, so a later failure drops the profile.
+    locate.record_validated(_fp())
+    records, _ = locate.load_validated()
+    assert "profiles" not in records[0]
+    assert not locate.commands_supported(_fp())
+
+
+def test_commands_support_ignores_the_built_in_versions() -> None:
+    fp = _fp(version="1.5.8")
+    assert locate.is_supported(fp)
+    assert not locate.commands_supported(fp)
+
+
+@pytest.mark.parametrize("profiles", ["commands", ["sealed"], None, [3]])
+def test_a_record_without_a_commands_list_does_not_support_it(profiles: object) -> None:
+    record: dict[str, object] = {
+        "path": "/x/agy",
+        "size": 10,
+        "mtimeNs": 20,
+        "version": "1.6.0",
+        "validatedAt": "t",
+    }
+    if profiles is not None:
+        record["profiles"] = profiles
+    _write_records(json.dumps({"schema": 1, "records": [record]}))
+    assert locate.is_supported(_fp())
+    assert not locate.commands_supported(_fp())
+
+
+def test_commands_support_needs_the_same_fingerprint() -> None:
+    locate.record_validated(_fp(), profiles=("commands",))
+    assert not locate.commands_supported(locate.Fingerprint("/x/agy", 11, 20, "1.6.0"))

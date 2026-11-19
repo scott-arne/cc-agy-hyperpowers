@@ -97,6 +97,8 @@ class RunRequest:
     # check for a cancel request (spec "Detached jobs").
     run_dir: Optional[Path] = None
     cancel_requested: Optional[Callable[[], bool]] = None
+    # A commands-profile run, which needs a binary validated for the profile.
+    commands: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,12 +225,14 @@ def answer_text(stream: events.Stream, *, schema: bool) -> str:
     return stream.result_text or ""
 
 
-def check_version(agy: locate.Resolved, *, validation: bool = False) -> str:
+def check_version(agy: locate.Resolved, *, validation: bool = False, commands: bool = False) -> str:
     """Return agy's version once it is new enough and validated.
 
     :param agy: The binary.
     :param validation: Whether the run is a validation probe, which runs
         versions that are not validated yet.
+    :param commands: Whether the run uses the commands profile, which also
+        needs the binary validated for that profile.
     :returns: The version.
     :raises locate.LocateError: If the version cannot be read.
     :raises RunRefused: If the version is below the floor or not validated.
@@ -239,8 +243,14 @@ def check_version(agy: locate.Resolved, *, validation: bool = False) -> str:
     if not locate.meets_floor(version):
         msg = f"agy {version} is older than {locate.MIN_VERSION_TEXT}; run `agy update`"
         raise RunRefused("not-ready", msg, version)  # noqa: EM101
-    if not validation and not locate.is_supported(locate.fingerprint(agy.path, version)):
+    if validation:
+        return version
+    fp = locate.fingerprint(agy.path, version)
+    if not locate.is_supported(fp):
         msg = f"agy {version} has not been validated; run `agy-hp validate`"
+        raise RunRefused("not-ready", msg, version)  # noqa: EM101
+    if commands and not locate.commands_supported(fp):
+        msg = f"the commands profile has not been validated on agy {version}; run `agy-hp validate`"
         raise RunRefused("not-ready", msg, version)  # noqa: EM101
     return version
 
@@ -262,7 +272,7 @@ def run_agy(req: RunRequest) -> RunResult:
     bad_timeout = timeout_error(req.timeout_s)
     if bad_timeout is not None:
         raise RunRefused("usage-error", bad_timeout)  # noqa: EM101
-    version = check_version(req.agy, validation=req.validation)
+    version = check_version(req.agy, validation=req.validation, commands=req.commands)
     # Signals are held while the directory is created and handed over, so an
     # interruption is never reported without the run directory it belongs to.
     held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})

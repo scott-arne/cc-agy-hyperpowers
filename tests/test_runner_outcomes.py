@@ -586,3 +586,41 @@ def test_no_answer_without_denials_keeps_todays_reasons(tmp_path: Path) -> None:
         "agy produced no result event",
         [],
     )
+
+
+COMMANDS_NOT_READY = (
+    "the commands profile has not been validated on agy 1.5.8; run `agy-hp validate`"
+)
+
+
+def test_check_version_refuses_commands_on_a_binary_not_validated_for_them(
+    fake_agy: Path,
+) -> None:
+    agy = locate.Resolved(str(fake_agy), "AGY_BIN")
+    with pytest.raises(runner.RunRefused) as info:
+        runner.check_version(agy, commands=True)
+    assert (info.value.status, info.value.reason, info.value.version) == (
+        "not-ready",
+        COMMANDS_NOT_READY,
+        "1.5.8",
+    )
+    assert runner.check_version(agy) == "1.5.8"
+    assert runner.check_version(agy, validation=True, commands=True) == "1.5.8"
+    locate.record_validated(locate.fingerprint(str(fake_agy), "1.5.8"), profiles=("commands",))
+    assert runner.check_version(agy, commands=True) == "1.5.8"
+
+
+def test_run_agy_refuses_a_commands_request_before_agy_starts(
+    fake_agy: Path, tmp_path: Path
+) -> None:
+    req = runner.RunRequest(
+        agy=locate.Resolved(str(fake_agy), "AGY_BIN"),
+        overlay={},
+        prompt="p",
+        workdir=tmp_path,
+        commands=True,
+    )
+    with pytest.raises(runner.RunRefused) as info:
+        runner.run_agy(req)
+    assert info.value.reason == COMMANDS_NOT_READY
+    assert not (tmp_path / "record.json").exists()

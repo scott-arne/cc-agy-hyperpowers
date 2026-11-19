@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Optional
 from agy_hp import fsafe
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 MIN_VERSION: tuple[int, ...] = (1, 5, 7)
 MIN_VERSION_TEXT = "1.5.7"
@@ -28,6 +28,9 @@ MIN_VERSION_TEXT = "1.5.7"
 # Other binaries need a validated record from `validate`.
 SUPPORTED_VERSIONS: frozenset[str] = frozenset({"1.5.8", "1.5.9", "1.5.10"})
 PREFLIGHT_TTL_S = 600.0
+# The profile a validation record lists when the commands probes passed
+# (commands spec "Validation"); SUPPORTED_VERSIONS never covers it.
+COMMANDS_PROFILE = "commands"
 VALIDATED_FILE = "validated-versions.json"
 LOCK_FILE = "validated-versions.lock"
 FALLBACK_PATHS: tuple[str, ...] = (
@@ -298,10 +301,15 @@ def load_validated() -> tuple[list[dict[str, object]], Optional[str]]:
     return [r for r in data["records"] if _is_record(r)], None
 
 
-def record_validated(fp: Fingerprint) -> None:
+def record_validated(fp: Fingerprint, profiles: Sequence[str] = ()) -> None:
     """Record ``fp`` as validated, replacing any record for the same path.
 
+    The store stays schema 1: ``_is_record`` ignores extra keys, so older
+    agy-hp versions keep reading a record that lists profiles.
+
     :param fp: Fingerprint whose blocking probes all passed.
+    :param profiles: Extra profiles whose probes also passed; written as
+        ``"profiles"`` only when not empty.
     """
     root = fsafe.ensure_private_dir(fsafe.cache_root())
     lock_fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -309,15 +317,16 @@ def record_validated(fp: Fingerprint) -> None:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         records, _note = load_validated()
         kept = [r for r in records if r["path"] != fp.path]
-        kept.append(
-            {
-                "path": fp.path,
-                "size": fp.size,
-                "mtimeNs": fp.mtime_ns,
-                "version": fp.version,
-                "validatedAt": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+        record: dict[str, object] = {
+            "path": fp.path,
+            "size": fp.size,
+            "mtimeNs": fp.mtime_ns,
+            "version": fp.version,
+            "validatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        if profiles:
+            record["profiles"] = list(profiles)
+        kept.append(record)
         payload = json.dumps({"schema": 1, "records": kept}, indent=2) + "\n"
         fsafe.atomic_write(root / VALIDATED_FILE, payload.encode())
     finally:
@@ -347,6 +356,28 @@ def is_supported(fp: Fingerprint) -> bool:
     return support_status(fp)[0]
 
 
+def commands_supported(fp: Fingerprint) -> bool:
+    """Return whether a validation record for ``fp`` lists the commands profile.
+
+    Unlike :func:`support_status`, the built-in ``SUPPORTED_VERSIONS`` never
+    count: only a binary whose commands probes passed may run the profile.
+
+    :param fp: Fingerprint of the resolved binary.
+    :returns: ``True`` when a matching record lists ``commands``.
+    """
+    records, _note = load_validated()
+    wanted = {"path": fp.path, "size": fp.size, "mtimeNs": fp.mtime_ns, "version": fp.version}
+    for record in records:
+        profiles = record.get("profiles")
+        if (
+            all(record.get(k) == v for k, v in wanted.items())
+            and isinstance(profiles, list)
+            and COMMANDS_PROFILE in profiles
+        ):
+            return True
+    return False
+
+
 def preflight(  # noqa: PLR0911 - one early return per distinct status
     env: Optional[Mapping[str, str]] = None,
     before_launch: Optional[Callable[[Resolved], Optional[str]]] = None,
@@ -356,7 +387,8 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
     :param env: Environment to read; defaults to ``os.environ``.
     :param before_launch: Called with the resolved binary before agy is
         executed; a returned reason stops preflight as ``not-ready``.
-    :returns: ``{"status", "agyPath", "agyVersion", "source", "shimPath", "reason"}``.
+    :returns: ``{"status", "agyPath", "agyVersion", "source", "shimPath", "reason",
+        "commands"}``. ``commands`` is ``None`` until the binary is fingerprinted.
     """
     out: dict[str, object] = {
         "status": "ok",
@@ -365,6 +397,7 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
         "source": None,
         "shimPath": str(shim_path()),
         "reason": "ready",
+        "commands": None,
     }
     try:
         resolved = resolve_agy(env)
@@ -392,6 +425,7 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
         reason = f"agy binary changed or disappeared during preflight: {exc}"
         out.update(status="not-ready", reason=reason)
         return out
+    out["commands"] = commands_supported(fp)
     supported, note = support_status(fp)
     if not supported:
         reason = f"agy {version} has not been validated; run `agy-hp validate`"

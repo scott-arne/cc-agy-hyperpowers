@@ -95,3 +95,28 @@ def test_binary_vanishing_after_version_is_not_ready(
     out = locate.preflight()
     assert out["status"] == "not-ready"
     assert "disappeared" in str(out["reason"])
+
+
+def test_preflight_reports_commands(fake_agy: Path) -> None:
+    assert locate.preflight()["commands"] is False
+    locate.record_validated(locate.fingerprint(str(fake_agy), "1.5.8"), profiles=("commands",))
+    assert locate.preflight()["commands"] is True
+
+
+def test_preflight_commands_is_null_without_a_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGY_BIN", str(tmp_path / "nope"))
+    assert locate.preflight()["commands"] is None
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_preflight_commands_is_null_when_fingerprinting_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def vanished(_path: str, _version: str) -> locate.Fingerprint:
+        msg = "gone"
+        raise FileNotFoundError(msg)
+
+    monkeypatch.setattr(locate, "fingerprint", vanished)
+    assert locate.preflight()["commands"] is None
