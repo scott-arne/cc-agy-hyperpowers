@@ -93,6 +93,15 @@ def _exists(real_root: str, rel: str) -> bool:
     return True
 
 
+def _is_reserved(rel: str) -> bool:
+    return rel == TMP_NAME or rel.startswith(TMP_NAME + "/")
+
+
+def _reserved_name() -> CopyError:
+    msg = f"the project has an entry named {TMP_NAME}, which the commands profile needs"
+    return CopyError(_USAGE, msg)
+
+
 def _entry(real_root: str, rel: str, patterns: Sequence[str]) -> tuple[Optional[_Entry], bool]:
     """Return the entry to copy for ``rel`` and whether a Read rule covers it."""
     src = os.path.join(real_root, rel)
@@ -262,10 +271,9 @@ def make_copy(project_root: Path, run_dir: Path, patterns: Optional[Sequence[str
     listed = list(dict.fromkeys(p.rstrip("/") for p in gitdiff.list_worktree(project_root)))
     # Only an entry that exists conflicts with the copy's temporary directory;
     # a tracked one deleted from the working tree is skipped like any other.
-    present = (p for p in listed if p == TMP_NAME or p.startswith(TMP_NAME + "/"))
+    present = (p for p in listed if _is_reserved(p))
     if any(_exists(real_root, p) for p in present):
-        msg = f"the project has an entry named {TMP_NAME}, which the commands profile needs"
-        raise CopyError(_USAGE, msg)
+        raise _reserved_name()
     entries: list[_Entry] = []
     covered: list[str] = []
     for rel in listed:
@@ -274,6 +282,11 @@ def make_copy(project_root: Path, run_dir: Path, patterns: Optional[Sequence[str
             covered.append(rel)
         elif entry is not None:
             entries.append(entry)
+    # The pre-check and the scan are separate looks at the file system, so a
+    # reserved path that reappeared in between is caught here from the scan's
+    # own lstat result, before the workspace exists.
+    if any(_is_reserved(rel) for rel in (*covered, *(e.rel for e in entries))):
+        raise _reserved_name()
     if covered and not entries:
         msg = "Claude Read rules deny every file in the project"
         raise CopyError(_USAGE, msg)

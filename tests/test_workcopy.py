@@ -312,3 +312,28 @@ def test_an_agy_hp_tmp_entry_refuses_whatever_the_read_rules_say(repo: Path, run
         workcopy.make_copy(repo, run_dir, _patterns(repo, "Read(./.agy-hp-tmp)"))
     assert info.value.status == "usage-error"
     assert not (run_dir / "workspace").exists()
+
+
+def test_an_agy_hp_tmp_that_reappears_after_the_name_check_is_a_usage_error(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / ".agy-hp-tmp").write_text("x\n")
+    _git(repo, "add", ".agy-hp-tmp")
+    _git(repo, "commit", "-q", "-m", "tmp")
+    (repo / ".agy-hp-tmp").unlink()
+    real = workcopy._exists
+
+    def recreate_after_check(real_root: str, rel: str) -> bool:
+        found = real(real_root, rel)
+        if rel == ".agy-hp-tmp":
+            (repo / ".agy-hp-tmp").write_text("x\n")
+        return found
+
+    monkeypatch.setattr(workcopy, "_exists", recreate_after_check)
+    with pytest.raises(workcopy.CopyError) as info:
+        workcopy.make_copy(repo, run_dir, [])
+    assert (info.value.status, info.value.reason) == (
+        "usage-error",
+        "the project has an entry named .agy-hp-tmp, which the commands profile needs",
+    )
+    assert not (run_dir / "workspace").exists()
