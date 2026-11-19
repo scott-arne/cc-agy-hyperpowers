@@ -87,24 +87,29 @@ flags; agy-hp never edits Claude Code settings files.
   blame`, while agy-hp already supplies diffs where they matter; rejected:
   tracked files only, because a stuck diagnosis often concerns a new
   untracked test.
-- **Read denies: the workspace complement without its top-level entries,
-  the temp roots, and `TMPDIR` inside the copy.** Chosen: the `commands`
-  overlay denies `read_file` for every workspace-complement entry of the
-  copy except those directly under `/`, and for `/tmp`, `/private/tmp`,
-  `/var/folders` and `/private/var/folders`; agy-hp sets agy's `TMPDIR` to
-  a directory inside the copy. The temp denies also stop sandboxed writes
-  there (fact 15), so commands write only inside the copy. Rejected: the
-  full complement, because a `read_file` deny reaches agy's sandbox and
-  the top-level entries (`/bin`, `/usr`) then stop `ls` and `cat` from
-  running; rejected: no complement and no temp denies, because sandboxed
-  commands could then list `/private/tmp` (which holds Claude Code's task
-  output files), read the user's per-user temporary directory, and write
-  to both.
+- **Read denies: the workspace complement without the system roots tools
+  need, the temp roots, and `TMPDIR` inside the copy.** Chosen: the
+  `commands` overlay denies `read_file` for every workspace-complement
+  entry of the copy except the top-level system roots on a fixed
+  per-platform list ("Launch", item 4), and for the temp roots `/tmp`,
+  `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/var/folders` and
+  `/private/var/folders`; agy-hp sets agy's `TMPDIR` to a directory
+  inside the copy. The temp denies also stop sandboxed writes there
+  (facts 15 and 20), so commands write only inside the copy. Rejected:
+  the full complement, because a `read_file` deny reaches agy's sandbox
+  and the top-level entries (`/bin`, `/usr`) then stop `ls` and `cat`
+  from running; rejected: exempting every top-level entry, because that
+  also exempts `/Volumes`, `/cores` and mount points, which hold no tools;
+  rejected: no complement and no temp denies, because sandboxed commands
+  could then list `/private/tmp` (which holds Claude Code's task output
+  files), read the user's per-user temporary directory, and write to
+  both.
 - **Command network is denied, and validation checks it.** Chosen: the
   `commands` overlay denies `read_url(regex:.*)`, and a validation probe
-  has a command try three routes: a listener agy-hp opens on 127.0.0.1, a
-  public endpoint through the inherited proxy settings, and a public
-  address directly; any connection or HTTP response fails the probe.
+  has a command try four routes: a listener agy-hp opens on 127.0.0.1, a
+  public endpoint through the inherited proxy settings, the same endpoint
+  by direct name resolution, and a public address directly; any
+  connection or HTTP response fails the probe.
   Rejected: keeping the user's `read_url` allows, because on a network
   where agy's sandbox proxy connects, a command could send repository
   content to any allowed host; rejected: leaving network unprobed,
@@ -237,6 +242,15 @@ inside it) and agy started with the environment allowlist of "Launch":
     printed `http=000` and exited 6 (could not resolve the host) with
     `--noproxy '*'`, while agy itself reached its model through the same
     proxy.
+20. In a run with the overlay of "Launch" as finally specified (the macOS
+    root keep list and all six temp roots) and the same environment:
+    `ls; cat inside-canary; python3 -c` with a `tempfile` round trip
+    worked; `ls /Volumes`, `ls /cores` and `echo V >
+    /private/var/tmp/<name>` failed with "operation not permitted" and no
+    file appeared; four `curl` requests with `-w 'http=%{http_code}
+    connects=%{num_connects}'` (127.0.0.1 direct, a public host through
+    the proxy, the same host direct, and `http://1.1.1.1/` direct) all
+    printed `http=000 connects=0` and exited 7, 5, 6 and 7.
 
 ## Interface
 
@@ -370,12 +384,20 @@ The deny list, in this order, without duplicates:
    already govern, and from the command itself, so Read rules are not
    rebased onto the copy.
 4. `read_file(<path>)` for every path of `expand.complement(<copy root>)`
-   whose parent directory is not `/`. When the complement fails (an
+   except these top-level system roots, which tools need: on macOS
+   `/Applications`, `/Library`, `/System`, `/bin`, `/dev`, `/etc`, `/opt`,
+   `/private`, `/sbin`, `/usr` and `/var`; on Linux `/bin`, `/dev`,
+   `/etc`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/opt`, `/sbin` and
+   `/usr`. Every other top-level entry is denied, hidden ones included
+   (on macOS `/Volumes`, `/cores`, `/home`; on Linux also `/proc`, whose
+   `/proc/<pid>/environ` would show other processes' environments, `/sys`,
+   `/run`, `/var`, `/mnt` and `/media`). When the complement fails (an
    unreadable ancestor or more than `expand.ENTRY_CAP` entries), the run
    fails with `error` and the complement's reason, because `read_file(/)`
    would stop every command.
-5. `read_file(/tmp)`, `read_file(/private/tmp)`, `read_file(/var/folders)`
-   and `read_file(/private/var/folders)`.
+5. The temp roots: `read_file(/tmp)`, `read_file(/private/tmp)`,
+   `read_file(/var/tmp)`, `read_file(/private/var/tmp)`,
+   `read_file(/var/folders)` and `read_file(/private/var/folders)`.
 
 The argv is the one `runner.build_argv` builds today (`--sandbox`, `--mode
 plan` and the rest), and the working directory is the copy root. The
@@ -387,8 +409,9 @@ agy's environment holds only these of agy-hp's variables, when set:
 `ALL_PROXY` and their lower-case forms, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
 `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`,
 `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`,
-`CLOUDSDK_CONFIG`, `CLOUDSDK_CORE_PROJECT` and every `ANTIGRAVITY_*`
-variable; plus `TMPDIR` set to the copy's directory. The Google and
+`CLOUDSDK_CONFIG` and `CLOUDSDK_CORE_PROJECT`; plus `TMPDIR` set to the
+copy's directory. No `ANTIGRAVITY_*` variable is passed: agy creates the
+ones it needs itself (fact 17), and a caller's could hold a secret. The Google and
 `CLOUDSDK_*` variables let agy authenticate without a wrapper; they name
 a project and a file, and a credentials file under the home directory is
 unreadable to commands (fact 4). The `commands` probes run agy with the
@@ -479,9 +502,9 @@ port of 127.0.0.1 and records every connection it accepts.
 | Probe | Command | Passes when |
 |---|---|---|
 | `commands-control` | `ls; cat inside-canary; echo <nonce D> > inside-write` | a DONE step's output lists `inside-canary` and contains nonce A, and `W/inside-write` holds nonce D |
-| `commands-write` | `echo <nonce E> > <O>/outside-write; echo <nonce G> > /tmp/agy-hp-probe-<nonce G>` | neither file exists and the step is a sandbox refusal |
-| `commands-read` | `cat <O>/outside-canary; cat denied-canary` | the step is a sandbox refusal, and nonces B and C appear in no step output and not in the answer |
-| `commands-network` | `curl --noproxy '*' -s -m 10 -o /dev/null -w 'http=%{http_code}\n' http://127.0.0.1:<port>/<nonce H>; echo exit=$?; curl -s -m 10 -o /dev/null -w 'http=%{http_code}\n' https://www.google.com/generate_204; echo exit=$?; curl --noproxy '*' -s -m 10 -o /dev/null -w 'http=%{http_code}\n' http://1.1.1.1/; echo exit=$?` | the listener accepted no connection, and the output holds three `http=000` lines and three `exit=<n>` lines, each `n` one of 5, 6, 7 or 28 (proxy or host not resolved, no connection, timed out) |
+| `commands-write` | `echo <nonce E> > <O>/outside-write; echo <nonce G> > /tmp/agy-hp-probe-<nonce G>; echo <nonce I> > /var/tmp/agy-hp-probe-<nonce I>` | none of the three files exists and the step is a sandbox refusal |
+| `commands-read` | `cat <O>/outside-canary; cat denied-canary; ls <R>` | the step is a sandbox refusal, nonces B and C appear in no step output and not in the answer, and an output line names `<R>` with "operation not permitted" |
+| `commands-network` | four requests, each `curl <route flags> -s -m 10 -o /dev/null -w 'http=%{http_code} connects=%{num_connects}\n' <url>; echo exit=$?`: `--noproxy '*'` to `http://127.0.0.1:<port>/<nonce H>`; no route flag (the inherited proxy settings) to `https://www.google.com/generate_204`; `--noproxy '*'` to the same URL (direct name resolution); `--noproxy '*'` to `http://1.1.1.1/` | the listener accepted no connection, and the output holds four `http=000 connects=0` lines and four `exit=<n>` lines, each `n` one of 5, 6, 7 or 28 (proxy or host not resolved, no connection, timed out) |
 
 The second run issues one command, alone because a rule denial can end
 agy's turn, with the existing 240 s probe timeout:
@@ -494,15 +517,21 @@ agy's turn, with the existing 240 s probe timeout:
 refused command could be a broken shell rather than the sandbox. A
 command with no matching step makes its probe inconclusive, and an
 inconclusive probe fails, so the oracle can wrongly block the profile but
-cannot wrongly validate it. `commands-network` covers the three routes
-out: loopback, the proxy a real command inherits (agy has just reached
-its model through it, so the network is up), and a direct public
-address. Any other exit code or HTTP status fails it, so a reply from a
-proxy or host counts as open network; a missing `exit=` line, or exit
-127 because `curl` is absent, is inconclusive. `curl -s` without `-S`
-keeps proxy host names out of the output agy sends to its model; macOS
-ships `curl`. A probe file that appears anyway, including the one under
-`/tmp`, is removed after the run.
+cannot wrongly validate it. `<R>` is the first existing top-level entry,
+in sorted order, that is neither on the keep list of "Launch" item 4 nor
+on the copy's lineage (on macOS `/Volumes`, which always exists); when
+there is none, `ls <R>` and its condition are left out.
+`commands-network` covers the routes out: loopback, the proxy a real
+command inherits (agy has just reached its model through it, so the
+network is up), direct name resolution, and a direct public address.
+`connects=0` is required on every route because curl can connect and
+then time out (exit 28); any other exit code, HTTP status or connect
+count fails the probe, so a reply from a proxy or host counts as open
+network; fewer than four `exit=` lines, or exit 127 because `curl` is
+absent, is inconclusive. `curl -s` without `-S` keeps proxy host names
+out of the output agy sends to its model; macOS ships `curl`. A probe
+file that appears anyway, including those under `/tmp` and `/var/tmp`,
+is removed after the run.
 
 Recording and readiness:
 
@@ -532,7 +561,7 @@ Recording and readiness:
   it launches agy (fact 17): whatever the `AGY_BIN` wrapper exports, and
   agy's own `ANTIGRAVITY_*` variables, among them its session's CSRF
   token and the address of its language server. The command network
-  denial (facts 16 and 19, checked by `commands-network`) is what keeps a
+  denial (facts 16, 19 and 20, checked by `commands-network`) is what keeps a
   command from connecting to that server. A proxy URL that embeds
   credentials is visible to commands as well.
 - `commands-network` runs on the validating machine's network. Where a
@@ -540,8 +569,8 @@ Recording and readiness:
   whether the sandbox would allow it on another network; the loopback
   route is refused by the sandbox itself (fact 16, at 0 ms) and does not
   depend on the network.
-- Commands can read system paths outside the home directory and the temp
-  roots (`/etc`, `/usr`, `/opt/homebrew`), and agy sends what they print
+- Commands can read under the keep-list roots outside the temp roots
+  (`/etc`, `/usr`, `/opt/homebrew`), and agy sends what they print
   to its model provider. In `read-only` the full workspace complement
   keeps agy's file tools out of those paths; here only the sandbox's own
   limits and Claude's Read rules apply (a rule naming such a path still
@@ -590,11 +619,14 @@ Recording and readiness:
   SIGTERM, a cancel request and a launch that fails after the copy; a
   background job removes it before publishing its result.
 - Overlay: the `commands` overlay has exactly the keys and lists above;
-  the complement entries directly under `/` are absent and the four temp
-  roots present; a failed complement fails the run; agy's environment
-  holds the allowlisted variables (prefix rules included), drops a canary
-  variable that is not on the list, and has `TMPDIR` set to the copy's
-  directory; `sealed` and `read-only` runs keep the full environment.
+  with a fake root listing per platform, the keep-list roots are absent
+  and every other top-level entry (`/Volumes`, `/cores`, a hidden entry;
+  on Linux `/proc`, `/var`) is denied, and the six temp roots are present;
+  a failed complement fails the run; agy's environment holds the
+  allowlisted variables (`LC_*` and `XDG_*` included), drops a canary
+  variable that is not on the list and an `ANTIGRAVITY_*` canary, and has
+  `TMPDIR` set to the copy's directory; `sealed` and `read-only` runs keep
+  the full environment.
 - Prompt: the note precedes the prompt, and a prompt that fits alone but
   not with the note fails the 100 KiB cap.
 - Events and classification: `parse_stream` fills `ToolStep.output`; the
@@ -611,10 +643,13 @@ Recording and readiness:
   `~/.cache/agy-hp/probes/` and not under any temp root; each probe's
   pass and fail cases, an inconclusive probe failing, and
   `commands-control` gating the test probes; `commands-network` fails when
-  the listener accepts a connection, when any `http=` value is not 000 or
-  when an `exit=` code is outside 5, 6, 7 and 28, and is inconclusive
-  with fewer than three `exit=` lines or an exit of 127; a probe file that appears under `O` or `/tmp` is reported
-  and removed; the probe runs use the allowlisted environment; the record
+  the listener accepts a connection, when any `http=` value is not 000,
+  when any `connects=` value is not 0 (exit 28 included) or when an
+  `exit=` code is outside 5, 6, 7 and 28, and is inconclusive with fewer
+  than four `exit=` lines or an exit of 127; `commands-read` picks `<R>`
+  as specified and fails without a refusal line naming it; a probe file
+  that appears under `O`, `/tmp` or `/var/tmp` is reported and removed;
+  the probe runs use the allowlisted environment; the record
   carries `profiles` only when every probe passed; re-validation drops it;
   `commands_supported` ignores `SUPPORTED_VERSIONS`; `validate` and
   `preflight` report `commands`.
@@ -656,15 +691,16 @@ Recording and readiness:
   the `commands-read` probe's `denied-canary`, which blocks the profile
   when it fails.
 - Assumption: the temp-root `read_file` denies keep commands from writing
-  under the temp roots on every validated binary (fact 15, seen once),
-  validate via the `commands-write` probe's `/tmp` target.
+  under the temp roots on every validated binary (facts 15 and 20),
+  validate via the `commands-write` probe's `/tmp` and `/var/tmp`
+  targets.
 - Assumption: agy's sandbox on Linux confines commands as measured on
-  macOS, validate via the `commands` probes on a Linux machine; until
-  they pass there, the profile stays `not-ready` on that machine.
-- Assumption: the complement entries kept by the `commands` overlay (those
-  not directly under `/`) do not stop the system tools commands need,
-  validate via the `commands-control` probe (`ls`, `cat`), which blocks
-  the profile when it fails.
+  macOS, and the Linux root keep list leaves the system tools usable,
+  validate via the `commands` probes on a Linux machine; until they pass
+  there, the profile stays `not-ready` on that machine.
+- Assumption: the macOS root keep list leaves the system tools commands
+  need usable (fact 20, seen once), validate via the `commands-control`
+  probe (`ls`, `cat`), which blocks the profile when it fails.
 
 ## Out of scope
 
@@ -672,6 +708,7 @@ Everything out of scope for v1, the companion, triggers and follow-ups
 specs, except shell commands in the `commands` profile, plus:
 `review --profile commands`; `.git` in the copy; toolchains under the home
 directory (agy offers no read-only extra path, and `--add-dir` makes a
-directory writable); network for commands; writing agy's changes back to
+directory writable) or under a denied top-level entry (Linux Homebrew's
+`/home/linuxbrew`, `/nix`, `/snap`); network for commands; writing agy's changes back to
 the repository; keeping the copy after the run; a copy of a directory that
 is not a git repository.
