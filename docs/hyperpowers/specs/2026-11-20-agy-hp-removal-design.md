@@ -107,6 +107,15 @@ command may have changed and reports whether it is gone.
 5. It retries `shutil.rmtree(path, ignore_errors=True)` once and returns
    whether `path` is gone (by `lstat`).
 
+`remove_tree` never raises `OSError` or `NotImplementedError`. In steps
+3 and 4, a failure of the `lstat`, of opening the parent, of the root
+chmod or of the walk itself ends the permission pass and goes straight
+to step 5; a failure of one directory's chmod skips only that directory.
+The parent descriptor is closed on every path. So a pass that changes
+nothing (for example every chmod raising `NotImplementedError`) leaves
+the retry to fail, and the call returns False with the tree in place.
+Callers therefore need no exception handling of their own for removal.
+
 Every chmod goes through a directory descriptor with nofollow, so a link
 swapped in anywhere in the tree cannot redirect it to anything outside.
 A symlink in `dirs` (Python 3.9's fwalk lists links to directories there;
@@ -145,13 +154,22 @@ removed; an entry that is not removed does not stop the others.
 - `commands_probes.prune_probes(now=None) -> int` makes the same checks
   and returns `fsafe.prune_dirs(probes_root(), PROBE_NAME_RE,
   runner.PRUNE_AGE_S, now)`, where `PROBE_NAME_RE` is
-  `^commands-[a-z0-9_]{8}$`, the names `tempfile.mkdtemp(prefix=
-  "commands-")` produces.
+  `^commands-[A-Za-z0-9_]{1,64}$`. That covers the names
+  `tempfile.mkdtemp(prefix="commands-")` produces without depending on
+  the length or alphabet of its suffix, which tempfile does not document;
+  the root is private to agy-hp, so the wider pattern matches nothing
+  else.
 - `cli._dispatch` calls `commands_probes.prune_probes()` in the
   `validate` branch before `probes.validate_binary`, inside
   `contextlib.suppress(OSError, fsafe.UnsafePathError)` like the run
-  prune. A concurrent `validate` cannot lose its directory: a validate
-  takes minutes, and only directories older than seven days go.
+  prune. A concurrent `validate` keeps its directory as long as it has
+  been running for less than seven days by the wall clock. Its agy runs
+  are bounded by `probes.PROBE_TIMEOUT_S` and the watchdog, so it ends in
+  minutes; only a machine suspended for days mid-validate, or a clock
+  moved forward by days, could make a live probe directory look old. The
+  run prune carries the same residual (`runner.MAX_TIMEOUT_S` is kept
+  under `PRUNE_AGE_S` for the same reason), and the cost of hitting it is
+  one failed `validate`, which the user reruns.
 
 ## The descriptions say read-only by default
 
@@ -194,8 +212,24 @@ teardown, so pytest can remove its temporary directories.
   fresh one, a non-matching name, and a symlink with a matching name are
   kept.
 - `validate`: the CLI calls `prune_probes` before `validate_binary`.
-- The manifests: each description mentions `--commands` and does not
-  start with "Read-only".
+- The descriptions: the `plugin.json` description and the marketplace
+  plugin entry's description each contain `/agy-hp:ask --commands`; those
+  two, the marketplace top-level description and the `pyproject.toml`
+  description each contain "read-only by default" and none starts with
+  "Read-only".
+
+## Release
+
+The slice ships as 0.5.1, a patch release: it fixes behaviour and adds
+no interface. The version moves only through `vrzn -y bump patch`, which
+updates the four locations configured in `[tool.vrzn]`: `pyproject.toml`,
+`plugins/agy-hp/.claude-plugin/plugin.json`, and the metadata and plugin
+entry versions in `.claude-plugin/marketplace.json`; afterwards
+`vrzn get` shows 0.5.1 in all four. The bump comes after the full suite, mypy and ruff pass
+outside the sandbox and a live `validate` from the repository reports
+`"commands": true` with the probes root empty afterwards; the plugin
+update and a Claude Code restart follow it, then the manual acceptance
+below.
 
 ## Manual acceptance
 
