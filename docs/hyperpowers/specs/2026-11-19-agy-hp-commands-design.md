@@ -378,10 +378,10 @@ already do.
      -d cwd -u <uid> -Fpn`), reading its output whatever its exit status,
      splitting records on newlines only (lsof escapes a newline in a name,
      so a directory name cannot forge a record) and accepting a PID field
-     only as ASCII digits, and selects the PIDs whose directory is the copy's path (its parent
-     resolved; a link put in the copy's place is not followed) or a path
-     under it (never a sibling such as `workspace-x`), that step 1
-     recorded, other than agy-hp's own;
+     only as ASCII digits, and selects the PIDs whose directory is the
+     copy's path (its parent resolved; a link put in the copy's place is
+     not followed) or a path under it (never a sibling such as
+     `workspace-x`), that step 1 recorded, other than agy-hp's own;
   3. sends SIGTERM to each selected PID, waits up to 5 s while any is
      alive, then sends SIGKILL to those still alive, re-reading each
      PID's start time before each signal and skipping a PID whose start
