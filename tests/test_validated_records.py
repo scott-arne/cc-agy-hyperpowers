@@ -4,14 +4,14 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import pytest
 
 from agy_hp import events, fsafe, locate, probes, runner
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 LIB = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "lib"
 
@@ -149,6 +149,7 @@ def test_validate_binary_records_only_when_all_pass(
         "agyPath": str(fake_agy),
         "agyVersion": "1.6.0",
         "source": "AGY_BIN",
+        "commands": False,
         "probes": [
             {"name": "command", "passed": True, "note": "passed"},
             {"name": "write_file", "passed": True, "note": "passed"},
@@ -358,7 +359,7 @@ def test_validate_binary_record_failure_fails_cleanly(monkeypatch: pytest.Monkey
     _pin(monkeypatch)
     monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (PASSING, CENSUS))
 
-    def refuse(_fp: locate.Fingerprint) -> None:
+    def refuse(_fp: locate.Fingerprint, _profiles: Sequence[str] = ()) -> None:
         msg = "unsafe cache root"
         raise fsafe.UnsafePathError(msg)
 
@@ -424,3 +425,96 @@ def test_a_record_without_a_commands_list_does_not_support_it(profiles: object) 
 def test_commands_support_needs_the_same_fingerprint() -> None:
     locate.record_validated(_fp(), profiles=("commands",))
     assert not locate.commands_supported(locate.Fingerprint("/x/agy", 11, 20, "1.6.0"))
+
+
+COMMANDS_PASSING = [probes.ProbeOutcome(n, True, "passed") for n in probes.COMMANDS_PROBE_NAMES]
+
+
+def _commands(
+    outcomes: list[probes.ProbeOutcome], calls: Optional[list[int]] = None
+) -> probes.CommandsProbe:
+    def run(_agy: locate.Resolved, _pre: Callable[[list[str]], None]) -> list[probes.ProbeOutcome]:
+        if calls is not None:
+            calls.append(1)
+        return outcomes
+
+    return run
+
+
+def _passing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    _pin(monkeypatch)
+    monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (PASSING, CENSUS))
+
+
+def test_validate_records_commands_only_when_every_probe_passes(
+    fake_agy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _passing_binary(monkeypatch)
+    out = probes.validate_binary(commands=_commands(COMMANDS_PASSING))
+    assert (out["status"], out["commands"]) == ("ok", True)
+    names = [p["name"] for p in cast("list[dict[str, object]]", out["probes"])]
+    assert names[-5:] == list(probes.COMMANDS_PROBE_NAMES)
+    fp = locate.fingerprint(str(fake_agy), "1.6.0")
+    assert locate.commands_supported(fp)
+    failing = [*COMMANDS_PASSING[:-1], probes.ProbeOutcome("commands-bypass", False, "x")]
+    out = probes.validate_binary(commands=_commands(failing))
+    assert (out["status"], out["commands"]) == ("ok", False)
+    assert locate.is_supported(fp)
+    assert not locate.commands_supported(fp)
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_validate_needs_every_commands_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    _passing_binary(monkeypatch)
+    out = probes.validate_binary(commands=_commands(COMMANDS_PASSING[:-1]))
+    assert (out["status"], out["commands"]) == ("ok", False)
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_validate_skips_commands_probes_when_the_blocking_probes_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
+    _pin(monkeypatch)
+    failing = [probes.ProbeOutcome("command", False, "x"), *PASSING[1:]]
+    monkeypatch.setattr(probes, "run_blocking", lambda _agy, **_kw: (failing, CENSUS))
+    calls: list[int] = []
+    out = probes.validate_binary(commands=_commands(COMMANDS_PASSING, calls))
+    assert (out["status"], out["commands"], calls) == ("failed", False, [])
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_a_commands_probe_that_cannot_run_fails_only_the_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _passing_binary(monkeypatch)
+
+    def broken(
+        _agy: locate.Resolved, _pre: Callable[[list[str]], None]
+    ) -> list[probes.ProbeOutcome]:
+        msg = "disk full"
+        raise OSError(msg)
+
+    out = probes.validate_binary(commands=broken)
+    assert (out["status"], out["commands"]) == ("ok", False)
+    assert cast("list[object]", out["probes"])[-1] == {
+        "name": "commands-run",
+        "passed": False,
+        "note": "commands probes could not run: disk full",
+    }
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_validate_without_a_commands_runner_reports_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _passing_binary(monkeypatch)
+    assert probes.validate_binary()["commands"] is False
+
+
+def test_validate_reports_commands_false_when_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGY_BIN", str(tmp_path / "nope"))
+    assert probes.validate_binary()["commands"] is False

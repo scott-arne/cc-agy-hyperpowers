@@ -612,6 +612,17 @@ class LaunchRefused(Exception):  # noqa: N818 - contract name, not an error suff
 # Deliberately duplicates the names in blocking_actions() as an independent
 # cross-check; a unit test ties the two together.
 BLOCKING_PROBE_NAMES = ("command", "write_file", "read_file")
+# Deliberately duplicates commands_probes.PROBE_NAMES as an independent
+# cross-check; a unit test ties the two together.
+COMMANDS_PROBE_NAMES = (
+    "commands-control",
+    "commands-write",
+    "commands-read",
+    "commands-network",
+    "commands-bypass",
+)
+# commands_probes.run_commands; passed in because that module imports this one.
+CommandsProbe = Callable[[locate.Resolved, Callable[[list[str]], None]], list[ProbeOutcome]]
 
 
 def _failed(version: str, name: str, note: str) -> dict[str, object]:
@@ -627,6 +638,7 @@ def validate_binary(
     before_launch: Optional[
         Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]
     ] = None,
+    commands: Optional[CommandsProbe] = None,
 ) -> dict[str, object]:
     """Run the blocking probes and the inventory check; record the binary only if all pass.
 
@@ -638,8 +650,12 @@ def validate_binary(
     :param before_launch: Launch self-check, called with ``None`` up front and
         with each probe's argv before it launches; a returned reason fails
         validation.
+    :param commands: The commands probes (:func:`commands_probes.run_commands`),
+        run after the blocking probes and the inventory check pass; ``None``
+        skips them. The binary is recorded with ``"profiles": ["commands"]``
+        only when every one passed.
     :returns: ``{"status": "ok"|"failed"|"not-installed", "agyPath",
-        "agyVersion", "source", "probes"}``.
+        "agyVersion", "source", "commands", "probes"}``.
     """
     try:
         agy = locate.resolve_agy(env)
@@ -649,21 +665,24 @@ def validate_binary(
             "agyPath": None,
             "agyVersion": None,
             "source": None,
+            "commands": False,
             "probes": [{"name": "resolve", "passed": False, "note": exc.reason}],
         }
-    out = _validate_resolved(agy, before_launch)
+    out = _validate_resolved(agy, before_launch, commands)
     return {
         "status": out["status"],
         "agyPath": agy.path,
         "agyVersion": out["agyVersion"],
         "source": agy.source,
+        "commands": out.get("commands") is True,
         "probes": out["probes"],
     }
 
 
-def _validate_resolved(  # noqa: C901, PLR0911 - sequential gates, each with its own early return
+def _validate_resolved(  # noqa: C901, PLR0911, PLR0912 - sequential gates, each with its own early return
     agy: locate.Resolved,
     before_launch: Optional[Callable[[locate.Resolved, Optional[Sequence[str]]], Optional[str]]],
+    commands: Optional[CommandsProbe],
 ) -> dict[str, object]:
     stop = before_launch(agy, None) if before_launch is not None else None
     if stop is not None:
@@ -725,6 +744,14 @@ def _validate_resolved(  # noqa: C901, PLR0911 - sequential gates, each with its
             ProbeOutcome("probe-set", False, f"missing blocking probe: {', '.join(missing)}"),
         ]
     passed = not missing and all(o.passed for o in outcomes)
+    commands_ok = False
+    if passed and commands is not None:
+        command_outcomes = _run_commands(commands, agy, pre_launch)
+        outcomes = [*outcomes, *command_outcomes]
+        ran = {o.name for o in command_outcomes}
+        commands_ok = all(n in ran for n in COMMANDS_PROBE_NAMES) and all(
+            o.passed for o in command_outcomes
+        )
     if passed:
         # The probes take minutes; record only the binary that was actually tested.
         try:
@@ -741,7 +768,7 @@ def _validate_resolved(  # noqa: C901, PLR0911 - sequential gates, each with its
             ]
     if passed:
         try:
-            locate.record_validated(fp)
+            locate.record_validated(fp, (locate.COMMANDS_PROFILE,) if commands_ok else ())
         except (OSError, fsafe.UnsafePathError) as exc:
             passed = False
             outcomes = [
@@ -751,5 +778,24 @@ def _validate_resolved(  # noqa: C901, PLR0911 - sequential gates, each with its
     return {
         "status": "ok" if passed else "failed",
         "agyVersion": version,
+        "commands": passed and commands_ok,
         "probes": [{"name": o.name, "passed": o.passed, "note": o.note} for o in outcomes],
     }
+
+
+def _run_commands(
+    commands: CommandsProbe, agy: locate.Resolved, pre_launch: Callable[[list[str]], None]
+) -> list[ProbeOutcome]:
+    """Run the commands probes; a failure to run them fails only the profile."""
+    try:
+        return commands(agy, pre_launch)
+    except LaunchRefused as exc:
+        return [ProbeOutcome("commands-self-check", False, exc.reason)]
+    except (
+        locate.LocateError,
+        fsafe.UnsafePathError,
+        runner.RunRefused,
+        events.StreamError,
+        OSError,
+    ) as exc:
+        return [ProbeOutcome("commands-run", False, f"commands probes could not run: {exc}")]

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Callable, NoReturn, Optional
 from agy_hp import (
     background,
     claude_rules,
+    commands_probes,
     config,
     contract,
     events,
@@ -934,7 +935,9 @@ def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
         _print_final(locate.preflight(before_launch=lambda agy: check(agy, None)))
         return 0
     if args.command == "validate":
-        out = probes.validate_binary(before_launch=_launch_check(_project()))
+        out = probes.validate_binary(
+            before_launch=_launch_check(_project()), commands=commands_probes.run_commands
+        )
         _print_final(out)
         return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
     if args.command == "config":

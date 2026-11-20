@@ -378,3 +378,7 @@ def test_an_agy_error_explains_an_inconclusive_probe(monkeypatch: pytest.MonkeyP
     control = cp.run_commands(AGY, lambda _argv: None)[0]
     assert control.note.startswith("inconclusive: no completed step ran the control command")
     assert "agy reported: authentication failed" in control.note
+
+
+def test_probe_names_agree_with_the_validator() -> None:
+    assert cp.PROBE_NAMES == probes.COMMANDS_PROBE_NAMES

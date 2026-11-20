@@ -14,12 +14,14 @@ import pytest
 
 from agy_hp import (
     cli,
+    commands_probes,
     events,
     expand,
     fsafe,
     globmatch,
     guards,
     locate,
+    probes,
     readcheck,
     review_schema,
     runner,
@@ -1292,3 +1294,31 @@ def test_builtin_name_with_dot_slash_is_a_path(
     assert (code, out["status"]) == (0, "ok")
     snapshot = Path(str(out["runDir"])) / "schema.json"
     assert json.loads(snapshot.read_text()) == {"type": "object"}
+
+
+@pytest.mark.usefixtures("project")
+def test_validate_runs_the_commands_probes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake(**kwargs: object) -> dict[str, object]:
+        seen.update(kwargs)
+        return {
+            "status": "ok",
+            "agyPath": None,
+            "agyVersion": None,
+            "source": None,
+            "commands": False,
+            "probes": [],
+        }
+
+    monkeypatch.setattr(probes, "validate_binary", fake)
+    old = os.umask(0o022)
+    os.umask(old)
+    try:
+        assert cli.main(["validate"]) == 0
+    finally:
+        os.umask(old)
+    capsys.readouterr()
+    assert seen["commands"] is commands_probes.run_commands
