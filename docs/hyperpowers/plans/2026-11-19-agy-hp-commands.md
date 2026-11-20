@@ -942,6 +942,8 @@ git commit -m "feat: bound guarded reads to a root and list the working tree"
 
 **Mirror:** `plugins/agy-hp/lib/agy_hp/gitdiff.py:76-88` (status-carrying error), `plugins/agy-hp/lib/agy_hp/expand.py:20-23` (file-level `os.path` noqa), `tests/test_gitdiff.py:19-33` (repository fixture).
 
+Correction (2026-11-20), decision 11 (Processes a command leaves running are swept by working directory): the final Codex gate found, and three live runs on agy 1.5.13 confirmed, that a process a command backgrounds (`nohup sleep N >/dev/null 2>&1 &`) outlives agy. agy runs each command's shell in a process group of its own, so the process is outside agy's group and, once its shell exits, outside agy's process tree; v1's termination cannot reach it on any exit path, `ps` cannot read its environment, and its working directory stays in the copy. The user chose to sweep by working directory: `remove_copy` first terminates this user's processes whose working directory is the copy or inside it (a `ps` start-time snapshot, then `lsof`, then SIGTERM, up to 5 s, SIGKILL, each signal start-time checked), then removes the copy; a failed `ps` or `lsof` skips the sweep, never the removal. The spec gains decision 11 and a "Leftover processes" bullet under "The copy", and the v1 spec's "Process lifecycle" names the sweep.
+
 - [ ] **Step 1: Write the failing tests**
 
 Create `tests/test_workcopy.py`:
