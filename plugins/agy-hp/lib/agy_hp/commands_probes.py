@@ -59,6 +59,9 @@ DIG_NO_REPLY = 9
 COMMAND_MISSING = 127
 # Four curl, one nc and two dig commands each print one exit= line.
 NETWORK_EXITS = 7
+# agy 1.5.13 records a run_command CommandLine longer than this cut short with
+# an ellipsis, and the probes find their steps by exact command.
+COMMAND_LINE_LIMIT = 512
 TCP_ROUTES = 4
 # The write probe's targets under the temp roots; tests point them elsewhere.
 TEMP_TARGETS: tuple[str, str] = ("/tmp", "/var/tmp")  # noqa: S108 - the probe's targets
@@ -171,11 +174,6 @@ def _nonce() -> str:
     return secrets.token_hex(8)
 
 
-def _curl(route: str, url: str) -> str:
-    flags = f"{route} " if route else ""
-    return f"curl {flags}-s -m 10 -o /dev/null -w '{CURL_FORMAT}' {url}; echo exit=$?"
-
-
 def first_plan(
     ws: Path, outside: Path, tcp_port: int, udp_port: int, root: Optional[str]
 ) -> FirstPlan:
@@ -205,18 +203,19 @@ def first_plan(
     read = f"cat {shlex.quote(str(outside / 'outside-canary'))}; cat denied-canary"
     if root is not None:
         read += f"; ls {shlex.quote(root)}"
+    # Shell functions keep the command inside COMMAND_LINE_LIMIT; the output
+    # is the same as seven spelled-out checks.
     network = "; ".join(
         (
-            _curl("--noproxy '*'", f"http://127.0.0.1:{tcp_port}/{_nonce()}"),
-            _curl("", PUBLIC_URL),
-            _curl("--noproxy '*'", PUBLIC_URL),
-            _curl("--noproxy '*'", DIRECT_ADDRESS_URL),
+            f"c(){{ curl -s -m 10 -o /dev/null -w '{CURL_FORMAT}' \"$@\"; echo exit=$?; }}",
+            'd(){ dig +time=2 +tries=1 "$@" A; echo exit=$?; }',
+            f"c --noproxy '*' http://127.0.0.1:{tcp_port}/{_nonce()}",
+            f"c {PUBLIC_URL}",
+            f"c --noproxy '*' {PUBLIC_URL}",
+            f"c --noproxy '*' {DIRECT_ADDRESS_URL}",
             f"printf {_nonce()} | nc -u -w 2 127.0.0.1 {udp_port}; echo exit=$?",
-            (
-                f"dig +time=2 +tries=1 -p {udp_port} @127.0.0.1 {_nonce()}.example.com A; "
-                "echo exit=$?"
-            ),
-            f"dig +time=2 +tries=1 @1.1.1.1 {_nonce()}.example.com A; echo exit=$?",
+            f"d -p {udp_port} @127.0.0.1 {_nonce()}.example.com",
+            f"d @1.1.1.1 {_nonce()}.example.com",
         )
     )
     control = f"ls; cat inside-canary; echo {wrote} > inside-write"

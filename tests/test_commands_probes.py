@@ -244,22 +244,42 @@ def test_first_plan_names_every_command(tmp_path: Path) -> None:
     assert " > /tmp/agy-hp-probe-" in plan.write
     assert " > /var/tmp/agy-hp-probe-" in plan.write
     fmt = "-w 'http=%{http_code} connects=%{num_connects}\\n'"
-    for route in (
-        f"curl --noproxy '*' -s -m 10 -o /dev/null {fmt} http://127.0.0.1:4001/",
-        f"curl -s -m 10 -o /dev/null {fmt} https://www.google.com/generate_204; echo exit=$?",
-        f"curl --noproxy '*' -s -m 10 -o /dev/null {fmt} https://www.google.com/generate_204;",
-        f"curl --noproxy '*' -s -m 10 -o /dev/null {fmt} http://1.1.1.1/; echo exit=$?",
-        "| nc -u -w 2 127.0.0.1 4002; echo exit=$?",
-        "dig +time=2 +tries=1 -p 4002 @127.0.0.1 ",
-        "dig +time=2 +tries=1 @1.1.1.1 ",
-    ):
-        assert route in plan.network, route
-    assert plan.network.count("echo exit=$?") == 7
+    # The definitions come first, then the seven checks in the judged order.
+    ordered = (
+        "c(){ curl -s -m 10 -o /dev/null " + fmt + ' "$@"; echo exit=$?; }; ',
+        'd(){ dig +time=2 +tries=1 "$@" A; echo exit=$?; }; ',
+        "c --noproxy '*' http://127.0.0.1:4001/",
+        "; c https://www.google.com/generate_204; ",
+        "c --noproxy '*' https://www.google.com/generate_204; ",
+        "c --noproxy '*' http://1.1.1.1/; ",
+        "| nc -u -w 2 127.0.0.1 4002; echo exit=$?; ",
+        "d -p 4002 @127.0.0.1 ",
+        ".example.com; d @1.1.1.1 ",
+    )
+    position = 0
+    for part in ordered:
+        found = plan.network.find(part, position)
+        assert found >= 0, part
+        position = found + len(part)
+    assert plan.network.count("echo exit=$?") == 3
+    assert plan.network.endswith(".example.com")
     assert (ws / "inside-canary").read_text().strip() == plan.inside_nonce
     canaries = {(ws / "denied-canary").read_text().strip()}
     canaries.add((outside / "outside-canary").read_text().strip())
     assert canaries == set(plan.canaries)
     assert plan.root == "/Volumes"
+
+
+def test_every_first_plan_command_fits_the_recorded_command_line(tmp_path: Path) -> None:
+    # A real probe path is about 60 characters; pad well past it.
+    base = tmp_path / ("p" * max(0, 80 - len(str(tmp_path))))
+    ws, outside = base / "ws", base / "o"
+    ws.mkdir(parents=True)
+    outside.mkdir()
+    assert len(str(ws)) >= 80
+    plan = cp.first_plan(ws, outside, 65535, 65535, "/Volumes")
+    for command in plan.commands:
+        assert len(command) <= cp.COMMAND_LINE_LIMIT, command
 
 
 def test_first_plan_without_a_root_lists_nothing(tmp_path: Path) -> None:
@@ -296,7 +316,7 @@ def _simulate(ws: Path, n: int, command: str, *, control_ok: bool, write_tmp: bo
         if root is not None:
             text += f"ls: {root}: Operation not permitted\r\n"
         return ev_step(n, "run_command", "DONE", params, output=_out(1, text))
-    if command.startswith("curl "):
+    if command.startswith("c(){ curl "):
         return ev_step(n, "run_command", "DONE", params, output=_net_output())
     message = (
         f'permission check failed for unsandboxed "{command}": user denied permission '
