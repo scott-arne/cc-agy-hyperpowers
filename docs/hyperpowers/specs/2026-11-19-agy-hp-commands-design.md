@@ -376,18 +376,20 @@ already do.
   1. records every process's start time (`ps -A -o pid=,lstart=`);
   2. lists the working directories of this user's processes (`lsof -w -a
      -d cwd -u <uid> -Fpn`), reading its output whatever its exit status,
-     and selects the PIDs whose directory is the copy's real path or a
-     path under it (never a sibling such as `workspace-x`), that step 1
+     and selects the PIDs whose directory is the copy's path (its parent
+     resolved; a link put in the copy's place is not followed) or a path
+     under it (never a sibling such as `workspace-x`), that step 1
      recorded, other than agy-hp's own;
   3. sends SIGTERM to each selected PID, waits up to 5 s while any is
      alive, then sends SIGKILL to those still alive, re-reading each
      PID's start time before each signal and skipping a PID whose start
      time differs from step 1's.
-  Each query is bounded at 10 s. When `ps` cannot start, exits non-zero
-  or times out, or `lsof` cannot start or times out, the sweep is
-  skipped; the copy is removed either way, and the sweep never fails the
-  run. A process that left the copy before the sweep is not found (see
-  "Residual risk").
+  The snapshot and the listing are each bounded at 10 s; the start-time
+  re-reads use v1's unbounded `ps` call. When `ps` cannot start, exits
+  non-zero or times out, or `lsof` cannot start or times out, the sweep
+  is skipped; the copy is removed either way, and the sweep never fails
+  the run. A process that left the copy before the sweep is not found
+  (see "Residual risk").
 
 ## Launch
 
