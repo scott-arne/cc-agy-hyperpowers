@@ -1,6 +1,6 @@
 # Per-run `--settings` overlay with two profiles
 
-- Status: accepted
+- Status: superseded by docs/hyperpowers/decisions/2026-11-19-per-run-overlay-with-three-profiles.md
 - Spec: docs/hyperpowers/specs/2026-11-12-agy-hp-design.md (decision 2)
 - Recorded: 2026-11-15; notes from the branch diff by a subagent at finish; plan docs/hyperpowers/plans/2026-11-13-agy-hp.md removed at finish
 

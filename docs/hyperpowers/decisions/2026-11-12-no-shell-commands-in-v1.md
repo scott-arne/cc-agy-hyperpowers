@@ -1,6 +1,6 @@
 # No shell commands in v1
 
-- Status: accepted
+- Status: superseded by docs/hyperpowers/decisions/2026-11-19-a-commands-profile-that-runs-agy-in-a-sandboxed-copy.md
 - Spec: docs/hyperpowers/specs/2026-11-12-agy-hp-design.md (decision 3)
 - Recorded: 2026-11-15; notes from the branch diff by a subagent at finish; plan docs/hyperpowers/plans/2026-11-13-agy-hp.md removed at finish
 

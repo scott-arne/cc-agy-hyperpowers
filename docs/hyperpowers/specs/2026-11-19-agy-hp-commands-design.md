@@ -1,5 +1,7 @@
 # agy-hp commands profile: agy runs commands in a sandboxed copy of the repository
 
+**Outcome:** implemented 2026-11-20 (2026-11-19-agy-hp-commands.md); 11 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 In the second acceptance run of the `stuck` trigger, agy's read-only
