@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import socket
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -206,6 +207,10 @@ def test_listeners_count_connections_and_datagrams() -> None:
             pass
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.sendto(b"x", ("127.0.0.1", ears.udp_port))
+            # The platform drops a loopback datagram whose sender closes at once.
+            deadline = time.monotonic() + 5
+            while ears.udp_hits < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
     assert (ears.tcp_hits, ears.udp_hits) == (1, 1)
 
 
