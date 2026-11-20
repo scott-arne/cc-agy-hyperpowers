@@ -25,6 +25,8 @@ from agy_hp import (
     readcheck,
     review_schema,
     runner,
+    sandbox,
+    workcopy,
 )
 from conftest import DENY_MESSAGE, ev_init, ev_result, ev_step
 
@@ -1322,3 +1324,284 @@ def test_validate_runs_the_commands_probes(
         os.umask(old)
     capsys.readouterr()
     assert seen["commands"] is commands_probes.run_commands
+
+
+COMMANDS_NOTE_HEAD = "agy-hp note: you are working in a throwaway copy of the repository at "
+# macOS adds this to every process whatever environment it was given (an
+# `env -i` Python child shows it); Python's locale coercion adds LC_CTYPE,
+# which the LC_ prefix already allows.
+PLATFORM_ADDED = frozenset({"__CF_USER_TEXT_ENCODING"})
+NOT_VALIDATED = "the commands profile has not been validated on agy 1.5.8; run `agy-hp validate`"
+REFUSED = ev_step(
+    1,
+    "run_command",
+    "DONE",
+    {"CommandLine": "ls /Volumes"},
+    output=(
+        "Command exited with code 1.\n\nCommand output:\nls: /Volumes: Operation not permitted\r\n"
+    ),
+)
+
+
+@pytest.fixture
+def commands_ready(fake_agy: Path, project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A git project and a fake agy validated for the commands profile.
+
+    The fake agy reads its FAKE_AGY_* settings from its environment, which the
+    profile's allowlist would otherwise strip.
+    """
+    _init_repo(project)
+    monkeypatch.setattr(sandbox, "ENV_PREFIXES", (*sandbox.ENV_PREFIXES, "FAKE_AGY_"))
+    locate.record_validated(locate.fingerprint(str(fake_agy), "1.5.8"), profiles=("commands",))
+    return project
+
+
+def _no_runs() -> bool:
+    root = runner.runs_root()
+    return not root.exists() or not any(root.iterdir())
+
+
+def _stub_commands_run(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lines: tuple[str, ...] = (ev_init(), ev_result("answer\n")),
+    outcome: Optional[runner.ProcessOutcome] = None,
+    raises: Optional[Exception] = None,
+    absent: tuple[str, ...] = (),
+) -> list[runner.RunRequest]:
+    seen: list[runner.RunRequest] = []
+
+    def fake(req: runner.RunRequest) -> runner.RunResult:
+        seen.append(req)
+        assert req.run_dir is not None
+        assert (req.workdir / "a.txt").is_file(), "the copy exists while agy runs"
+        for name in absent:
+            assert not (req.workdir / name).exists(), name
+        if raises is not None:
+            raise raises
+        stream = events.parse_stream("\n".join(lines))
+        done = outcome or runner.ProcessOutcome(0, False, None, 1.0)
+        text = stream.result_text or ""
+        return runner.RunResult(req.run_dir, "1.5.8", [], done, stream, text, "", "")
+
+    monkeypatch.setattr(runner, "run_agy", fake)
+    return seen
+
+
+@pytest.mark.usefixtures("commands_ready")
+@pytest.mark.parametrize("flag", [("--commands",), ("--profile", "commands")])
+def test_commands_profile_runs_agy_in_a_removed_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("AGY_HP_CANARY", "secret")
+    monkeypatch.setenv("ANTIGRAVITY_CANARY", "secret")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    code, out = _main_json(capsys, "ask", *flag, "--format", "json", "--", "hi")
+    assert (code, out["status"], out["profile"]) == (0, "ok", "commands")
+    copy_root = Path(str(out["runDir"])) / "workspace"
+    rec = cast("dict[str, Any]", recorded(tmp_path))
+    assert os.path.realpath(rec["cwd"]) == os.path.realpath(copy_root)
+    assert rec["settings"]["toolPermission"] == "proceed-in-sandbox"
+    assert (rec["settings"]["permissions"]["allow"], rec["settings"]["permissions"]["ask"]) == (
+        [],
+        [],
+    )
+    assert rec["argv"][1].startswith(f"{COMMANDS_NOTE_HEAD}{copy_root}.\n")
+    assert rec["argv"][1].endswith("\n\nhi")
+    env = rec["env"]
+    assert all(
+        k in sandbox.ENV_NAMES
+        or k in PLATFORM_ADDED
+        or k == "TMPDIR"
+        or k.startswith(("LC_", "XDG_", "FAKE_AGY_"))
+        for k in env
+    ), env
+    assert {"LC_ALL", "XDG_DATA_HOME", "HOME", "TMPDIR"} <= set(env)
+    assert "AGY_HP_CANARY" not in env
+    assert "ANTIGRAVITY_CANARY" not in env
+    assert rec["tmpdir"] == str(copy_root / ".agy-hp-tmp")
+    assert not copy_root.exists()
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+@pytest.mark.parametrize("flag", [(), ("--sealed",)])
+def test_sealed_and_read_only_runs_keep_the_full_environment(
+    tmp_path: Path, flag: tuple[str, ...]
+) -> None:
+    code, out = run_json("ask", *flag, "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (0, "ok")
+    env = cast("list[str]", recorded(tmp_path)["env"])
+    assert {"HOME", "AGY_BIN", "FAKE_AGY_RECORD"} <= set(env)
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_a_failed_complement_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reason = "workspace complement: more than 200000 entries"
+    monkeypatch.setattr(expand, "complement", lambda _root, **_kw: expand.Expansion((), reason))
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["reason"]) == (5, "error", reason)
+    assert not (Path(str(out["runDir"])) / "workspace").exists()
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_a_copy_left_by_a_failed_write_is_removed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reason = "a file changed while the copy was made: x; try again"
+
+    def fail(root: Path, *_args: object, **_kwargs: object) -> list[str]:
+        (root / "partial.txt").write_text("p")
+        raise workcopy.CopyError("error", reason)  # noqa: EM101 - a status, not a message
+
+    monkeypatch.setattr(workcopy, "_write", fail)
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["reason"]) == (5, "error", reason)
+    assert not (Path(str(out["runDir"])) / "workspace").exists()
+
+
+@pytest.mark.usefixtures("project")
+def test_review_does_not_accept_the_commands_profile(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out = _main_json(capsys, "review", "--profile", "commands", "--format", "json")
+    assert (code, out["status"]) == (2, "usage-error")
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_commands_outside_a_git_repository_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["reason"]) == (2, "usage-error", cli.NO_REPO_REASON)
+    assert _no_runs()
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_a_bare_read_rule_blocks_the_commands_profile(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings(project, {"permissions": {"deny": ["Read"]}})
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["reason"]) == (6, "blocked-by-claude", cli.READ_ALL_REASON)
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_a_binary_not_validated_for_commands_is_not_ready(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_repo(project)
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["reason"]) == (3, "not-ready", NOT_VALIDATED)
+    assert _no_runs()
+
+
+@pytest.mark.usefixtures("commands_ready")
+@pytest.mark.parametrize(
+    ("lines", "outcome", "status"),
+    [
+        ((ev_init(), ev_result("answer\n")), None, "ok"),
+        ((ev_init(), REFUSED, ev_result("answer\n")), None, "denied"),
+        ((ev_init(), ev_result("")), None, "error"),
+        ((ev_init(),), runner.ProcessOutcome(None, True, None, 600.0), "timeout"),
+        ((ev_init(),), runner.ProcessOutcome(None, False, signal.SIGINT, 1.0), "interrupted"),
+        ((ev_init(),), runner.ProcessOutcome(None, False, signal.SIGTERM, 1.0), "interrupted"),
+        (
+            (ev_init(),),
+            runner.ProcessOutcome(None, False, signal.SIGTERM, 1.0, cancelled=True),
+            "interrupted",
+        ),
+    ],
+)
+def test_the_copy_is_removed_on_every_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    lines: tuple[str, ...],
+    outcome: Optional[runner.ProcessOutcome],
+    status: str,
+) -> None:
+    seen = _stub_commands_run(monkeypatch, lines=lines, outcome=outcome)
+    _code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert out["status"] == status
+    assert not seen[0].workdir.exists()
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_the_copy_is_removed_when_the_launch_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen = _stub_commands_run(monkeypatch, raises=OSError("exec failed"))
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (5, "error")
+    assert not seen[0].workdir.exists()
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_the_copy_is_removed_after_a_signal_in_the_read_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen = _stub_commands_run(monkeypatch)
+
+    def interrupt(*_args: object, **_kwargs: object) -> list[str]:
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(5)  # The handler raises during this sleep.
+        return []
+
+    monkeypatch.setattr(readcheck, "violations", interrupt)
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (130, "interrupted")
+    assert not seen[0].workdir.exists()
+
+
+@pytest.mark.usefixtures("commands_ready")
+@pytest.mark.parametrize("inside", [True, False])
+def test_the_read_check_uses_the_copy_as_its_root(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    inside: bool,
+) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x")
+
+    def fake(req: runner.RunRequest) -> runner.RunResult:
+        assert req.run_dir is not None
+        path = req.workdir / "a.txt" if inside else outside
+        step = ev_step(1, "read_file", "DONE", {"Path": str(path)})
+        stream = events.parse_stream("\n".join((ev_init(), step, ev_result("answer\n"))))
+        done = runner.ProcessOutcome(0, False, None, 1.0)
+        return runner.RunResult(req.run_dir, "1.5.8", [], done, stream, "answer\n", "", "")
+
+    monkeypatch.setattr(runner, "run_agy", fake)
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    if inside:
+        assert (code, out["status"]) == (0, "ok")
+    else:
+        assert (code, out["status"]) == (6, "blocked-by-claude")
+        assert out["reason"] == f"agy read a path that policy forbids: {outside}"
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_the_note_counts_toward_the_prompt_cap(capsys: pytest.CaptureFixture[str]) -> None:
+    prompt = "x" * (runner.PROMPT_CAP_BYTES - 10)
+    code, out = _main_json(capsys, "ask", "--format", "json", "--", prompt)
+    assert (code, out["status"]) == (0, "ok")
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", prompt)
+    assert (code, out["status"]) == (2, "usage-error")
+    assert "100 KiB" in str(out["reason"])
+    assert not (Path(str(out["runDir"])) / "workspace").exists()
+
+
+@pytest.mark.usefixtures("commands_ready")
+def test_read_denied_files_stay_out_of_the_copy(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / "secret.txt").write_text("s\n")
+    settings(project, {"permissions": {"deny": ["Read(secret.txt)"]}})
+    _stub_commands_run(monkeypatch, absent=("secret.txt",))
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"]) == (0, "ok")
+    assert {"category": "copy", "rule": "secret.txt"} in cast("list[object]", out["restricted"])

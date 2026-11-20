@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from agy_hp import cli, contract, jobs, runner
+from agy_hp import cli, contract, jobs, locate, runner, sandbox
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -322,3 +322,32 @@ def test_failed_go_read_is_a_claim_error(pipes: list[int], monkeypatch: pytest.M
         jobs.claim(str(run_dir), f"{go_r},{ready_w}")
     # claim closed both ends it was given.
     pipes[0] = pipes[3] = -1
+
+
+@pytest.mark.usefixtures("project")
+def test_worker_removes_the_copy_before_publishing(
+    project: Path, fake_agy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.invalid"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+    (project / "a.txt").write_text("one\n")
+    monkeypatch.setattr(sandbox, "ENV_PREFIXES", (*sandbox.ENV_PREFIXES, "FAKE_AGY_"))
+    locate.record_validated(locate.fingerprint(str(fake_agy), "1.5.8"), profiles=("commands",))
+    run_dir = runner.create_run_dir()
+    real_write = cli._write_job_result
+    copy_seen: list[bool] = []
+
+    def write(path: Path, result: contract.Result) -> int:
+        copy_seen.append((run_dir / "workspace").exists())
+        return real_write(path, result)
+
+    monkeypatch.setattr(cli, "_write_job_result", write)
+    assert _work_in_process(run_dir, "--profile", "commands", "--", "hi") == 0
+    assert _job_result(run_dir)["status"] == "ok"
+    assert copy_seen == [False]
+    cwd = json.loads((tmp_path / "record.json").read_text())["cwd"]
+    assert os.path.realpath(cwd) == os.path.realpath(run_dir / "workspace")

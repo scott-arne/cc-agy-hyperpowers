@@ -31,8 +31,10 @@ from agy_hp import (
     readcheck,
     review_schema,
     runner,
+    sandbox,
     session_context,
     translate,
+    workcopy,
 )
 
 if TYPE_CHECKING:
@@ -61,6 +63,8 @@ _LIST_COMMANDS = ("status", "wait")
 _JOB_COMMANDS = ("status", "wait", "result", "cancel")
 CANCEL_WAIT_S = 15.0
 _SIGNALS = {signal.SIGINT, signal.SIGTERM}
+NO_REPO_REASON = "the commands profile needs a git repository"
+READ_ALL_REASON = "a Claude Read rule denies every path, so agy cannot run commands"
 
 
 @dataclass
@@ -113,8 +117,14 @@ def _parser() -> _Parser:
     for name, default in (("ask", "read-only"), ("review", "sealed"), ("overlay", "read-only")):
         sp = sub.add_parser(name, allow_abbrev=False)
         profile = sp.add_mutually_exclusive_group()
-        profile.add_argument("--profile", choices=overlay.PROFILES, default=default)
+        # Only ask offers the commands profile.
+        choices = overlay.ASK_PROFILES if name == "ask" else overlay.PROFILES
+        profile.add_argument("--profile", choices=choices, default=default)
         profile.add_argument("--sealed", dest="profile", action="store_const", const="sealed")
+        if name == "ask":
+            profile.add_argument(
+                "--commands", dest="profile", action="store_const", const=overlay.COMMANDS
+            )
         if name == "overlay":
             continue
         sp.add_argument("--model")
@@ -149,6 +159,9 @@ class _Project:
 
     root: Path
     launch_dir: Path
+    # False when no git repository contains the launch directory; root is
+    # then the launch directory itself.
+    in_repo: bool
 
     def rules(self) -> list[claude_rules.Rule]:
         return claude_rules.load_rules(self.root, launch_dir=self.launch_dir)
@@ -156,7 +169,8 @@ class _Project:
 
 def _project() -> _Project:
     start = Path(os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd()).resolve()
-    return _Project(gitdiff.repo_root(start) or start, start)
+    top = gitdiff.repo_root(start)
+    return _Project(top or start, start, top is not None)
 
 
 def _launch_check(
@@ -382,6 +396,68 @@ def _expand_reads(
     return found.deny_paths, restricted, found.inodes
 
 
+@dataclass(frozen=True)
+class _Launch:
+    """The run inputs that differ between the commands profile and the others."""
+
+    overlay: dict[str, object]
+    prompt: str
+    workdir: Path
+    run_dir: Optional[Path]
+    env: Optional[dict[str, str]] = None
+    restricted: tuple[dict[str, str], ...] = ()
+
+
+def _held_run_dir(result: contract.Result, job_dir: Optional[Path]) -> Path:
+    # As in runner.run_agy: signals are held while the directory is created
+    # and published, so an interruption always reports the directory it left.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+    try:
+        run_dir = job_dir if job_dir is not None else runner.create_run_dir()
+        _publish_run_dir(result, run_dir)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+    return run_dir
+
+
+def _sandboxed(  # noqa: PLR0913 - the launch inputs _execute already holds
+    agy: locate.Resolved,
+    project: _Project,
+    translated: translate.Translated,
+    patterns: Optional[list[str]],
+    prompt: str,
+    *,
+    result: contract.Result,
+    job_dir: Optional[Path],
+) -> _Launch:
+    """Make the commands run's copy and its launch inputs."""
+    if not project.in_repo:
+        raise UsageError(NO_REPO_REASON)
+    if translate.READ_ALL in translated.deny:
+        # read_file(/) reaches agy's sandbox, so every command would fail.
+        raise guards.Blocked(READ_ALL_REASON)
+    # Refused before the copy, which an unvalidated binary could only discard.
+    runner.check_version(agy, commands=True)
+    run_dir = _held_run_dir(result, job_dir)
+    noted = sandbox.with_note(prompt, run_dir / workcopy.WORKSPACE)
+    oversize = runner.prompt_size_error(noted)
+    if oversize is not None:
+        raise UsageError(oversize)
+    made = workcopy.make_copy(project.root, run_dir, patterns)
+    found = expand.complement(made.root)
+    if found.failure is not None:
+        # Failing closed with read_file(/) would stop every command.
+        raise workcopy.CopyError("error", found.failure)  # noqa: EM101 - a status, not a message
+    return _Launch(
+        overlay.build_commands_overlay(translated.deny, found.paths),
+        noted,
+        made.root,
+        run_dir,
+        sandbox.agy_env(os.environ, made.tmpdir),
+        made.restricted,
+    )
+
+
 def _execute(
     args: argparse.Namespace, result: contract.Result, job_dir: Optional[Path] = None
 ) -> tuple[runner.RunResult, Optional[bytes], _ReadGuard]:
@@ -411,24 +487,36 @@ def _execute(
     if args.profile == "read-only":
         expanded, walk_restricted, denied = _expand_reads(translated, root, patterns)
         restricted += walk_restricted
-    result.restricted = restricted
+    if args.profile == overlay.COMMANDS:
+        launch = _sandboxed(
+            agy, project, translated, patterns, prompt, result=result, job_dir=job_dir
+        )
+    else:
+        launch = _Launch(
+            overlay.build_overlay(args.profile, translated, expanded), prompt, root, job_dir
+        )
+    result.restricted = [*restricted, *launch.restricted]
     request = runner.RunRequest(
         agy=agy,
-        overlay=overlay.build_overlay(args.profile, translated, expanded),
-        prompt=prompt,
-        workdir=root,
+        overlay=launch.overlay,
+        prompt=launch.prompt,
+        workdir=launch.workdir,
         timeout_s=args.timeout,
         model=args.model,
         effort=args.effort,
         schema=schema,
         pre_launch=lambda argv: guards.check_launch(rules, agy, argv),
         on_run_dir=lambda run_dir: _publish_run_dir(result, run_dir),
-        run_dir=job_dir,
+        run_dir=launch.run_dir,
         cancel_requested=(
             None if job_dir is None else functools.partial(jobs.cancel_requested, job_dir)
         ),
+        env=launch.env,
+        commands=args.profile == overlay.COMMANDS,
     )
-    return runner.run_agy(request), schema, _ReadGuard(root, denied, patterns)
+    # The post-run read check's root is the copy in the commands profile, with
+    # no launch-time inodes (no glob expansion ran there).
+    return runner.run_agy(request), schema, _ReadGuard(launch.workdir, denied, patterns)
 
 
 _HANDLED = (
@@ -436,6 +524,7 @@ _HANDLED = (
     locate.LocateError,
     runner.RunRefused,
     gitdiff.DiffError,
+    workcopy.CopyError,
     claude_rules.SettingsError,
     guards.Blocked,
     guards.ReadRaced,
@@ -449,7 +538,9 @@ def _error_outcome(exc: Exception) -> tuple[str, str]:
     """Map a pre-run failure to a contract status and reason."""
     if isinstance(exc, UsageError):
         return "usage-error", str(exc)
-    if isinstance(exc, (locate.LocateError, runner.RunRefused, gitdiff.DiffError)):
+    if isinstance(
+        exc, (locate.LocateError, runner.RunRefused, gitdiff.DiffError, workcopy.CopyError)
+    ):
         return exc.status, exc.reason
     if isinstance(exc, claude_rules.SettingsError):
         return "blocked-by-claude", f"Claude settings cannot be read: {exc}"
@@ -532,6 +623,8 @@ def _run_command(
         denied=guard.denied,
         patterns=guard.patterns,
     )
+    # The copy goes once the read check has inspected it, on every path.
+    workcopy.remove_copy(run.run_dir)
     schema_reason = review_schema.reason if args.schema == review_schema.NAME else None
     classified = runner.classify(
         run, schema=schema is not None, timeout_s=args.timeout, answer_check=schema_reason
@@ -619,6 +712,9 @@ def _raise_signalled(signum: int, _frame: object) -> None:
 
 
 def _finish_dropped(state: contract.Result) -> None:
+    if state.run_dir is not None:
+        # A failed or interrupted commands run removes its copy too.
+        workcopy.remove_copy(Path(state.run_dir))
     _drop_run_output(state)
     if state.run_dir is not None:
         # The JSON line emitted afterwards still reports the outcome.
