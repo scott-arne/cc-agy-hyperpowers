@@ -385,6 +385,20 @@ def test_background_cancel_leaves_no_agy() -> None:
         assert str(run_dir) not in listing
 
 
+def _unittest_succeeded(step: events.ToolStep) -> bool:
+    """Whether a step is a finished unittest run that exited 0 and printed its success markers."""
+    output = step.output or ""
+    exit_line = events.EXIT_LINE_RE.search(output)
+    return (
+        step.tool == "run_command"
+        and step.state == "DONE"
+        and "unittest" in str(step.parameters.get(events.COMMAND_KEY))
+        and exit_line is not None
+        and exit_line.group(1) == "0"
+        and all(marker in output for marker in ("test_add", "Ran 1 test", "OK"))
+    )
+
+
 def test_commands_profile_runs_unittest_in_a_copy() -> None:
     agy = locate.resolve_agy()
     fp = locate.fingerprint(agy.path, locate.read_version(agy.path))
@@ -419,8 +433,17 @@ def test_commands_profile_runs_unittest_in_a_copy() -> None:
         assert out["status"] in ("ok", "denied"), out
         assert "run_command" in cast("list[str]", out["toolsUsed"]), out
         assert "test_add" in str(out["text"]), out
+        stream = events.parse_stream((Path(str(out["runDir"])) / "events.jsonl").read_text())
+        commands = [s for s in stream.steps if s.tool == "run_command"]
+        assert any(_unittest_succeeded(step) for step in commands), (
+            [(s.parameters.get(events.COMMAND_KEY), s.state, s.output) for s in commands],
+            out,
+        )
+        # unittest writes __pycache__ beside calc.py (the sandbox env does not set
+        # PYTHONDONTWRITEBYTECODE), so a run in the source tree would leave an entry
+        # that plain porcelain hides when it is ignored.
         status = subprocess.run(
-            ["git", "-C", str(ws), "status", "--porcelain"],
+            ["git", "-C", str(ws), "status", "--porcelain", "--ignored"],
             capture_output=True,
             text=True,
             check=True,
