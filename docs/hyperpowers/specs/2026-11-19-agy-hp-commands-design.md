@@ -144,7 +144,7 @@ flags; agy-hp never edits Claude Code settings files.
   because the `stuck` trigger would meet an unvalidated profile until the
   user remembered the flag.
 - **Processes a command leaves running are swept by working directory.**
-  Chosen: before the copy is removed, on every path that removes it,
+  Chosen: before the copy is removed, on every run exit path,
   agy-hp terminates this user's processes whose working directory is the
   copy or inside it ("The copy", "Leftover processes"). Rejected: leaving
   them as a residual risk, because the `stuck` trigger runs agy unattended
@@ -376,7 +376,9 @@ already do.
   1. records every process's start time (`ps -A -o pid=,lstart=`);
   2. lists the working directories of this user's processes (`lsof -w -a
      -d cwd -u <uid> -Fpn`), reading its output whatever its exit status,
-     and selects the PIDs whose directory is the copy's path (its parent
+     splitting records on newlines only (lsof escapes a newline in a name,
+     so a directory name cannot forge a record) and accepting a PID field
+     only as ASCII digits, and selects the PIDs whose directory is the copy's path (its parent
      resolved; a link put in the copy's place is not followed) or a path
      under it (never a sibling such as `workspace-x`), that step 1
      recorded, other than agy-hp's own;
@@ -678,7 +680,10 @@ Recording and readiness:
   process whose working directory is a sibling sharing the copy's prefix
   keeps running; a PID whose start time changed after the snapshot is not
   signalled; a `ps` or `lsof` that cannot start or times out still lets
-  the copy be removed; `remove_copy` without a copy runs no query.
+  the copy be removed; a directory name carrying Unicode line separators
+  cannot forge an lsof record, and a malformed record or an unexpected
+  error in the sweep still lets the copy be removed; `remove_copy`
+  without a copy runs no query.
 - Overlay: the `commands` overlay has exactly the keys and lists above;
   with a fake root listing per platform, the keep-list roots are absent
   and every other top-level entry (`/Volumes`, `/cores`, a hidden entry;

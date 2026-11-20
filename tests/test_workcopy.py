@@ -428,6 +428,70 @@ def test_the_sweep_does_not_follow_a_copy_replaced_by_a_link(
     assert sent == []
 
 
+def test_a_directory_name_with_unicode_separators_cannot_forge_a_record(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    real = os.path.realpath(made.root)
+    forger, victim = 999_401, 999_402
+    snapshot = "".join(f"{p:>6} {_START}\n" for p in (forger, victim))
+    # lsof prints U+2028 raw, so this one name reads as three records to splitlines().
+    forged = f"{real}/z\u2028p{victim}\u2028n{real}"
+    listing = f"p{forger}\nfcwd\nn{forged}\np{victim}\nfcwd\nn/somewhere/else\n"
+    _fake_queries(monkeypatch, ps=snapshot, lsof=listing)
+    killed: set[int] = set()
+    sent: list[tuple[int, int]] = []
+
+    def proc_state(pid: int, *_a: Any, **_k: Any) -> Optional[tuple[str, str]]:
+        return None if pid in killed else ("S", _START)
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append((pid, sig))
+        killed.add(pid)
+
+    monkeypatch.setattr(runner, "_proc_state", proc_state)
+    monkeypatch.setattr(runner, "_kill", kill)
+    workcopy.remove_copy(run_dir)
+    assert sent == [(forger, signal.SIGTERM)]
+    assert not made.root.exists()
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        "p²\nfcwd\nn{real}\n",
+        "p999501\nfcwd\nn{real}/z\u2028p²\u2028n{real}\n",
+    ],
+    ids=["superscript-pid", "superscript-pid-in-a-name"],
+)
+def test_a_malformed_pid_record_still_lets_the_copy_be_removed(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch, listing: str
+) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    real = os.path.realpath(made.root)
+    _fake_queries(monkeypatch, ps=f"999501 {_START}\n", lsof=listing.format(real=real))
+    monkeypatch.setattr(runner, "_proc_state", lambda _pid, *_a, **_k: None)
+    monkeypatch.setattr(runner, "_kill", lambda _p, _s: None)
+    workcopy.remove_copy(run_dir)
+    assert not made.root.exists()
+
+
+@pytest.mark.parametrize("helper", ["_started_at", "_cwds"])
+def test_an_unexpected_error_in_the_sweep_still_lets_the_copy_be_removed(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch, helper: str
+) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    _fake_queries(monkeypatch, ps=f"999601 {_START}\n", lsof="")
+
+    def boom() -> None:
+        msg = "unexpected"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(runner, helper, boom)
+    workcopy.remove_copy(run_dir)
+    assert not made.root.exists()
+
+
 @pytest.mark.parametrize(
     ("ps", "ps_code", "lsof", "asked"),
     [

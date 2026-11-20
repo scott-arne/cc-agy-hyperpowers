@@ -645,9 +645,14 @@ def _cwds() -> Optional[list[tuple[int, str]]]:
     # read whatever the exit status.
     found: list[tuple[int, str]] = []
     pid: Optional[int] = None
-    for line in proc.stdout.splitlines():
+    # lsof escapes a newline in a name, so "\n" is the only record separator;
+    # splitlines() would also split at Unicode separators (U+2028, NEL, ...)
+    # that a directory name can carry, letting a process forge records.
+    for line in proc.stdout.split("\n"):
         if line.startswith("p"):
-            pid = int(line[1:]) if line[1:].isdigit() else None
+            value = line[1:]
+            # str.isdigit() accepts characters such as "²" that int() rejects.
+            pid = int(value) if value.isascii() and value.isdigit() else None
         elif line.startswith("n") and pid is not None:
             found.append((pid, line[1:]))
     return found
@@ -668,33 +673,36 @@ def terminate_processes_in(root: Path) -> None:
     # left in the copy could replace the copy by a symbolic link, and following
     # it would aim the sweep at the link's target.
     real = os.path.join(os.path.realpath(root.parent), root.name)  # noqa: PTH118
-    started = _started_at()
-    if started is None:
-        return
-    cwds = _cwds()
-    if cwds is None:
-        return
-    own = os.getpid()
-    selected = {
-        pid: started[pid]
-        for pid, cwd in cwds
-        if (cwd == real or cwd.startswith(real + "/")) and pid in started and pid != own
-    }
-    if not selected:
-        return
     try:
+        started = _started_at()
+        if started is None:
+            return
+        cwds = _cwds()
+        if cwds is None:
+            return
+        own = os.getpid()
+        selected = {
+            pid: started[pid]
+            for pid, cwd in cwds
+            if (cwd == real or cwd.startswith(real + "/")) and pid in started and pid != own
+        }
         for pid, start in selected.items():
             _signal_pid(pid, start, signal.SIGTERM)
         deadline = time.monotonic() + TERM_GRACE_S
-        while time.monotonic() < deadline and any(_alive(p, s) for p, s in selected.items()):
+        while (
+            selected
+            and time.monotonic() < deadline
+            and any(_alive(p, s) for p, s in selected.items())
+        ):
             time.sleep(0.1)
         for pid, start in selected.items():
             if _alive(pid, start):
                 _signal_pid(pid, start, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
+    except Exception:  # noqa: BLE001
         # The copy must still be removed, and its removal ignores errors by
-        # contract; a refused signal (PermissionError inside a sandbox) or a
-        # failed ps ends the sweep instead of the run.
+        # contract; a refused signal (PermissionError inside a sandbox), a
+        # failed ps or output that does not parse ends the sweep instead of
+        # the run. BaseException is left alone so a signal still gets through.
         return
 
 
