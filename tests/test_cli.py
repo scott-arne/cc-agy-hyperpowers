@@ -1605,3 +1605,32 @@ def test_read_denied_files_stay_out_of_the_copy(
     code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
     assert (code, out["status"]) == (0, "ok")
     assert {"category": "copy", "rule": "secret.txt"} in cast("list[object]", out["restricted"])
+
+
+@pytest.mark.usefixtures("project")
+def test_overlay_refuses_the_commands_profile(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out = _main_json(capsys, "overlay", "--profile", "commands")
+    assert (code, out["status"], out["reason"]) == (2, "usage-error", cli.OVERLAY_COMMANDS_REASON)
+
+
+@pytest.mark.usefixtures("fake_agy", "project")
+def test_background_commands_outside_a_git_repository_starts_no_job(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out = _main_json(
+        capsys, "ask", "--commands", "--background", "--format", "json", "--", "hi"
+    )
+    assert (code, out["status"], out["reason"]) == (2, "usage-error", cli.NO_REPO_REASON)
+    assert _no_runs()
+
+
+@pytest.mark.usefixtures("fake_agy")
+def test_background_commands_on_a_binary_not_validated_for_them_starts_no_job(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_repo(project)
+    code, out = _main_json(
+        capsys, "ask", "--commands", "--background", "--format", "json", "--", "hi"
+    )
+    assert (code, out["status"], out["reason"]) == (3, "not-ready", NOT_VALIDATED)
+    assert _no_runs()

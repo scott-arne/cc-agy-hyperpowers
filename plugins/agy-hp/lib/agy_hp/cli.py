@@ -65,6 +65,10 @@ CANCEL_WAIT_S = 15.0
 _SIGNALS = {signal.SIGINT, signal.SIGTERM}
 NO_REPO_REASON = "the commands profile needs a git repository"
 READ_ALL_REASON = "a Claude Read rule denies every path, so agy cannot run commands"
+OVERLAY_COMMANDS_REASON = (
+    "the commands profile's overlay depends on its copy; read overlay.json in a commands "
+    "run's run directory"
+)
 
 
 @dataclass
@@ -117,8 +121,10 @@ def _parser() -> _Parser:
     for name, default in (("ask", "read-only"), ("review", "sealed"), ("overlay", "read-only")):
         sp = sub.add_parser(name, allow_abbrev=False)
         profile = sp.add_mutually_exclusive_group()
-        # Only ask offers the commands profile.
-        choices = overlay.ASK_PROFILES if name == "ask" else overlay.PROFILES
+        # review is sealed by default and gets its context from the diff, so
+        # it does not offer the commands profile (commands spec "Interface");
+        # overlay accepts it only to refuse it with OVERLAY_COMMANDS_REASON.
+        choices = overlay.PROFILES if name == "review" else overlay.ASK_PROFILES
         profile.add_argument("--profile", choices=choices, default=default)
         profile.add_argument("--sealed", dest="profile", action="store_const", const="sealed")
         if name == "ask":
@@ -661,6 +667,9 @@ def _run_command(
 
 
 def _overlay(args: argparse.Namespace) -> int:
+    if args.profile == overlay.COMMANDS:
+        failed = contract.Result("usage-error", profile=args.profile)
+        return _fail(failed, "usage-error", OVERLAY_COMMANDS_REASON, True)
     project = _project()
     root = project.root
     try:
@@ -840,7 +849,7 @@ def _version_refusal(args: argparse.Namespace) -> Optional[contract.Result]:
         if blocked is not None:
             refusal.status, refusal.reason = "blocked-by-claude", blocked
             return refusal
-        runner.check_version(agy)
+        runner.check_version(agy, commands=args.profile == overlay.COMMANDS)
     except locate.LocateError as exc:
         refusal.status, refusal.reason = exc.status, exc.reason
         return refusal
@@ -855,7 +864,7 @@ def _version_refusal(args: argparse.Namespace) -> Optional[contract.Result]:
     return None
 
 
-def _launch(args: argparse.Namespace, argv: list[str]) -> int:
+def _launch(args: argparse.Namespace, argv: list[str]) -> int:  # noqa: PLR0911 - one exit per refusal
     if not _stdout_open():
         # Without stdout the job id cannot reach the caller, and nobody else
         # could ever follow or cancel the job, so nothing is started.
@@ -864,12 +873,17 @@ def _launch(args: argparse.Namespace, argv: list[str]) -> int:
         return 2
     failed = contract.Result("error", profile=args.profile, model=args.model)
     try:
-        # Besides the version gate below, only checks that need no filesystem
-        # or repository access run here; the rest arrive as the job's result
-        # (spec "Detached jobs > Launch").
+        # Besides the version gate below and the commands profile's git
+        # check (commands spec "Interface"), only checks that need no
+        # filesystem or repository access run here; the rest arrive as the
+        # job's result (spec "Detached jobs > Launch").
         _check_values(args)
+        if args.profile == overlay.COMMANDS and not _project().in_repo:
+            raise UsageError(NO_REPO_REASON)  # noqa: TRY301 - handled below
     except UsageError as exc:
         return _fail(failed, "usage-error", str(exc), True)
+    except gitdiff.DiffError as exc:
+        return _fail(failed, exc.status, exc.reason, True)
     refusal = _version_refusal(args)
     if refusal is not None:
         return _emit(refusal, True)
