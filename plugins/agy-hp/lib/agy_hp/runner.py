@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 WATCHDOG_GRACE_S = 30
 TERM_GRACE_S = 5.0
+# Bounds the leftover-process sweep's ps snapshot and lsof listing.
+SWEEP_QUERY_TIMEOUT_S = 10.0
 # How long each wait for agy lasts before recorded signals are checked.
 WAIT_SLICE_S = 0.1
 RUN_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
@@ -600,6 +602,100 @@ def terminate_tree(proc: subprocess.Popen[bytes]) -> None:
         if _alive(pid, started):
             _signal_pid(pid, started, signal.SIGKILL)
     proc.wait()
+
+
+def _started_at() -> Optional[dict[int, str]]:
+    """Map every process to its start time, or return ``None`` when ``ps`` fails."""
+    try:
+        proc = subprocess.run(
+            ["ps", "-A", "-o", "pid=,lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SWEEP_QUERY_TIMEOUT_S,
+            env=_ps_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    started: dict[int, str] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():  # noqa: PLR2004
+            started[int(parts[0])] = _normalize(parts[1])
+    return started
+
+
+def _cwds() -> Optional[list[tuple[int, str]]]:
+    """List ``(pid, working directory)`` for this user's processes, or ``None`` when lsof fails."""
+    try:
+        proc = subprocess.run(
+            ["lsof", "-w", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"],
+            capture_output=True,
+            text=True,
+            # A path is not necessarily valid UTF-8; decoding must not raise.
+            errors="surrogateescape",
+            check=False,
+            timeout=SWEEP_QUERY_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # lsof exits 1 when part of its selection found nothing, so the output is
+    # read whatever the exit status.
+    found: list[tuple[int, str]] = []
+    pid: Optional[int] = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:]) if line[1:].isdigit() else None
+        elif line.startswith("n") and pid is not None:
+            found.append((pid, line[1:]))
+    return found
+
+
+def terminate_processes_in(root: Path) -> None:
+    """Terminate this user's processes whose working directory is ``root`` or inside it.
+
+    agy runs each command's shell in a process group of its own, so a process
+    the shell backgrounds escapes :func:`terminate_tree` once the shell exits;
+    its working directory is what still ties it to the run (commands spec
+    "Leftover processes"). Only processes that ``ps`` recorded before the
+    listing are signalled, each after its start time is checked again.
+
+    :param root: The directory to sweep, a commands run's copy.
+    """
+    # The parent is resolved and the last component kept as spelled: a process
+    # left in the copy could replace the copy by a symbolic link, and following
+    # it would aim the sweep at the link's target.
+    real = os.path.join(os.path.realpath(root.parent), root.name)  # noqa: PTH118
+    started = _started_at()
+    if started is None:
+        return
+    cwds = _cwds()
+    if cwds is None:
+        return
+    own = os.getpid()
+    selected = {
+        pid: started[pid]
+        for pid, cwd in cwds
+        if (cwd == real or cwd.startswith(real + "/")) and pid in started and pid != own
+    }
+    if not selected:
+        return
+    try:
+        for pid, start in selected.items():
+            _signal_pid(pid, start, signal.SIGTERM)
+        deadline = time.monotonic() + TERM_GRACE_S
+        while time.monotonic() < deadline and any(_alive(p, s) for p, s in selected.items()):
+            time.sleep(0.1)
+        for pid, start in selected.items():
+            if _alive(pid, start):
+                _signal_pid(pid, start, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        # The copy must still be removed, and its removal ignores errors by
+        # contract; a refused signal (PermissionError inside a sandbox) or a
+        # failed ps ends the sweep instead of the run.
+        return
 
 
 @dataclass(frozen=True)

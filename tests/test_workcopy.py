@@ -2,15 +2,19 @@
 # The os.path forms are deliberate: a symbolic link must never be followed by accident.
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
+import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Union
 
 import pytest
 
-from agy_hp import guards, workcopy
+from agy_hp import guards, runner, workcopy
 from agy_hp.claude_rules import Rule
 
 
@@ -264,6 +268,205 @@ def test_remove_copy(repo: Path, run_dir: Path) -> None:
     assert not made.root.exists()
     # A missing copy is not an error.
     workcopy.remove_copy(run_dir)
+
+
+_START = "Thu Nov 13 10:00:01 2026"
+_LATER = "Thu Nov 13 10:00:09 2026"
+
+
+def _orphan_sleep(cwd: Path) -> int:
+    """Start ``sleep 300`` in ``cwd`` from a shell that exits at once; return its PID.
+
+    The shell's exit leaves the sleep outside any process tree the test
+    owns, as a command's backgrounded process is after its shell exits.
+    """
+    out = subprocess.run(
+        ["sh", "-c", "sleep 300 >/dev/null 2>&1 & echo $!"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return int(out.stdout.strip())
+
+
+def _kill_quietly(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _gone_within(pid: int, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _fake_queries(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    ps: Union[str, BaseException],
+    lsof: Union[str, BaseException],
+    ps_code: int = 0,
+    lsof_code: int = 0,
+) -> list[str]:
+    """Answer the sweep's ``ps`` and ``lsof`` queries; return the commands asked for."""
+    asked: list[str] = []
+    answers = {"ps": (ps, ps_code), "lsof": (lsof, lsof_code)}
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        asked.append(argv[0])
+        answer, code = answers[argv[0]]
+        if isinstance(answer, BaseException):
+            raise answer
+        return subprocess.CompletedProcess(argv, code, answer, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return asked
+
+
+@pytest.mark.skipif(shutil.which("lsof") is None, reason="the sweep needs lsof")
+def test_remove_copy_terminates_a_process_left_in_the_copy(repo: Path, run_dir: Path) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    pid = _orphan_sleep(made.root / "src")
+    try:
+        workcopy.remove_copy(run_dir)
+        assert not made.root.exists()
+        assert _gone_within(pid, 10.0)
+    finally:
+        _kill_quietly(pid)
+
+
+def test_remove_copy_spares_a_process_in_a_sibling_directory(repo: Path, run_dir: Path) -> None:
+    sibling = run_dir / "workspace-x"
+    sibling.mkdir()
+    pid = _orphan_sleep(sibling)
+    try:
+        made = workcopy.make_copy(repo, run_dir, [])
+        workcopy.remove_copy(run_dir)
+        assert not made.root.exists()
+        state = runner._proc_state(pid)
+        assert state is not None
+        assert not state[0].startswith("Z")
+    finally:
+        _kill_quietly(pid)
+
+
+def test_a_pid_whose_start_time_changed_is_not_signalled(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    real = os.path.realpath(made.root)
+    pid = 999_001
+    asked = _fake_queries(monkeypatch, ps=f"{pid} {_START}\n", lsof=f"p{pid}\nfcwd\nn{real}\n")
+    # The PID now belongs to a process started after the snapshot.
+    monkeypatch.setattr(runner, "_proc_state", lambda _pid, *_a, **_k: ("S", _LATER))
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(runner, "_kill", lambda p, s: sent.append((p, s)))
+    workcopy.remove_copy(run_dir)
+    assert asked == ["ps", "lsof"]
+    assert sent == []
+    assert not made.root.exists()
+
+
+def test_the_sweep_signals_only_recorded_processes_in_the_copy(
+    repo: Path, run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    real = os.path.realpath(made.root)
+    inside, sibling, at_root, unrecorded = 999_101, 999_102, 999_103, 999_104
+    own = os.getpid()
+    snapshot = "".join(f"{p:>6} {_START}\n" for p in (inside, sibling, at_root, own))
+    cwds = (
+        (inside, f"{real}/sub"),
+        (sibling, f"{real}-x"),
+        (at_root, real),
+        (own, real),
+        (unrecorded, real),
+    )
+    listing = "".join(f"p{p}\nfcwd\nn{cwd}\n" for p, cwd in cwds)
+    # lsof exits 1 when part of its selection matched nothing; its output still counts.
+    _fake_queries(monkeypatch, ps=snapshot, lsof=listing, lsof_code=1)
+    killed: set[int] = set()
+    sent: list[tuple[int, int]] = []
+
+    def proc_state(pid: int, *_a: Any, **_k: Any) -> Optional[tuple[str, str]]:
+        return None if pid in killed else ("S", _START)
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append((pid, sig))
+        killed.add(pid)
+
+    monkeypatch.setattr(runner, "_proc_state", proc_state)
+    monkeypatch.setattr(runner, "_kill", kill)
+    workcopy.remove_copy(run_dir)
+    assert sorted(sent) == [(inside, signal.SIGTERM), (at_root, signal.SIGTERM)]
+    assert not made.root.exists()
+
+
+def test_the_sweep_does_not_follow_a_copy_replaced_by_a_link(
+    run_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A process left in the copy could swap the copy for a link after
+    # remove_copy's lstat; the sweep is called directly because that window
+    # cannot be hit on purpose through remove_copy.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = run_dir / workcopy.WORKSPACE
+    link.symlink_to(elsewhere)
+    pid = 999_301
+    target = os.path.realpath(elsewhere)
+    _fake_queries(monkeypatch, ps=f"{pid} {_START}\n", lsof=f"p{pid}\nfcwd\nn{target}\n")
+    monkeypatch.setattr(runner, "_proc_state", lambda _pid, *_a, **_k: ("S", _START))
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(runner, "_kill", lambda p, s: sent.append((p, s)))
+    runner.terminate_processes_in(link)
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    ("ps", "ps_code", "lsof", "asked"),
+    [
+        (FileNotFoundError("ps"), 0, "", ["ps"]),
+        (subprocess.TimeoutExpired(["ps"], 10.0), 0, "", ["ps"]),
+        ("", 1, "", ["ps"]),
+        (f"999201 {_START}\n", 0, FileNotFoundError("lsof"), ["ps", "lsof"]),
+        (f"999201 {_START}\n", 0, subprocess.TimeoutExpired(["lsof"], 10.0), ["ps", "lsof"]),
+    ],
+    ids=["ps-missing", "ps-timeout", "ps-fails", "lsof-missing", "lsof-timeout"],
+)
+def test_a_query_that_cannot_run_still_lets_the_copy_be_removed(  # noqa: PLR0913, PLR0917 - fixtures and parameters
+    repo: Path,
+    run_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ps: Union[str, BaseException],
+    ps_code: int,
+    lsof: Union[str, BaseException],
+    asked: list[str],
+) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    seen = _fake_queries(monkeypatch, ps=ps, ps_code=ps_code, lsof=lsof)
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(runner, "_kill", lambda p, s: sent.append((p, s)))
+    workcopy.remove_copy(run_dir)
+    assert seen == asked
+    assert sent == []
+    assert not made.root.exists()
+
+
+def test_remove_copy_without_a_copy_runs_no_sweep(
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    swept: list[Path] = []
+    monkeypatch.setattr(runner, "terminate_processes_in", swept.append)
+    workcopy.remove_copy(run_dir)
+    (run_dir / workcopy.WORKSPACE).write_text("not a directory\n")
+    workcopy.remove_copy(run_dir)
+    assert swept == []
 
 
 def test_a_link_replaced_before_it_is_read_is_an_error(

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from math import ceil
 from typing import TYPE_CHECKING, Optional
 
-from agy_hp import gitdiff, guards
+from agy_hp import gitdiff, guards, runner
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -333,6 +333,11 @@ def make_copy(project_root: Path, run_dir: Path, patterns: Optional[Sequence[str
 def remove_copy(run_dir: Path) -> None:
     """Remove ``<run_dir>/workspace``, ignoring errors.
 
+    Processes whose working directory is in the copy are terminated first
+    (:func:`runner.terminate_processes_in`): a command can leave one running
+    outside agy's process group and tree, and only its working directory
+    still ties it to the run (commands spec "Leftover processes").
+
     The seven-day prune removes whatever is left. Removal needs rmtree's
     resistance to symlink attacks, because a process a command started may
     still be running and could swap a directory for a link.
@@ -344,5 +349,8 @@ def remove_copy(run_dir: Path) -> None:
         st = os.lstat(path)
     except OSError:
         return
-    if stat.S_ISDIR(st.st_mode) and shutil.rmtree.avoids_symlink_attacks:
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    runner.terminate_processes_in(path)
+    if shutil.rmtree.avoids_symlink_attacks:
         shutil.rmtree(path, ignore_errors=True)
