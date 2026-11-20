@@ -143,6 +143,17 @@ flags; agy-hp never edits Claude Code settings files.
   too; rejected: running them only under a `validate --commands` flag,
   because the `stuck` trigger would meet an unvalidated profile until the
   user remembered the flag.
+- **Processes a command leaves running are swept by working directory.**
+  Chosen: before the copy is removed, on every path that removes it,
+  agy-hp terminates this user's processes whose working directory is the
+  copy or inside it ("The copy", "Leftover processes"). Rejected: leaving
+  them as a residual risk, because the `stuck` trigger runs agy unattended
+  and nothing would notice processes piling up; rejected: signalling agy's
+  process group before reaping agy, because agy 1.5.13 runs each command's
+  shell in a process group of its own, so a process the shell backgrounds
+  is outside agy's group and, once the shell exits, outside agy's process
+  tree; rejected: marking the run in the environment, because `ps` cannot
+  read a sandboxed process's environment.
 
 ## Measured facts
 
@@ -355,6 +366,28 @@ already do.
   Removal errors are ignored; the seven-day prune removes what is left.
   Background jobs remove it in the worker before publishing the job's
   result. Nothing agy changes in the copy is read back.
+- **Leftover processes.** A command can start a process that outlives
+  agy: agy 1.5.13 runs each command's shell in a process group of its
+  own, so a process the shell backgrounds (`nohup sleep 60 &`) is in
+  neither agy's process group nor, once its shell has exited, agy's
+  process tree, and the v1 termination ("Process lifecycle") does not
+  reach it. Its working directory stays in the copy. Before removing the
+  copy, `remove_copy` therefore:
+  1. records every process's start time (`ps -A -o pid=,lstart=`);
+  2. lists the working directories of this user's processes (`lsof -w -a
+     -d cwd -u <uid> -Fpn`), reading its output whatever its exit status,
+     and selects the PIDs whose directory is the copy's real path or a
+     path under it (never a sibling such as `workspace-x`), that step 1
+     recorded, other than agy-hp's own;
+  3. sends SIGTERM to each selected PID, waits up to 5 s while any is
+     alive, then sends SIGKILL to those still alive, re-reading each
+     PID's start time before each signal and skipping a PID whose start
+     time differs from step 1's.
+  Each query is bounded at 10 s. When `ps` cannot start, exits non-zero
+  or times out, or `lsof` cannot start or times out, the sweep is
+  skipped; the copy is removed either way, and the sweep never fails the
+  run. A process that left the copy before the sweep is not found (see
+  "Residual risk").
 
 ## Launch
 
@@ -590,6 +623,9 @@ Recording and readiness:
   applies through the translated denies).
 - A failed command whose output contains "operation not permitted" for
   another reason is reported as a sandbox refusal.
+- A process a command starts that leaves the copy (`cd /`) before agy-hp
+  removes the copy is not swept ("Leftover processes"): it keeps running
+  after the run, under agy's terminal sandbox, until it exits.
 
 ## Changes to existing specs
 
@@ -607,6 +643,10 @@ Recording and readiness:
 - `plugins/agy-hp/lib/agy_hp/overlay.py`'s module docstring, which says
   the overlay never carries `allow` or `ask`, is limited to `sealed` and
   `read-only`.
+- v1 spec, "Process lifecycle": the guarantee paragraph gains a sentence
+  saying a `commands` command can leave a process outside agy's group and
+  tree, which "The copy", "Leftover processes" terminates by working
+  directory.
 
 ## Testing
 
@@ -631,6 +671,12 @@ Recording and readiness:
   a denied run, an `error` classification, a watchdog timeout, SIGINT,
   SIGTERM, a cancel request and a launch that fails after the copy; a
   background job removes it before publishing its result.
+- Leftover processes: a process started in the copy whose parent shell
+  has exited is gone after `remove_copy`, and the copy is removed; a
+  process whose working directory is a sibling sharing the copy's prefix
+  keeps running; a PID whose start time changed after the snapshot is not
+  signalled; a `ps` or `lsof` that cannot start or times out still lets
+  the copy be removed; `remove_copy` without a copy runs no query.
 - Overlay: the `commands` overlay has exactly the keys and lists above;
   with a fake root listing per platform, the keep-list roots are absent
   and every other top-level entry (`/Volumes`, `/cores`, a hidden entry;

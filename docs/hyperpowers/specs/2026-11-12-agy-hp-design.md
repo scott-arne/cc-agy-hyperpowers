@@ -862,7 +862,12 @@ receives SIGINT or SIGTERM, the wrapper:
 
 Guarantee: agy, its process group, and every descendant still in agy's
 parent chain at the time of the snapshot are terminated. With commands
-denied, agy's own helper processes are the only descendants.
+denied, agy's own helper processes are the only descendants. In the
+`commands` profile a command can also leave a process outside agy's
+process group and tree;
+`docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md` ("The
+copy", "Leftover processes") terminates those by working directory
+before the copy is removed, on every exit path.
 
 While agy may be running, SIGINT and SIGTERM are only recorded, never
 raised, so no window (agy starting, a timeout being handled, a second
