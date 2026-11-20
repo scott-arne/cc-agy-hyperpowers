@@ -392,7 +392,7 @@ def _unittest_succeeded(step: events.ToolStep) -> bool:
     return (
         step.tool == "run_command"
         and step.state == "DONE"
-        and "unittest" in str(step.parameters.get(events.COMMAND_KEY))
+        and step.parameters.get(events.COMMAND_KEY) == "python3 -m unittest -v"
         and exit_line is not None
         and exit_line.group(1) == "0"
         and all(marker in output for marker in ("test_add", "Ran 1 test", "OK"))
