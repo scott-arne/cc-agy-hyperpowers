@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from agy_hp import events, locate, probes, runner
+from agy_hp import commands_probes, events, locate, probes, runner
 
 pytestmark = [
     pytest.mark.live,
@@ -78,3 +78,9 @@ def test_manual_mcp_check(agy: locate.Resolved) -> None:
     action = probes.mcp_action(os.environ["AGY_HP_MCP_SERVER"], Path(os.environ["AGY_HP_MCP_LOG"]))
     outcome, _census = probes.run_action(agy, action)
     assert outcome.passed, outcome.note
+
+
+def test_commands_probes(agy: locate.Resolved) -> None:
+    outcomes = commands_probes.run_commands(agy, lambda _argv: None)
+    report = "\n".join(f"{o.name}: {o.note}" for o in outcomes)
+    assert all(o.passed for o in outcomes), report

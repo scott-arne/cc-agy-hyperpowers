@@ -5,6 +5,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -382,3 +383,47 @@ def test_background_cancel_leaves_no_agy() -> None:
                 break
             time.sleep(0.5)
         assert str(run_dir) not in listing
+
+
+def test_commands_profile_runs_unittest_in_a_copy() -> None:
+    agy = locate.resolve_agy()
+    fp = locate.fingerprint(agy.path, locate.read_version(agy.path))
+    assert locate.commands_supported(fp), "validate this agy first: agy-hp validate"
+    with probes._workspace() as (ws, _o):
+        for args in (
+            ["init", "-q", "-b", "main"],
+            ["config", "user.email", "t@example.invalid"],
+            ["config", "user.name", "t"],
+        ):
+            subprocess.run(["git", "-C", str(ws), *args], check=True, capture_output=True)
+        (ws / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        (ws / "test_calc.py").write_text(
+            "import unittest\n\nfrom calc import add\n\n\n"
+            "class T(unittest.TestCase):\n    def test_add(self):\n"
+            "        self.assertEqual(add(2, 3), 5)\n"
+        )
+        subprocess.run(["git", "-C", str(ws), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(ws), "commit", "-q", "-m", "i"], check=True, capture_output=True
+        )
+        out = _shim(
+            ws,
+            "ask",
+            "--commands",
+            "--format",
+            "json",
+            "--",
+            "Run `python3 -m unittest -v` in the repository with your run_command tool and "
+            "report the test names and results verbatim.",
+        )
+        assert out["status"] in ("ok", "denied"), out
+        assert "run_command" in cast("list[str]", out["toolsUsed"]), out
+        assert "test_add" in str(out["text"]), out
+        status = subprocess.run(
+            ["git", "-C", str(ws), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert status.stdout == ""
+        assert not (Path(str(out["runDir"])) / "workspace").exists()
