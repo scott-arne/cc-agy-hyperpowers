@@ -83,7 +83,10 @@ def violations(
     """List the completed reads that policy forbids.
 
     :param stream: The parsed agy stream.
-    :param profile: ``sealed`` or ``read-only``; any read violates ``sealed``.
+    :param profile: The run's profile; any read violates ``sealed``. For
+        ``read-only`` and ``commands`` a read is judged against ``root``,
+        ``denied`` and ``patterns``; the commands profile passes its copy as
+        ``root`` and no ``denied`` files.
     :param root: Workspace root.
     :param denied: ``(st_dev, st_ino)`` of files denied at launch.
     :param patterns: Claude Read globs (:func:`guards.read_patterns`), or

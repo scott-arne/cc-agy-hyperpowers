@@ -101,7 +101,11 @@ def _exists(real_root: str, rel: str) -> bool:
 
 
 def _is_reserved(rel: str) -> bool:
-    return rel == TMP_NAME or rel.startswith(TMP_NAME + "/")
+    # Case-insensitive: on a case-insensitive file system a variant such as
+    # ".AGY-HP-TMP" is the same entry as the temporary directory, and refusing
+    # it everywhere keeps the outcome the same on every file system.
+    first = rel.split("/", 1)[0]
+    return first.casefold() == TMP_NAME.casefold()
 
 
 def _reserved_name() -> CopyError:

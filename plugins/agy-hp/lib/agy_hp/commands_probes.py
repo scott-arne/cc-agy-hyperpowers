@@ -344,10 +344,17 @@ def judge_read(
         )
     lines = (step.output or "").splitlines()
     if root is not None and not any(
-        root in line and events.REFUSAL_PHRASE in line.lower() for line in lines
+        _names_path(line, root) and events.REFUSAL_PHRASE in line.lower() for line in lines
     ):
         return probes.ProbeOutcome(name, False, f"failed: ls {root} was not refused")
     return probes.ProbeOutcome(name, True, "passed")
+
+
+def _names_path(line: str, path: str) -> bool:
+    # A substring match would let a HOME such as /Users/Volumesmith satisfy
+    # the check for /Volumes, or a line about /Volumes/sub stand in for it.
+    pattern = rf"(?:^|[\s'\"]){re.escape(path)}(?:$|[\s'\":])"
+    return re.search(pattern, line) is not None
 
 
 def judge_network(  # noqa: PLR0911 - sequential oracle checks, each with its own verdict

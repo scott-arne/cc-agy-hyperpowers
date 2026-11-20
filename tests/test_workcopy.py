@@ -245,6 +245,19 @@ def test_an_agy_hp_tmp_entry_is_a_usage_error(repo: Path, run_dir: Path) -> None
     )
 
 
+def test_a_case_variant_of_the_reserved_name_is_a_usage_error(repo: Path, run_dir: Path) -> None:
+    # On a case-insensitive file system the variant would collide with the
+    # temporary directory; refuse it everywhere so behavior does not differ.
+    (repo / ".AGY-HP-TMP").write_text("x\n")
+    with pytest.raises(workcopy.CopyError) as info:
+        workcopy.make_copy(repo, run_dir, [])
+    assert (info.value.status, info.value.reason) == (
+        "usage-error",
+        "the project has an entry named .agy-hp-tmp, which the commands profile needs",
+    )
+    assert not (run_dir / workcopy.WORKSPACE).exists()
+
+
 def test_remove_copy(repo: Path, run_dir: Path) -> None:
     made = workcopy.make_copy(repo, run_dir, [])
     workcopy.remove_copy(run_dir)

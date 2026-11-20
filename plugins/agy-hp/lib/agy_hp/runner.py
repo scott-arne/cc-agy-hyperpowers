@@ -360,7 +360,7 @@ def _cancel_asked(cancel_requested: Optional[Callable[[], bool]]) -> bool:
         return False
 
 
-def _run_process(  # noqa: PLR0913, PLR0917 - env is the brief's trailing knob
+def _run_process(  # noqa: PLR0913, PLR0917 - the argument list mirrors the process launch inputs
     argv: list[str],
     cwd: Path,
     run_dir: Path,

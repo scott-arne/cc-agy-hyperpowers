@@ -493,6 +493,8 @@ def _execute(
     if args.profile == "read-only":
         expanded, walk_restricted, denied = _expand_reads(translated, root, patterns)
         restricted += walk_restricted
+    # Set before the profile branch so a launch that fails still reports them.
+    result.restricted = list(restricted)
     if args.profile == overlay.COMMANDS:
         launch = _sandboxed(
             agy, project, translated, patterns, prompt, result=result, job_dir=job_dir
@@ -501,7 +503,7 @@ def _execute(
         launch = _Launch(
             overlay.build_overlay(args.profile, translated, expanded), prompt, root, job_dir
         )
-    result.restricted = [*restricted, *launch.restricted]
+    result.restricted.extend(launch.restricted)
     request = runner.RunRequest(
         agy=agy,
         overlay=launch.overlay,

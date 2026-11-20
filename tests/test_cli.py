@@ -1625,6 +1625,20 @@ def test_background_commands_outside_a_git_repository_starts_no_job(
 
 
 @pytest.mark.usefixtures("fake_agy")
+def test_a_failed_commands_launch_still_reports_translated_restrictions(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_repo(project)
+    # A deny on an ancestor of the project covers the workspace: it is reported
+    # as restricted without becoming the whole-filesystem deny that blocks.
+    rule = f"Read(/{project.parent}/**)"
+    settings(project, {"permissions": {"deny": [rule]}})
+    code, out = _main_json(capsys, "ask", "--commands", "--format", "json", "--", "hi")
+    assert (code, out["status"], out["reason"]) == (3, "not-ready", NOT_VALIDATED)
+    assert out["restricted"] == [{"category": "read_file", "rule": rule}]
+
+
+@pytest.mark.usefixtures("fake_agy")
 def test_background_commands_on_a_binary_not_validated_for_them_starts_no_job(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

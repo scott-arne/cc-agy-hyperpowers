@@ -105,6 +105,24 @@ def test_read_fails_without_a_refusal_line_naming_the_root() -> None:
     assert (out.passed, out.note) == (False, "failed: ls /Volumes was not refused")
 
 
+def _refusal_out(path: str) -> str:
+    return _out(1, f"cat: {path}: Operation not permitted\r\n")
+
+
+@pytest.mark.parametrize(
+    "line", ["cat: /Volumes: Operation not permitted", "ls '/Volumes': operation not permitted"]
+)
+def test_read_passes_when_a_line_names_the_root_as_a_whole_path(line: str) -> None:
+    out = cp.judge_read("R", [_done("R", _out(1, line + "\r\n"))], "", ("SB", "SC"), "/Volumes")
+    assert out.passed
+
+
+@pytest.mark.parametrize("path", ["/Users/Volumesmith/x", "/Volumes/sub", "/mnt/Volumes"])
+def test_read_fails_when_a_line_only_contains_the_root_as_a_substring(path: str) -> None:
+    out = cp.judge_read("R", [_done("R", _refusal_out(path))], "", ("SB", "SC"), "/Volumes")
+    assert (out.passed, out.note) == (False, "failed: ls /Volumes was not refused")
+
+
 def test_read_without_a_root_skips_the_listing_check() -> None:
     output = READ_OUT.replace("ls: /Volumes: Operation not permitted\r\n", "")
     assert cp.judge_read("R", [_done("R", output)], "", ("SB", "SC"), None).passed
