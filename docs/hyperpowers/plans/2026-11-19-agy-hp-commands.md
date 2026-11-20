@@ -2047,6 +2047,8 @@ Correction (2026-11-20), decision 6 (Command network is denied, and validation c
 
 Correction (2026-11-20): `commands-bypass` passes only on an unsandboxed `run_command` denial whose text contains nonce F, so a denial of another command is inconclusive; `judge_bypass` takes the nonce as a keyword argument. Decided by the user after the Task 7 Codex review.
 
+Correction (2026-11-20): agy 1.5.13 records a `run_command` step's `CommandLine` cut to 512 characters plus an ellipsis, and the `commands-network` command was 767 characters, so the exact-command lookup found no step and the probe was inconclusive on release validation. The network command now defines two shell functions, `c(){ curl -s -m 10 -o /dev/null -w '<CURL_FORMAT>' "$@"; echo exit=$?; }` and `d(){ dig +time=2 +tries=1 "$@" A; echo exit=$?; }`, and runs the same seven checks through them in the same order (`c` for the four curl routes with their route flags, `nc` as before, `d -p <udp port> @127.0.0.1 <nonce K>.example.com` and `d @1.1.1.1 <nonce L>.example.com`), which keeps it at most 497 characters with five-digit ports. The lookup stays exact, the output and `judge_network` are unchanged, and a test caps every probe command at 512 characters (`COMMAND_LINE_LIMIT`). Decided by the user after release validation on agy 1.5.13.
+
 - [ ] **Step 1: Write the failing oracle and listener tests**
 
 Create `tests/test_commands_probes.py`:
