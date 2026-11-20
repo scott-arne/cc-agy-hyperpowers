@@ -177,3 +177,19 @@ def test_manifest_descriptions_mention_the_triggers(manifest: Path) -> None:
     entry = data if "plugins" not in data else data["plugins"][0]
     assert "triggers" in entry["description"]
     assert "off until chosen in /agy-hp:setup" in entry["description"]
+
+
+def test_ask_passes_commands_as_the_commands_profile() -> None:
+    head, _, body = _body("ask").partition("\n---\n")
+    description = next(line for line in head.splitlines() if line.startswith("description:"))
+    hint = next(line for line in head.splitlines() if line.startswith("argument-hint:"))
+    assert "--commands" in description
+    assert "--commands" in hint
+    assert "`--commands`" in body
+    assert "`--profile commands`" in body
+
+
+def test_setup_reports_the_commands_key() -> None:
+    body = _body("setup")
+    assert "`commands`" in body
+    assert "commands profile" in body

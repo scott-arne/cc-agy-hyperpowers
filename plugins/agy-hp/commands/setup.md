@@ -14,11 +14,12 @@ Make at most these three Bash calls, in this order (step 3 is a question, not a 
 
    - `status` and `reason`;
    - the agy binary (`agyPath`, `agyVersion`) and whether it came from `AGY_BIN` (`source`);
+   - `commands`: whether this binary is validated for the commands profile, in which agy runs shell commands in a sandboxed copy of the repository (`true`, `false`, or `null` when the binary could not be checked);
    - with `<shimPath>` replaced by the `shimPath` value, the exact entries to add to their Claude Code settings:
      - `permissions.allow`: `"Bash(<shimPath>:*)"`
      - `sandbox.excludedCommands`: `"<shimPath> *"`
 
-   Tell them the entries hold the shim's absolute path, so they must be re-added whenever that path changes, for example after a plugin update when the plugin is installed from a versioned marketplace cache. If `status` is `not-ready` and the reason names `agy-hp validate`, tell them to run validate once in their own terminal, outside Claude's sandbox, against the binary preflight found: `AGY_BIN="<agyPath>" "<shimPath>" validate` when `source` is `AGY_BIN` (a terminal without it may resolve a different agy), otherwise `"<shimPath>" validate`. Tell them to check that the `agyPath` validate prints matches the one above.
+   Tell them the entries hold the shim's absolute path, so they must be re-added whenever that path changes, for example after a plugin update when the plugin is installed from a versioned marketplace cache. If `status` is `not-ready` and the reason names `agy-hp validate`, or `commands` is `false`, tell them to run validate once in their own terminal, outside Claude's sandbox, against the binary preflight found: `AGY_BIN="<agyPath>" "<shimPath>" validate` when `source` is `AGY_BIN` (a terminal without it may resolve a different agy), otherwise `"<shimPath>" validate`. Tell them to check that the `agyPath` validate prints matches the one above.
 
 2. Read the trigger settings:
 

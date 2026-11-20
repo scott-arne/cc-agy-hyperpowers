@@ -59,7 +59,7 @@ def test_procedures_name_their_commands() -> None:
         "/x/agy-hp result <jobId>",
         "/x/agy-hp cancel <jobId>",
         "/x/agy-hp review --staged --schema builtin:review",
-        "/x/agy-hp ask --background --timeout 990 -- '<prompt>'",
+        "/x/agy-hp ask --profile commands --background --timeout 990 -- '<prompt>'",
         "/x/agy-hp ask --sealed -- '<prompt>'",
     ):
         assert command in text
@@ -129,7 +129,7 @@ def test_stuck_runs_in_the_background_with_two_waits() -> None:
     assert text is not None
     stuck = text[text.index("Trigger stuck:") :]
     steps = [
-        "/x/agy-hp ask --background --timeout 990 -- '<prompt>'",
+        "/x/agy-hp ask --profile commands --background --timeout 990 -- '<prompt>'",
         "/x/agy-hp wait --timeout 540 <jobId>",
         (
             "The first wait reporting status running is not a failed call: wait once more the "
@@ -144,6 +144,11 @@ def test_stuck_runs_in_the_background_with_two_waits() -> None:
     positions = [stuck.index(step) for step in steps]
     assert positions == sorted(positions)
     assert "/x/agy-hp ask -- '<prompt>'" not in text
+    assert (
+        "(the commands profile: agy works in a sandboxed copy of the repository and can run "
+        "its tests there)"
+    ) in stuck
+    assert "(the read-only profile" not in stuck
 
 
 def test_stuck_budget_fits_two_waits() -> None:

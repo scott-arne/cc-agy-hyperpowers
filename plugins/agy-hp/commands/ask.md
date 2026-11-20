@@ -1,6 +1,6 @@
 ---
-description: Ask Antigravity (agy) a read-only question; add --sealed to give it no tools, --background to run it as a job
-argument-hint: "[--sealed] [--background] [--input FILE]... [--schema S] [--model M] [--effort E] [--timeout N] <prompt>"
+description: Ask Antigravity (agy) a read-only question; add --sealed to give it no tools, --commands to let it run commands in a sandboxed copy of the repository, --background to run it as a job
+argument-hint: "[--sealed | --commands] [--background] [--input FILE]... [--schema S] [--model M] [--effort E] [--timeout N] <prompt>"
 ---
 
 Raw arguments:
@@ -9,7 +9,7 @@ Raw arguments:
 $ARGUMENTS
 ```
 
-Read options only from the start of the arguments. Take the known options in turn: `--sealed`, `--background`, `--input FILE` (any number of times), `--schema S`, `--model M`, `--effort E`, `--timeout N`. Stop at the first word that is not one of them, or at `--`, which is dropped. Everything after that point is the prompt, even if it mentions an option. If the first word after the options starts with `--`, tell the user it is not a known option and stop.
+Read options only from the start of the arguments. Take the known options in turn: `--sealed`, `--commands`, `--background`, `--input FILE` (any number of times), `--schema S`, `--model M`, `--effort E`, `--timeout N`. Stop at the first word that is not one of them, or at `--`, which is dropped. Everything after that point is the prompt, even if it mentions an option. If the first word after the options starts with `--`, tell the user it is not a known option and stop.
 
 If no prompt was given, ask the user what to ask agy and stop. Otherwise make exactly one Bash call, with `dangerouslyDisableSandbox: true`, no `cd`, no environment prefix and no chaining:
 
@@ -19,6 +19,7 @@ If no prompt was given, ask the user what to ask agy and stop. Otherwise make ex
 
 - Pass the options before `--` in their original order. Write each option value (`FILE`, `S`, `M`, `E`, `N`) as one single-quoted shell argument, for example `--input 'notes/a b.md'`.
 - Pass the prompt after `--` as one single-quoted shell argument.
+- Pass `--commands` as `--profile commands`: agy then works in a sandboxed copy of the repository and can run commands there, such as the tests.
 - In every single-quoted argument, write each `'` as `'\''`.
 
 Without `--background`: return the command's stdout exactly as printed (agy's answer and the `[agy-hp]` footer), with no commentary before or after. If it exits non-zero, return its stderr line verbatim.

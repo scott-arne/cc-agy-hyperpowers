@@ -268,9 +268,10 @@ The text tells Claude:
   applied and the failure remains), compose a prompt holding the symptom,
   the exact error, each attempt and why it failed, and the relevant file
   paths, and asking for a diagnosis rather than a patch. Start
-  `<shim> ask --background --timeout 990 -- '<prompt>'` (the `read-only`
-  profile, so agy can read the repository). Keep investigating while it
-  runs, then run `<shim> wait --timeout 540 <jobId>`. The first wait
+  `<shim> ask --profile commands --background --timeout 990 -- '<prompt>'`
+  (the `commands` profile: agy works in a sandboxed copy of the repository
+  and can run its tests there). Keep investigating while it runs, then
+  run `<shim> wait --timeout 540 <jobId>`. The first wait
   reporting status `running` is not a failed call: wait once more the
   same way. If the second wait also reports `running`, run
   `<shim> cancel <jobId>` and treat it as a failed call. Otherwise run

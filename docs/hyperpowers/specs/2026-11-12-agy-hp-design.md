@@ -328,6 +328,11 @@ cache lives at `~/.cache/agy-hp/preflight-<sha256 of fingerprint>.json`.
 
 ### Fixed ceiling (every profile, not caller-adjustable)
 
+The ceiling applies to `sealed` and `read-only`. The `commands` profile
+(`docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`, "Launch")
+keeps it without `command(regex:.*)` and sets
+`toolPermission: "proceed-in-sandbox"` with empty `allow` and `ask` lists.
+
 Overlay keys:
 
 - `toolPermission: "request-review"`, so headless mode auto-denies anything
@@ -419,6 +424,9 @@ which is compared against that version's table
   Claude rule denies the path or domain. In headless mode agy 1.5.8 offers
   `read_file` but no directory lister or content search (fact 8), so agy
   reads paths named in the prompt or in files it has read.
+- **`commands`**: agy runs shell commands under its terminal sandbox in a
+  throwaway copy of the repository; defined by
+  `docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`.
 
 ### Residual risk
 
@@ -1230,8 +1238,9 @@ last run, so ordinary runs stay blocked until then.
 
 ## Out of scope for v1
 
-Shell commands in any profile, write-capable profiles, an ACP broker, model
-aliases, image generation, full JSON Schema validation of results, a
-subagent or skill, an in-sandbox mode, and the
+Shell commands outside the `commands` profile (see
+`docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`), write-capable
+profiles, an ACP broker, model aliases, image generation, full JSON Schema
+validation of results, a subagent or skill, an in-sandbox mode, and the
 hyperpowers-side gate integration (a separate project that consumes
 `preflight` and `review --format json`).
