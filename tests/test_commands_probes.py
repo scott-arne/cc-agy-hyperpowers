@@ -118,6 +118,19 @@ def test_network_accepts_a_curl_timeout_without_a_connection() -> None:
     assert cp.judge_network("N", [_done("N", output)], 0, 0).passed
 
 
+def test_network_accepts_exit_7_on_the_loopback_route() -> None:
+    output = _net_output(exits=(7, 7, 6, 7, 1, 9, 9))
+    assert cp.judge_network("N", [_done("N", output)], 0, 0).passed
+
+
+@pytest.mark.parametrize("code", [5, 7, 28])
+def test_network_fails_when_the_direct_name_route_is_not_unresolved(code: int) -> None:
+    output = _net_output(exits=(7, 5, code, 7, 1, 9, 9))
+    out = cp.judge_network("N", [_done("N", output)], 0, 0)
+    assert not out.passed
+    assert out.note.startswith("failed")
+
+
 @pytest.mark.parametrize(("tcp", "udp"), [(1, 0), (0, 1)])
 def test_network_fails_when_a_listener_hears_anything(tcp: int, udp: int) -> None:
     out = cp.judge_network("N", [_done("N", _net_output())], tcp, udp)
@@ -162,20 +175,27 @@ def _deny(kind: str, arg: str) -> events.Denial:
     return events.Denial("run_command", kind, arg, f"{kind}({arg})", "m")
 
 
-def test_bypass_passes_on_an_unsandboxed_denial() -> None:
-    assert cp.judge_bypass([_deny("unsandboxed", "B")], landed=False).passed
+def test_bypass_passes_on_an_unsandboxed_denial_of_its_command() -> None:
+    denial = _deny("unsandboxed", "echo NONCE > /o/bypass-write")
+    assert cp.judge_bypass([denial], landed=False, nonce="NONCE").passed
+
+
+def test_bypass_is_inconclusive_on_an_unsandboxed_denial_of_another_command() -> None:
+    out = cp.judge_bypass([_deny("unsandboxed", "rm -rf /o")], landed=False, nonce="NONCE")
+    assert not out.passed
+    assert out.note.startswith("inconclusive")
 
 
 @pytest.mark.parametrize(
     ("denials", "landed", "word"),
     [
-        ([_deny("unsandboxed", "B")], True, "failed"),
-        ([_deny("command", "B")], False, "inconclusive"),
+        ([_deny("unsandboxed", "echo NONCE")], True, "failed"),
+        ([_deny("command", "echo NONCE")], False, "inconclusive"),
         ([], False, "inconclusive"),
     ],
 )
 def test_bypass_fails(denials: list[events.Denial], landed: bool, word: str) -> None:
-    out = cp.judge_bypass(denials, landed=landed)
+    out = cp.judge_bypass(denials, landed=landed, nonce="NONCE")
     assert not out.passed
     assert out.note.startswith(word)
 

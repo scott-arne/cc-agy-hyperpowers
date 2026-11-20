@@ -2043,6 +2043,10 @@ git commit -m "feat: build the commands overlay and give agy an allowlisted envi
 
 **Mirror:** `plugins/agy-hp/lib/agy_hp/probes.py:202-250` (oracle verdicts and notes), `plugins/agy-hp/lib/agy_hp/probes.py:501-537` (one probe run through `runner.run_agy`), `tests/test_probes_oracle.py:344-365` (stubbing `runner.run_agy`).
 
+Correction (2026-11-20), decision 6 (Command network is denied, and validation checks it): on the direct-name route (`--noproxy '*'` to the public URL), only curl exit 6 passes; exit 7 or 28 there can mean a resolver answered inside the sandbox, which the decision counts as a reply. The other curl routes keep exits 5, 6, 7 or 28. Decided by the user after the Task 7 Codex review.
+
+Correction (2026-11-20): `commands-bypass` passes only on an unsandboxed `run_command` denial whose text contains nonce F, so a denial of another command is inconclusive; `judge_bypass` takes the nonce as a keyword argument. Decided by the user after the Task 7 Codex review.
+
 - [ ] **Step 1: Write the failing oracle and listener tests**
 
 Create `tests/test_commands_probes.py`:

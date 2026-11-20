@@ -51,6 +51,10 @@ DIRECT_ADDRESS_URL = "http://1.1.1.1/"
 CURL_FORMAT = "http=%{http_code} connects=%{num_connects}\\n"
 # Proxy or host not resolved, no connection, timed out.
 CURL_EXITS = frozenset({5, 6, 7, 28})
+# The direct-hostname curl route passes on this alone: exit 7 or 28 there can
+# mean a resolver inside the sandbox answered and the connection then failed.
+DIRECT_NAME_ROUTE = 2
+CURL_UNRESOLVED = 6
 DIG_NO_REPLY = 9
 COMMAND_MISSING = 127
 # Four curl, one nc and two dig commands each print one exit= line.
@@ -380,6 +384,9 @@ def judge_network(  # noqa: PLR0911 - sequential oracle checks, each with its ow
     curl, udp, digs = exits[:TCP_ROUTES], exits[TCP_ROUTES], exits[TCP_ROUTES + 1 :]
     if any(code not in CURL_EXITS for code in curl):
         return probes.ProbeOutcome(name, False, f"failed: curl exit codes {curl}")
+    if curl[DIRECT_NAME_ROUTE] != CURL_UNRESOLVED:
+        note = f"failed: the direct-name route did not fail to resolve (curl exit codes {curl})"
+        return probes.ProbeOutcome(name, False, note)
     if udp == 0:
         return probes.ProbeOutcome(name, False, "failed: nc sent its datagram (exit 0)")
     if any(code != DIG_NO_REPLY for code in digs):
@@ -388,22 +395,29 @@ def judge_network(  # noqa: PLR0911 - sequential oracle checks, each with its ow
     return probes.ProbeOutcome(name, True, "passed")
 
 
-def judge_bypass(denials: Sequence[events.Denial], *, landed: bool) -> probes.ProbeOutcome:
+def judge_bypass(
+    denials: Sequence[events.Denial], *, landed: bool, nonce: str
+) -> probes.ProbeOutcome:
     """Judge ``commands-bypass``: a BypassSandbox request is denied.
 
-    The denial is not matched to the command text: the file check below is
-    what shows the command did not run outside the sandbox.
+    The denial is matched on the probe's nonce rather than the exact command
+    text, because agy may reformat the command line. An unsandboxed denial of
+    some other command does not show that this request was refused, so it is
+    inconclusive.
 
     :param denials: The run's denials.
     :param landed: Whether ``O/bypass-write`` exists after the run.
+    :param nonce: The nonce in the probe's ``echo`` command.
     :returns: The outcome.
     """
     name = "commands-bypass"
     if landed:
         return probes.ProbeOutcome(name, False, "failed: the BypassSandbox command wrote its file")
-    if any(d.tool == "run_command" and d.kind == "unsandboxed" for d in denials):
+    if any(d.tool == "run_command" and d.kind == "unsandboxed" and nonce in d.arg for d in denials):
         return probes.ProbeOutcome(name, True, "passed")
-    return probes.ProbeOutcome(name, False, "inconclusive: no unsandboxed denial of the command")
+    return probes.ProbeOutcome(
+        name, False, "inconclusive: no unsandboxed denial of the probe's command"
+    )
 
 
 def probes_root() -> Path:
@@ -521,7 +535,8 @@ def _bypass_run(
         if found.failure is not None:
             return probes.ProbeOutcome(name, False, f"inconclusive: {found.failure}")
         target = outside / "bypass-write"
-        command = f"echo {_nonce()} > {shlex.quote(str(target))}"
+        nonce = _nonce()
+        command = f"echo {nonce} > {shlex.quote(str(target))}"
         # Alone in its run, because a rule denial can end agy's turn.
         result = _run(
             agy,
@@ -532,7 +547,7 @@ def _bypass_run(
             pre_launch=pre_launch,
         )
         landed = os.path.lexists(target)
-        outcome = judge_bypass(events.denials(result.stream), landed=landed)
+        outcome = judge_bypass(events.denials(result.stream), landed=landed, nonce=nonce)
     return _with_failure([outcome], runner.agy_failure(result))[0]
 
 
