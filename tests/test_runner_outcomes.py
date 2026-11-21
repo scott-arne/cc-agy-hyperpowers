@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import pytest
 
@@ -626,12 +627,36 @@ def test_run_agy_refuses_a_commands_request_before_agy_starts(
     assert not (tmp_path / "record.json").exists()
 
 
-def test_prune_continues_past_a_directory_it_cannot_remove() -> None:
+def test_prune_removes_a_run_a_command_made_unremovable() -> None:
+    run_dir = runner.create_run_dir()
+    locked = run_dir / "workspace" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "f").write_text("x")
+    locked.chmod(0)
+    try:
+        _aged(run_dir, 8)
+        assert runner.prune_runs() == 1
+        assert not run_dir.exists()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            locked.chmod(0o700)
+
+
+def test_prune_continues_past_a_directory_it_cannot_remove(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     stuck, old = runner.create_run_dir(), runner.create_run_dir()
     locked = stuck / "workspace" / "locked"
     locked.mkdir(parents=True)
     (locked / "f").write_text("x")
     locked.chmod(0)
+    real_chmod = os.chmod
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        msg = "refused"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(os, "chmod", refuse)
     try:
         _aged(stuck, 8)
         _aged(old, 8)
@@ -639,7 +664,9 @@ def test_prune_continues_past_a_directory_it_cannot_remove() -> None:
         assert not old.exists()
         assert stuck.exists()
     finally:
-        locked.chmod(0o700)
+        monkeypatch.undo()
+        with contextlib.suppress(FileNotFoundError):
+            real_chmod(locked, 0o700)
 
 
 def test_run_agy_gives_agy_only_the_requested_environment(fake_agy: Path, tmp_path: Path) -> None:

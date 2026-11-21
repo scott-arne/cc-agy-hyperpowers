@@ -7,9 +7,7 @@ import json
 import os
 import re
 import secrets
-import shutil
 import signal
-import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -913,45 +911,14 @@ def prune_runs(now: Optional[float] = None) -> int:
 
     Only real, user-owned, run-pattern directories directly under a real,
     user-owned run root are removed, and only when ``shutil.rmtree`` resists
-    symlink attacks on this platform.
+    symlink attacks on this platform (:func:`fsafe.prunable_cache`). A run
+    whose copy a command made unremovable by its mode bits is removed too
+    (:func:`fsafe.remove_tree`).
 
     :param now: Current time; defaults to ``time.time()``.
     :returns: Number of directories removed.
     """
-    if not shutil.rmtree.avoids_symlink_attacks:
-        return 0
-    cache = fsafe.cache_root()
-    if not cache.exists() and not cache.is_symlink():
-        return 0
-    try:
-        # Same check the run path applies; it never creates an existing dir.
-        fsafe.ensure_private_dir(cache)
-    except fsafe.UnsafePathError:
-        return 0
-    root = runs_root()
-    try:
-        root_stat = os.lstat(root)
-    except FileNotFoundError:
-        return 0
-    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid():
+    if not fsafe.prunable_cache():
         return 0
     current = time.time() if now is None else now
-    removed = 0
-    with os.scandir(root) as entries:
-        for entry in entries:
-            if not RUN_NAME_RE.fullmatch(entry.name):
-                continue
-            st = entry.stat(follow_symlinks=False)
-            if (
-                stat.S_ISDIR(st.st_mode)
-                and st.st_uid == os.getuid()
-                and current - st.st_mtime > PRUNE_AGE_S
-            ):
-                try:
-                    shutil.rmtree(entry.path)
-                except OSError:
-                    # A command in a commands run can make part of its copy
-                    # unremovable; the other runs must still be pruned.
-                    continue
-                removed += 1
-    return removed
+    return fsafe.prune_dirs(runs_root(), RUN_NAME_RE, PRUNE_AGE_S, current)

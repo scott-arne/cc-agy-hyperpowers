@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -244,3 +246,94 @@ def test_remove_tree_of_a_missing_path_is_true(tmp_path: Path) -> None:
     if not shutil.rmtree.avoids_symlink_attacks:
         pytest.skip("remove_tree returns False before looking on this platform")
     assert fsafe.remove_tree(tmp_path / "missing") is True
+
+
+def _aged(path: Path, seconds: float) -> None:
+    t = time.time() - seconds
+    os.utime(path, (t, t), follow_symlinks=False)
+
+
+@needs_safe_rmtree
+def test_prune_dirs_removes_only_old_matching_real_dirs(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    old, young, other = root / "x-1", root / "x-2", root / "y-1"
+    for d in (old, young, other):
+        d.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    link = root / "x-3"
+    link.symlink_to(target)
+    for p in (old, other, link):
+        _aged(p, 100)
+    assert fsafe.prune_dirs(root, re.compile(r"^x-\d$"), 50, time.time()) == 1
+    assert not old.exists()
+    assert young.exists()
+    assert other.exists()
+    assert link.is_symlink()
+    assert target.exists()
+
+
+def test_prune_dirs_without_a_root_is_zero(tmp_path: Path) -> None:
+    assert fsafe.prune_dirs(tmp_path / "missing", re.compile(r"^x$"), 0, time.time()) == 0
+
+
+def test_prune_dirs_refuses_a_symlinked_root(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    victim = real / "x-1"
+    victim.mkdir(parents=True)
+    _aged(victim, 100)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert fsafe.prune_dirs(link, re.compile(r"^x-\d$"), 50, time.time()) == 0
+    assert victim.exists()
+
+
+def test_prunable_cache_is_false_without_a_cache() -> None:
+    assert fsafe.prunable_cache() is False
+
+
+def test_prunable_cache_refuses_a_group_writable_cache() -> None:
+    cache = fsafe.ensure_private_dir(fsafe.cache_root())
+    cache.chmod(0o770)
+    try:
+        assert fsafe.prunable_cache() is False
+    finally:
+        _REAL_CHMOD(cache, 0o700)
+
+
+class _VanishedEntry:
+    """A scandir entry removed by a concurrent prune before it was inspected."""
+
+    name = "x-0"
+    path = "/nonexistent/x-0"
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:  # noqa: ARG002 - os.DirEntry's signature
+        raise FileNotFoundError(self.path)
+
+
+@contextlib.contextmanager
+def _with_vanished(entries: Any) -> Iterator[list[Any]]:
+    with entries as listed:
+        yield [_VanishedEntry(), *listed]
+
+
+@needs_safe_rmtree
+def test_prune_dirs_continues_past_an_entry_that_vanished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    old = root / "x-1"
+    old.mkdir(parents=True)
+    _aged(old, 100)
+    real_scandir = os.scandir
+
+    def scandir(path: Any) -> Any:
+        # Only the prune's own listing; rmtree's listings stay real.
+        if path != root:
+            return real_scandir(path)
+        return _with_vanished(real_scandir(path))
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert fsafe.prune_dirs(root, re.compile(r"^x-\d$"), 50, time.time()) == 1
+    assert not old.exists()

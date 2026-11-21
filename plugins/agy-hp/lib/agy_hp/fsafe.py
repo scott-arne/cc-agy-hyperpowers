@@ -13,7 +13,10 @@ import secrets
 import shutil
 import stat
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    import re
 
 
 class UnsafePathError(Exception):
@@ -196,3 +199,66 @@ def _restore_owner_permissions(path: Path) -> None:
         ):
             for name in dirs:
                 _chmod_owner_rwx(name, root_fd)
+
+
+def prunable_cache() -> bool:
+    """Report whether directories under the cache root may be pruned.
+
+    :returns: False when ``shutil.rmtree`` does not resist symlink attacks
+        on this platform, when the cache root is absent, or when it is not
+        a private real directory owned by the user; True otherwise.
+    :raises OSError: If the cache root cannot be inspected.
+    """
+    if not shutil.rmtree.avoids_symlink_attacks:
+        return False
+    cache = cache_root()
+    if not cache.exists() and not cache.is_symlink():
+        return False
+    try:
+        # Same check the run path applies; it never creates an existing dir.
+        ensure_private_dir(cache)
+    except UnsafePathError:
+        return False
+    return True
+
+
+def prune_dirs(root: Path, name_re: re.Pattern[str], max_age_s: float, now: float) -> int:
+    """Remove old directories directly under ``root``.
+
+    Only real, user-owned directories whose names match ``name_re`` and
+    whose modification time is more than ``max_age_s`` before ``now`` are
+    removed, each with :func:`remove_tree`, and only under a real,
+    user-owned ``root``. One entry that is not removed does not stop the
+    others.
+
+    :param root: Directory whose entries are pruned.
+    :param name_re: Pattern an entry's whole name must match.
+    :param max_age_s: Age in seconds beyond which an entry is removed.
+    :param now: Current time, as from ``time.time()``.
+    :returns: Number of directories removed.
+    :raises OSError: If ``root`` exists but cannot be inspected.
+    """
+    try:
+        root_stat = os.lstat(root)
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid():
+        return 0
+    removed = 0
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not name_re.fullmatch(entry.name):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                # Removed or changed by a concurrent prune; the rest still go.
+                continue
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and now - st.st_mtime > max_age_s
+                and remove_tree(Path(entry.path))
+            ):
+                removed += 1
+    return removed
