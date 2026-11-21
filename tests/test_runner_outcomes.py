@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Any, Optional
 import pytest
 
 from agy_hp import events, fsafe, locate, review_schema, runner
-from conftest import AUTO_DENY_MESSAGE, DENY_MESSAGE, ev_init, ev_result, ev_step
+from conftest import (
+    AUTO_DENY_MESSAGE,
+    DENY_MESSAGE,
+    ev_init,
+    ev_result,
+    ev_step,
+    needs_safe_rmtree,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -627,6 +634,7 @@ def test_run_agy_refuses_a_commands_request_before_agy_starts(
     assert not (tmp_path / "record.json").exists()
 
 
+@needs_safe_rmtree
 def test_prune_removes_a_run_a_command_made_unremovable() -> None:
     run_dir = runner.create_run_dir()
     locked = run_dir / "workspace" / "locked"
@@ -642,6 +650,7 @@ def test_prune_removes_a_run_a_command_made_unremovable() -> None:
             locked.chmod(0o700)
 
 
+@needs_safe_rmtree
 def test_prune_continues_past_a_directory_it_cannot_remove(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

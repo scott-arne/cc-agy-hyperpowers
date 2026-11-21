@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import stat
 import sys
 from typing import TYPE_CHECKING, Optional
@@ -11,6 +12,13 @@ import pytest
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+# fsafe.remove_tree returns False without touching anything on such platforms,
+# so a test that expects a removal skips there.
+needs_safe_rmtree = pytest.mark.skipif(
+    not shutil.rmtree.avoids_symlink_attacks,
+    reason="remove_tree removes nothing where rmtree is open to symlink attacks",
+)
 
 DENY_MESSAGE = (
     'permission check failed for {kind} "{arg}": Permission denied for '

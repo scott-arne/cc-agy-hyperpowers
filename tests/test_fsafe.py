@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from agy_hp import fsafe
+from conftest import needs_safe_rmtree
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -105,11 +106,6 @@ def test_read_private_file(tmp_path: Path) -> None:
 # Saved before any test patches os.chmod, so teardown can always restore modes.
 _REAL_CHMOD = os.chmod
 
-needs_safe_rmtree = pytest.mark.skipif(
-    not shutil.rmtree.avoids_symlink_attacks,
-    reason="remove_tree removes nothing where rmtree is open to symlink attacks",
-)
-
 
 def _unlock(*dirs: Path) -> None:
     # Parents first, so each later path is reachable.
@@ -186,6 +182,24 @@ def test_remove_tree_reports_a_tree_it_cannot_unlock(
     monkeypatch.setattr(os, "chmod", unsupported)
     assert fsafe.remove_tree(locked_tree) is False
     assert os.path.lexists(locked_tree)
+
+
+@needs_safe_rmtree
+def test_remove_tree_skips_only_the_directory_whose_chmod_fails(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse_c(name: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if name == "c":
+            msg = "refused"
+            raise PermissionError(msg)
+        _REAL_CHMOD(name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", refuse_c)
+    assert fsafe.remove_tree(locked_tree) is False
+    # The pass carried on past c: a (mode 500) and a/b (mode 000) were
+    # unlocked, so the retry removed them while c stays locked.
+    assert not os.path.lexists(locked_tree / "a")
+    assert os.path.lexists(locked_tree / "c")
 
 
 @needs_safe_rmtree
