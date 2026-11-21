@@ -102,17 +102,17 @@ command may have changed and reports whether it is gone.
 4. It walks `os.fwalk(path, topdown=True, follow_symlinks=False,
    onerror=<ignore>)`. For each `(root, dirs, files, rootfd)` it calls
    `os.chmod(name, 0o700, dir_fd=rootfd, follow_symlinks=False)` for each
-   name in `dirs`, before fwalk descends into them. An `OSError` or
-   `NotImplementedError` from a chmod is ignored.
+   name in `dirs`, before fwalk descends into them. An `OSError`,
+   `ValueError` or `NotImplementedError` from a chmod is ignored.
 5. It retries `shutil.rmtree(path, ignore_errors=True)` once and returns
    whether `path` is gone (by `lstat`).
 
-`remove_tree` never raises `OSError` or `NotImplementedError`. In steps
-3 and 4, a failure of the `lstat`, of opening the parent, of the root
+`remove_tree` never raises `OSError`, `ValueError` or
+`NotImplementedError`. In steps 3 and 4, a failure of the `lstat`, of opening the parent, of the root
 chmod or of the walk itself ends the permission pass and goes straight
 to step 5; a failure of one directory's chmod skips only that directory.
 The parent descriptor is closed on every path. So a pass that changes
-nothing (for example every chmod raising `NotImplementedError`) leaves
+nothing (for example every chmod raising `ValueError`) leaves
 the retry to fail, and the call returns False with the tree in place.
 Callers therefore need no exception handling of their own for removal.
 
@@ -122,8 +122,10 @@ A symlink in `dirs` (Python 3.9's fwalk lists links to directories there;
 3.15's lists them with the files) gets at most its own mode changed on
 macOS, or a caught error on Linux, and fwalk never descends into it. On macOS `fchmodat` honours `AT_SYMLINK_NOFOLLOW`; on
 Linux, glibc 2.32 and later implement it for non-links and refuse links,
-and an older glibc makes Python raise `NotImplementedError`, so the helper
-leaves the tree as 0.5.0 would.
+and where nofollow `fchmodat` is unsupported (glibc before 2.32 for
+every path, and any glibc for a symlink) CPython raises `ValueError`
+because `dir_fd` is set, which the helper catches, leaving the tree as
+0.5.0 would.
 
 Callers:
 
@@ -199,7 +201,7 @@ teardown, so pytest can remove its temporary directories.
   True; a tree holding a symlink to a directory outside it is removed and
   the outside directory keeps its mode and contents; with
   `avoids_symlink_attacks` false (monkeypatched) it returns False and the
-  tree is untouched; with `os.chmod` raising `NotImplementedError`
+  tree is untouched; with `os.chmod` raising `ValueError`
   (monkeypatched) it returns False and the tree stays; an ordinary tree is
   removed without any chmod call.
 - `prune_dirs`: the existing `prune_runs` cases still pass; an old run

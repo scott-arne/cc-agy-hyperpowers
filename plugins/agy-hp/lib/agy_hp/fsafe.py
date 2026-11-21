@@ -154,8 +154,11 @@ def _gone(path: Path) -> bool:
 def _chmod_owner_rwx(name: str, dir_fd: int) -> bool:
     try:
         os.chmod(name, 0o700, dir_fd=dir_fd, follow_symlinks=False)
-    except (OSError, NotImplementedError):
-        # NotImplementedError: a glibc too old for nofollow fchmodat.
+    except (OSError, ValueError, NotImplementedError):
+        # Where fchmodat cannot honour AT_SYMLINK_NOFOLLOW (glibc before
+        # 2.32, or any glibc for a symlink), CPython raises ValueError
+        # because dir_fd is set; NotImplementedError covers platforms that
+        # lack the option altogether.
         return False
     return True
 
@@ -182,9 +185,10 @@ def _restore_owner_permissions(path: Path) -> None:
             os.close(parent_fd)
     if not root_done:
         return
-    # remove_tree promises callers no OSError or NotImplementedError, so the
-    # walk itself is guarded as well as each chmod.
-    with contextlib.suppress(OSError, NotImplementedError):
+    # remove_tree promises callers no OSError, ValueError or
+    # NotImplementedError, so the walk itself is guarded as well as each
+    # chmod.
+    with contextlib.suppress(OSError, ValueError, NotImplementedError):
         # topdown: each level's directories are opened up before fwalk
         # descends into them.
         for _root, dirs, _files, root_fd in os.fwalk(

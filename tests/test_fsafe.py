@@ -169,12 +169,13 @@ def test_remove_tree_does_nothing_where_rmtree_is_unsafe(
 
 
 @needs_safe_rmtree
+@pytest.mark.parametrize("error", [ValueError, NotImplementedError])
 def test_remove_tree_reports_a_tree_it_cannot_unlock(
-    locked_tree: Path, monkeypatch: pytest.MonkeyPatch
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
     def unsupported(*_args: Any, **_kwargs: Any) -> None:
         msg = "chmod: follow_symlinks unavailable on this platform"
-        raise NotImplementedError(msg)
+        raise error(msg)
 
     monkeypatch.setattr(os, "chmod", unsupported)
     assert fsafe.remove_tree(locked_tree) is False
@@ -200,7 +201,7 @@ def test_remove_tree_removes_an_ordinary_tree_without_chmod(
 
 
 @needs_safe_rmtree
-@pytest.mark.parametrize("error", [NotImplementedError, PermissionError])
+@pytest.mark.parametrize("error", [ValueError, NotImplementedError, PermissionError])
 def test_remove_tree_reports_a_walk_that_fails(
     locked_tree: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
