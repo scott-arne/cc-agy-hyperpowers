@@ -110,19 +110,21 @@ command may have changed and reports whether it is gone.
    whether `path` is gone (by `lstat`).
 
 `remove_tree` never raises `OSError`, `ValueError` or
-`NotImplementedError`. In steps 3 and 4, a failure of the `lstat`, of opening the parent, of the root
-chmod or of the walk itself ends the permission pass and goes straight
-to step 5; a failure of one directory's chmod skips only that directory.
-The parent descriptor is closed on every path. So a pass that changes
-nothing (for example every chmod raising `ValueError`) leaves
-the retry to fail, and the call returns False with the tree in place.
+`NotImplementedError`. In steps 3 and 4, a failure of the `lstat`, of
+opening the parent, of the root chmod or of the walk itself ends the
+permission pass and goes straight to step 5; a failure of one
+directory's chmod skips only that directory. The parent descriptor is
+closed on every path. So a pass that changes nothing (for example every
+chmod raising `ValueError`) leaves the retry to fail, and the call
+returns False with the tree in place.
 Callers therefore need no exception handling of their own for removal.
 
 Every chmod goes through a directory descriptor with nofollow, so a link
 swapped in anywhere in the tree cannot redirect it to anything outside.
 A symlink in `dirs` (Python 3.9's fwalk lists links to directories there;
 3.15's lists them with the files) gets at most its own mode changed on
-macOS, or a caught error on Linux, and fwalk never descends into it. On macOS `fchmodat` honours `AT_SYMLINK_NOFOLLOW`; on
+macOS, or a caught error on Linux, and fwalk never descends into it.
+On macOS `fchmodat` honours `AT_SYMLINK_NOFOLLOW`; on
 Linux, glibc 2.32 and later implement it for non-links and refuse links,
 and where nofollow `fchmodat` is unsupported (glibc before 2.32 for
 every path, and any glibc for a symlink) CPython raises `ValueError`
@@ -229,11 +231,11 @@ no interface. The version moves only through `vrzn -y bump patch`, which
 updates the four locations configured in `[tool.vrzn]`: `pyproject.toml`,
 `plugins/agy-hp/.claude-plugin/plugin.json`, and the metadata and plugin
 entry versions in `.claude-plugin/marketplace.json`; afterwards
-`vrzn get` shows 0.5.1 in all four. The bump comes after the full suite, mypy and ruff pass
-outside the sandbox and a live `validate` from the repository reports
-`"commands": true` with the probes root empty afterwards; the plugin
-update and a Claude Code restart follow it, then the manual acceptance
-below.
+`vrzn get` shows 0.5.1 in all four. The bump comes after the full
+suite, mypy and ruff pass outside the sandbox and a live `validate`
+from the repository reports `"commands": true` with the probes root
+empty afterwards; the plugin update and a Claude Code restart follow
+it, then the manual acceptance below.
 
 ## Manual acceptance
 
