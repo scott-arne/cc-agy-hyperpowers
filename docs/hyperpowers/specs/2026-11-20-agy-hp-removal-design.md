@@ -1,5 +1,7 @@
 # agy-hp removal: copies a command made unremovable, probe leftovers, the manifest wording
 
+**Outcome:** implemented 2026-11-20 (2026-11-20-agy-hp-removal.md); 4 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 Three follow-ups remained after the 0.5.0 acceptance run:
