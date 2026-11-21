@@ -22,6 +22,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,10 @@ PROBE_NAMES = (
     "commands-network",
     "commands-bypass",
 )
+# Covers whatever suffix tempfile.mkdtemp(prefix="commands-") produces,
+# whose length and alphabet tempfile does not document; the probes root is
+# private to agy-hp, so the wider pattern matches nothing else.
+PROBE_NAME_RE = re.compile(r"^commands-[A-Za-z0-9_]{1,64}$")
 PUBLIC_URL = "https://www.google.com/generate_204"
 DIRECT_ADDRESS_URL = "http://1.1.1.1/"
 # curl expands the "\n" itself. -s without -S keeps proxy host names out of
@@ -431,6 +436,22 @@ def probes_root() -> Path:
     :returns: The directory the probe workspaces go in.
     """
     return fsafe.cache_root() / "probes"
+
+
+def prune_probes(now: Optional[float] = None) -> int:
+    """Remove probe directories older than seven days.
+
+    A probe directory stays when its removal fails or ``validate`` is killed
+    before removing it (removal spec "The probes root is pruned like the
+    runs root"). The checks are the run prune's.
+
+    :param now: Current time; defaults to ``time.time()``.
+    :returns: Number of directories removed.
+    """
+    if not fsafe.prunable_cache():
+        return 0
+    current = time.time() if now is None else now
+    return fsafe.prune_dirs(probes_root(), PROBE_NAME_RE, runner.PRUNE_AGE_S, current)
 
 
 @contextmanager

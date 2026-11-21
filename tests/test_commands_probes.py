@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import socket
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -447,3 +449,48 @@ def test_the_probe_workspace_is_removed_after_a_command_locks_a_directory(
         for d in locked:
             with contextlib.suppress(FileNotFoundError):
                 d.chmod(0o700)
+
+
+def _aged(path: Path, days: float) -> None:
+    t = time.time() - days * 86400
+    os.utime(path, (t, t), follow_symlinks=False)
+
+
+def test_prune_probes_removes_only_old_probe_directories(tmp_path: Path) -> None:
+    fsafe.ensure_private_dir(fsafe.cache_root())
+    root = fsafe.ensure_private_dir(cp.probes_root())
+    old = root / "commands-abc123_x"
+    locked = old / "ws" / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    young = root / "commands-young001"
+    young.mkdir()
+    odd = root / "other-abc12345"
+    odd.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    link = root / "commands-link0001"
+    link.symlink_to(target)
+    for p in (old, odd, link):
+        _aged(p, 8)
+    try:
+        assert cp.prune_probes() == 1
+        assert not old.exists()
+        assert young.exists()
+        assert odd.exists()
+        assert link.is_symlink()
+        assert target.exists()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            locked.chmod(0o700)
+
+
+def test_prune_probes_without_a_cache_is_zero() -> None:
+    assert cp.prune_probes() == 0
+
+
+def test_probe_name_pattern_matches_mkdtemp_names(tmp_path: Path) -> None:
+    made = Path(tempfile.mkdtemp(prefix="commands-", dir=tmp_path))
+    assert cp.PROBE_NAME_RE.fullmatch(made.name)
+    assert not cp.PROBE_NAME_RE.fullmatch("commands-")
+    assert not cp.PROBE_NAME_RE.fullmatch("commands-abc\n")

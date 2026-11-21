@@ -1047,6 +1047,10 @@ def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
         _print_final(locate.preflight(before_launch=lambda agy: check(agy, None)))
         return 0
     if args.command == "validate":
+        # Housekeeping, as for the run prune above: only validate leaves
+        # probe directories, so only validate prunes them.
+        with contextlib.suppress(OSError, fsafe.UnsafePathError):
+            commands_probes.prune_probes()
         out = probes.validate_binary(
             before_launch=_launch_check(_project()), commands=commands_probes.run_commands
         )

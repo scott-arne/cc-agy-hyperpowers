@@ -1648,3 +1648,49 @@ def test_background_commands_on_a_binary_not_validated_for_them_starts_no_job(
     )
     assert (code, out["status"], out["reason"]) == (3, "not-ready", NOT_VALIDATED)
     assert _no_runs()
+
+
+def _validated() -> dict[str, object]:
+    return {
+        "status": "ok",
+        "agyPath": None,
+        "agyVersion": None,
+        "source": None,
+        "commands": False,
+        "probes": [],
+    }
+
+
+@pytest.mark.usefixtures("project")
+def test_validate_prunes_probe_directories_first(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    order: list[str] = []
+
+    def prune() -> int:
+        order.append("prune")
+        return 0
+
+    def fake(**_kwargs: object) -> dict[str, object]:
+        order.append("validate")
+        return _validated()
+
+    monkeypatch.setattr(commands_probes, "prune_probes", prune)
+    monkeypatch.setattr(probes, "validate_binary", fake)
+    assert cli.main(["validate"]) == 0
+    capsys.readouterr()
+    assert order == ["prune", "validate"]
+
+
+@pytest.mark.usefixtures("project")
+def test_a_failed_probe_prune_does_not_block_validate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom() -> int:
+        msg = "cache root is a symlink"
+        raise fsafe.UnsafePathError(msg)
+
+    monkeypatch.setattr(commands_probes, "prune_probes", boom)
+    monkeypatch.setattr(probes, "validate_binary", lambda **_kwargs: _validated())
+    assert cli.main(["validate"]) == 0
+    capsys.readouterr()
