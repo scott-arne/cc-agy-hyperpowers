@@ -154,7 +154,11 @@ def test_remove_tree_leaves_a_linked_outside_directory_alone(
     outside.mkdir()
     (outside / "keep").write_text("k")
     _REAL_CHMOD(outside, 0o750)
-    (locked_tree / "link").symlink_to(outside)
+    # Inside the mode-000 directory the first rmtree cannot reach the link, so
+    # the permission pass must walk over it without following it.
+    _REAL_CHMOD(locked_tree / "c", 0o700)
+    (locked_tree / "c" / "link").symlink_to(outside)
+    _REAL_CHMOD(locked_tree / "c", 0)
     assert fsafe.remove_tree(locked_tree) is True
     assert (outside.stat().st_mode & 0o777) == 0o750
     assert (outside / "keep").read_text() == "k"

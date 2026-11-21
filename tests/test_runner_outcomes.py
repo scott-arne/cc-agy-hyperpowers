@@ -664,7 +664,7 @@ def test_prune_continues_past_a_directory_it_cannot_remove(
         assert not old.exists()
         assert stuck.exists()
     finally:
-        monkeypatch.undo()
+        monkeypatch.setattr(os, "chmod", real_chmod)
         with contextlib.suppress(FileNotFoundError):
             real_chmod(locked, 0o700)
 
