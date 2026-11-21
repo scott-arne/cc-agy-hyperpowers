@@ -13,7 +13,7 @@ import pytest
 
 from agy_hp import commands_probes as cp
 from agy_hp import events, fsafe, locate, probes, runner, sandbox
-from conftest import ev_init, ev_result, ev_step, needs_safe_rmtree
+from conftest import ev_init, ev_result, ev_step, needs_nofollow_chmod, needs_safe_rmtree
 
 AGY = locate.Resolved("/x/agy", "AGY_BIN")
 
@@ -426,6 +426,7 @@ def test_probe_names_agree_with_the_validator() -> None:
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_the_probe_workspace_is_removed_after_a_command_locks_a_directory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -458,6 +459,7 @@ def _aged(path: Path, days: float) -> None:
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_prune_probes_removes_only_old_probe_directories(tmp_path: Path) -> None:
     fsafe.ensure_private_dir(fsafe.cache_root())
     root = fsafe.ensure_private_dir(cp.probes_root())

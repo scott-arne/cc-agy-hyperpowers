@@ -255,7 +255,10 @@ it, then the manual acceptance below.
   `os.fwalk(topdown=True)` descend into each of them, including a tree
   root at mode 000; the retry removes the tree; and a link to an outside
   directory leaves that directory's mode unchanged.
-- Assumption: on Linux with glibc 2.32 or later, `os.chmod(...,
-  follow_symlinks=False)` works on directories, validate via the
-  `remove_tree` tests on a Linux machine; until then Linux keeps 0.5.0's
-  behaviour for an unremovable copy.
+- Measured on Linux (aarch64 containers, as a non-root user) after
+  0.5.1: with glibc 2.36 and Python 3.12, nofollow `os.chmod` with
+  `dir_fd` works on directories and every `remove_tree`, prune and
+  probe-workspace test passes; with glibc 2.28 and Python 3.9 it raises
+  `ValueError` ("cannot use dir_fd and follow_symlinks together") for a
+  plain directory, so `remove_tree` returns False and an unremovable
+  copy stays, as in 0.5.0. The tests that need the unlock skip there.

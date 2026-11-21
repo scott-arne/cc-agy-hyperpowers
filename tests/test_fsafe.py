@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from agy_hp import fsafe
-from conftest import needs_safe_rmtree
+from conftest import needs_nofollow_chmod, needs_safe_rmtree
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -130,12 +130,14 @@ def locked_tree(tmp_path: Path) -> Iterator[Path]:
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_remove_tree_removes_directories_at_mode_000_and_500(locked_tree: Path) -> None:
     assert fsafe.remove_tree(locked_tree) is True
     assert not os.path.lexists(locked_tree)
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_remove_tree_removes_a_tree_whose_root_is_at_mode_000(locked_tree: Path) -> None:
     _REAL_CHMOD(locked_tree, 0)
     assert fsafe.remove_tree(locked_tree) is True
@@ -143,6 +145,7 @@ def test_remove_tree_removes_a_tree_whose_root_is_at_mode_000(locked_tree: Path)
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_remove_tree_leaves_a_linked_outside_directory_alone(
     locked_tree: Path, tmp_path: Path
 ) -> None:
@@ -185,6 +188,7 @@ def test_remove_tree_reports_a_tree_it_cannot_unlock(
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_remove_tree_skips_only_the_directory_whose_chmod_fails(
     locked_tree: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -235,11 +239,15 @@ def test_remove_tree_reports_a_walk_that_fails(
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_remove_tree_survives_a_failing_close(
     locked_tree: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Only the parent descriptor's close fails; rmtree closes its own too.
+    # Each recorded fd fails once: after the close the OS reuses its number
+    # for later descriptors, whose closes must succeed.
     parent_fds: list[int] = []
+    failed: list[int] = []
     real_open, real_close = os.open, os.close
 
     def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
@@ -251,13 +259,15 @@ def test_remove_tree_survives_a_failing_close(
     def close(fd: int) -> None:
         real_close(fd)
         if fd in parent_fds:
+            parent_fds.remove(fd)
+            failed.append(fd)
             msg = "close failed"
             raise OSError(msg)
 
     monkeypatch.setattr(os, "open", open_)
     monkeypatch.setattr(os, "close", close)
     assert fsafe.remove_tree(locked_tree) is True
-    assert parent_fds
+    assert failed
 
 
 def test_remove_tree_of_a_missing_path_is_true(tmp_path: Path) -> None:

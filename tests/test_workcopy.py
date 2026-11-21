@@ -16,7 +16,7 @@ import pytest
 
 from agy_hp import guards, runner, workcopy
 from agy_hp.claude_rules import Rule
-from conftest import needs_safe_rmtree
+from conftest import needs_nofollow_chmod, needs_safe_rmtree
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -698,6 +698,7 @@ def test_an_unsearchable_agy_hp_tmp_directory_fails_before_copying(
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_remove_copy_removes_a_directory_a_command_locked(repo: Path, run_dir: Path) -> None:
     made = workcopy.make_copy(repo, run_dir, [])
     locked = made.root / "d"

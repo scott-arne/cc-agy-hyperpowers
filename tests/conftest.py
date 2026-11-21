@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import stat
 import sys
+import tempfile
 from typing import TYPE_CHECKING, Optional
 
 import pytest
@@ -18,6 +20,29 @@ if TYPE_CHECKING:
 needs_safe_rmtree = pytest.mark.skipif(
     not shutil.rmtree.avoids_symlink_attacks,
     reason="remove_tree removes nothing where rmtree is open to symlink attacks",
+)
+
+
+def _nofollow_chmod_works() -> bool:
+    # Where fchmodat cannot honour AT_SYMLINK_NOFOLLOW (glibc before 2.32),
+    # CPython raises ValueError for every chmod with dir_fd and
+    # follow_symlinks=False, so remove_tree cannot unlock a locked tree.
+    with tempfile.TemporaryDirectory() as d:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.mkdir("x", dir_fd=fd)
+            os.chmod("x", 0o700, dir_fd=fd, follow_symlinks=False)
+        except (OSError, ValueError, NotImplementedError):
+            return False
+        finally:
+            os.close(fd)
+    return True
+
+
+# For tests that expect remove_tree to unlock a directory a command locked.
+needs_nofollow_chmod = pytest.mark.skipif(
+    not _nofollow_chmod_works(),
+    reason="nofollow chmod with dir_fd is unsupported here (glibc before 2.32)",
 )
 
 DENY_MESSAGE = (

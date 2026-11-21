@@ -16,6 +16,7 @@ from conftest import (
     ev_init,
     ev_result,
     ev_step,
+    needs_nofollow_chmod,
     needs_safe_rmtree,
 )
 
@@ -635,6 +636,7 @@ def test_run_agy_refuses_a_commands_request_before_agy_starts(
 
 
 @needs_safe_rmtree
+@needs_nofollow_chmod
 def test_prune_removes_a_run_a_command_made_unremovable() -> None:
     run_dir = runner.create_run_dir()
     locked = run_dir / "workspace" / "locked"
