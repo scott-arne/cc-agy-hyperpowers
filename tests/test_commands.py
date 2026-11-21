@@ -193,3 +193,28 @@ def test_setup_reports_the_commands_key() -> None:
     body = _body("setup")
     assert "`commands`" in body
     assert "commands profile" in body
+
+
+def _descriptions() -> dict[str, str]:
+    plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
+    market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+    project = next(
+        line
+        for line in (ROOT / "pyproject.toml").read_text().splitlines()
+        if line.startswith("description = ")
+    )
+    return {
+        "plugin.json": plugin["description"],
+        "marketplace plugin entry": market["plugins"][0]["description"],
+        "marketplace metadata": market["metadata"]["description"],
+        "pyproject.toml": json.loads(project.split(" = ", 1)[1]),
+    }
+
+
+def test_descriptions_say_read_only_by_default() -> None:
+    found = _descriptions()
+    for name in ("plugin.json", "marketplace plugin entry"):
+        assert "/agy-hp:ask --commands" in found[name], name
+    for name, text in found.items():
+        assert "read-only by default" in text, name
+        assert not text.startswith("Read-only"), name
