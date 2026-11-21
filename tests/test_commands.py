@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "agy-hp"
@@ -195,19 +199,24 @@ def test_setup_reports_the_commands_key() -> None:
     assert "commands profile" in body
 
 
+def _pyproject_description() -> str:
+    text = (ROOT / "pyproject.toml").read_text()
+    if sys.version_info >= (3, 11):
+        return str(tomllib.loads(text)["project"]["description"])
+    # tomllib arrived in 3.11. A TOML basic string without escapes is
+    # also a JSON string, which holds for this one-line description.
+    line = next(line for line in text.splitlines() if line.startswith("description = "))
+    return str(json.loads(line.split(" = ", 1)[1]))
+
+
 def _descriptions() -> dict[str, str]:
     plugin = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
-    project = next(
-        line
-        for line in (ROOT / "pyproject.toml").read_text().splitlines()
-        if line.startswith("description = ")
-    )
     return {
         "plugin.json": plugin["description"],
         "marketplace plugin entry": market["plugins"][0]["description"],
         "marketplace metadata": market["metadata"]["description"],
-        "pyproject.toml": json.loads(project.split(" = ", 1)[1]),
+        "pyproject.toml": _pyproject_description(),
     }
 
 
@@ -218,3 +227,10 @@ def test_descriptions_say_read_only_by_default() -> None:
     for name, text in found.items():
         assert "read-only by default" in text, name
         assert not text.startswith("Read-only"), name
+
+
+def test_ask_description_says_read_only_by_default() -> None:
+    head, _, _ = _body("ask").partition("\n---\n")
+    description = next(line for line in head.splitlines() if line.startswith("description:"))
+    assert "read-only by default" in description
+    assert "read-only question" not in description

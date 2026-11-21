@@ -81,7 +81,8 @@ def test_an_oversized_review_skips_only_that_moment() -> None:
 EXPECTED_COMMON = (
     (
         "agy-hp triggers: the user turned the agy-hp triggers below on in the agy-hp config, "
-        "usually through /agy-hp:setup. agy (Antigravity) runs read-only."
+        "usually through /agy-hp:setup. agy (Antigravity) runs read-only, except with the "
+        "commands profile, where it runs commands in a sandboxed copy of the repository."
     ),
     "",
     "Rules for every trigger below:",

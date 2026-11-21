@@ -28,7 +28,8 @@ WAIT_TIMEOUT_S = 540
 _COMMON_LINES: tuple[str, ...] = (
     (
         "agy-hp triggers: the user turned the agy-hp triggers below on in the agy-hp config, "
-        "usually through /agy-hp:setup. agy (Antigravity) runs read-only."
+        "usually through /agy-hp:setup. agy (Antigravity) runs read-only, except with the "
+        "commands profile, where it runs commands in a sandboxed copy of the repository."
     ),
     "",
     "Rules for every trigger below:",

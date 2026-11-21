@@ -1,1 +1,1 @@
-"""agy-hp: run the Antigravity CLI read-only under a per-run settings overlay."""
+"""agy-hp: run the Antigravity CLI under a per-run settings overlay, read-only by default."""

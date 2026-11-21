@@ -1,5 +1,5 @@
 ---
-description: Ask Antigravity (agy) a read-only question; add --sealed to give it no tools, --commands to let it run commands in a sandboxed copy of the repository, --background to run it as a job
+description: Ask Antigravity (agy) a question, read-only by default; add --sealed to give it no tools, --commands to let it run commands in a sandboxed copy of the repository, --background to run it as a job
 argument-hint: "[--sealed | --commands] [--background] [--input FILE]... [--schema S] [--model M] [--effort E] [--timeout N] <prompt>"
 ---
 
