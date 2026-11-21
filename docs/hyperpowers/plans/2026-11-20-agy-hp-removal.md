@@ -175,6 +175,46 @@ def test_remove_tree_removes_an_ordinary_tree_without_chmod(
     assert calls == []
 
 
+@needs_safe_rmtree
+@pytest.mark.parametrize("error", [NotImplementedError, PermissionError])
+def test_remove_tree_reports_a_walk_that_fails(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> Iterator[tuple[str, list[str], list[str], int]]:
+        msg = "walk failed"
+        raise error(msg)
+
+    monkeypatch.setattr(os, "fwalk", broken)
+    assert fsafe.remove_tree(locked_tree) is False
+    assert os.path.lexists(locked_tree)
+
+
+@needs_safe_rmtree
+def test_remove_tree_survives_a_failing_close(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the parent descriptor's close fails; rmtree closes its own too.
+    parent_fds: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == locked_tree.parent:
+            parent_fds.append(fd)
+        return fd
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        if fd in parent_fds:
+            msg = "close failed"
+            raise OSError(msg)
+
+    monkeypatch.setattr(os, "open", open_)
+    monkeypatch.setattr(os, "close", close)
+    assert fsafe.remove_tree(locked_tree) is True
+    assert parent_fds
+
+
 def test_remove_tree_of_a_missing_path_is_true(tmp_path: Path) -> None:
     if not shutil.rmtree.avoids_symlink_attacks:
         pytest.skip("remove_tree returns False before looking on this platform")
@@ -259,10 +299,13 @@ def _restore_owner_permissions(path: Path) -> None:
     try:
         root_done = _chmod_owner_rwx(path.name, parent_fd)
     finally:
-        os.close(parent_fd)
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
     if not root_done:
         return
-    try:
+    # remove_tree promises callers no OSError or NotImplementedError, so the
+    # walk itself is guarded as well as each chmod.
+    with contextlib.suppress(OSError, NotImplementedError):
         # topdown: each level's directories are opened up before fwalk
         # descends into them.
         for _root, dirs, _files, root_fd in os.fwalk(
@@ -270,8 +313,6 @@ def _restore_owner_permissions(path: Path) -> None:
         ):
             for name in dirs:
                 _chmod_owner_rwx(name, root_fd)
-    except OSError:
-        return
 ```
 
 - [ ] **Step 4: Run the tests to verify they pass**
@@ -296,7 +337,7 @@ git commit -m "feat: restore owner permissions and retry when a tree cannot be r
 
 ### Task 2: `fsafe.prune_dirs` and `fsafe.prunable_cache`; `prune_runs` uses them
 
-**Risk tier:** standard — moves the run prune's loop to a shared function and changes what it can remove.
+**Risk tier:** high — security surface: changes which directories the run prune deletes, and deletes trees a command controlled.
 
 **Depends on:** Task 1
 
@@ -364,7 +405,47 @@ def test_prunable_cache_is_false_without_a_cache() -> None:
 def test_prunable_cache_refuses_a_group_writable_cache() -> None:
     cache = fsafe.ensure_private_dir(fsafe.cache_root())
     cache.chmod(0o770)
-    assert fsafe.prunable_cache() is False
+    try:
+        assert fsafe.prunable_cache() is False
+    finally:
+        _REAL_CHMOD(cache, 0o700)
+
+
+class _VanishedEntry:
+    """A scandir entry removed by a concurrent prune before it was inspected."""
+
+    name = "x-0"
+    path = "/nonexistent/x-0"
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:  # noqa: ARG002 - os.DirEntry's signature
+        raise FileNotFoundError(self.path)
+
+
+@contextlib.contextmanager
+def _with_vanished(entries: Any) -> Iterator[list[Any]]:
+    with entries as listed:
+        yield [_VanishedEntry(), *listed]
+
+
+@needs_safe_rmtree
+def test_prune_dirs_continues_past_an_entry_that_vanished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    old = root / "x-1"
+    old.mkdir(parents=True)
+    _aged(old, 100)
+    real_scandir = os.scandir
+
+    def scandir(path: Any) -> Any:
+        # Only the prune's own listing; rmtree's listings stay real.
+        if path != root:
+            return real_scandir(path)
+        return _with_vanished(real_scandir(path))
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert fsafe.prune_dirs(root, re.compile(r"^x-\d$"), 50, time.time()) == 1
+    assert not old.exists()
 ```
 
 In `tests/test_runner_outcomes.py`, add `import contextlib` to the imports and `from typing import Any` to the existing `typing` import, then replace `test_prune_continues_past_a_directory_it_cannot_remove` (lines 631-643) with these two tests:
@@ -408,7 +489,8 @@ def test_prune_continues_past_a_directory_it_cannot_remove(
         assert stuck.exists()
     finally:
         monkeypatch.undo()
-        real_chmod(locked, 0o700)
+        with contextlib.suppress(FileNotFoundError):
+            real_chmod(locked, 0o700)
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -476,7 +558,11 @@ def prune_dirs(root: Path, name_re: re.Pattern[str], max_age_s: float, now: floa
         for entry in entries:
             if not name_re.fullmatch(entry.name):
                 continue
-            st = entry.stat(follow_symlinks=False)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                # Removed or changed by a concurrent prune; the rest still go.
+                continue
             if (
                 stat.S_ISDIR(st.st_mode)
                 and st.st_uid == os.getuid()
@@ -534,7 +620,7 @@ git commit -m "feat: prune runs through a shared loop that removes copies a comm
 
 ### Task 3: copy removal and the probe workspace use `remove_tree`
 
-**Risk tier:** standard — changes two cleanup call sites that run after every commands run and every validate.
+**Risk tier:** high — security surface: deletes copies and probe workspaces a still-running process may have changed (symlink race).
 
 **Depends on:** Task 1
 
@@ -658,7 +744,7 @@ git commit -m "fix: remove a copy or probe workspace in which a command locked a
 
 ### Task 4: `validate` prunes old probe directories
 
-**Risk tier:** standard — a new prune of a cache root, called from the CLI.
+**Risk tier:** high — security and concurrency: a new deleting prune of a cache root that a concurrent validate also uses.
 
 **Depends on:** Task 2, Task 3
 
