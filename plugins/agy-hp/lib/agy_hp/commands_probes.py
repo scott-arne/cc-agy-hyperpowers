@@ -18,7 +18,6 @@ import re
 import secrets
 import selectors
 import shlex
-import shutil
 import socket
 import sys
 import tempfile
@@ -445,7 +444,7 @@ def _workspace() -> Iterator[tuple[Path, Path]]:
     try:
         yield ws, outside
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        fsafe.remove_tree(base)
 
 
 def _prompt(head: str, commands: Sequence[str]) -> str:

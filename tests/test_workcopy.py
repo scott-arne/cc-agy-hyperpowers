@@ -694,3 +694,16 @@ def test_an_unsearchable_agy_hp_tmp_directory_fails_before_copying(
         "cannot read .agy-hp-tmp/x: Permission denied",
     )
     assert not (run_dir / "workspace").exists()
+
+
+def test_remove_copy_removes_a_directory_a_command_locked(repo: Path, run_dir: Path) -> None:
+    made = workcopy.make_copy(repo, run_dir, [])
+    locked = made.root / "d"
+    (locked / "e").mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        workcopy.remove_copy(run_dir)
+        assert not made.root.exists()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            locked.chmod(0o700)

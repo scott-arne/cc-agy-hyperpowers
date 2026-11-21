@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import re
 import socket
 import time
@@ -420,3 +421,29 @@ def test_an_agy_error_explains_an_inconclusive_probe(monkeypatch: pytest.MonkeyP
 
 def test_probe_names_agree_with_the_validator() -> None:
     assert cp.PROBE_NAMES == probes.COMMANDS_PROBE_NAMES
+
+
+def test_the_probe_workspace_is_removed_after_a_command_locks_a_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen = _simulated_agy(monkeypatch)
+    simulated = runner.run_agy
+    locked: list[Path] = []
+
+    def locking(req: runner.RunRequest) -> runner.RunResult:
+        # Beside ws and outside, so no probe oracle reads it.
+        d = req.workdir.parent / "locked"
+        (d / "e").mkdir(parents=True, exist_ok=True)
+        d.chmod(0)
+        locked.append(d)
+        return simulated(req)
+
+    monkeypatch.setattr(runner, "run_agy", locking)
+    try:
+        cp.run_commands(AGY, lambda _argv: None)
+        assert seen
+        assert not any(req.workdir.parent.exists() for req in seen)
+    finally:
+        for d in locked:
+            with contextlib.suppress(FileNotFoundError):
+                d.chmod(0o700)

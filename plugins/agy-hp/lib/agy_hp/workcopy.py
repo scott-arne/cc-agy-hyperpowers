@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import os
 import posixpath
-import shutil
 import stat
 from dataclasses import dataclass
 from math import ceil
 from typing import TYPE_CHECKING, Optional
 
-from agy_hp import gitdiff, guards, runner
+from agy_hp import fsafe, gitdiff, guards, runner
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -338,9 +337,11 @@ def remove_copy(run_dir: Path) -> None:
     outside agy's process group and tree, and only its working directory
     still ties it to the run (commands spec "Leftover processes").
 
-    The seven-day prune removes whatever is left. Removal needs rmtree's
-    resistance to symlink attacks, because a process a command started may
-    still be running and could swap a directory for a link.
+    The seven-day prune removes whatever is left. Removal goes through
+    :func:`fsafe.remove_tree`, which needs rmtree's resistance to symlink
+    attacks, because a process a command started may still be running and
+    could swap a directory for a link, and which restores owner permissions
+    a command removed (removal spec).
 
     :param run_dir: The run directory.
     """
@@ -352,5 +353,4 @@ def remove_copy(run_dir: Path) -> None:
     if not stat.S_ISDIR(st.st_mode):
         return
     runner.terminate_processes_in(path)
-    if shutil.rmtree.avoids_symlink_attacks:
-        shutil.rmtree(path, ignore_errors=True)
+    fsafe.remove_tree(path)
