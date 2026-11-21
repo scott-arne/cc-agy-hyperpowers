@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
+import shutil
 import stat
 from pathlib import Path
 from typing import Optional
@@ -107,3 +108,87 @@ def read_private_file(path: Path, max_bytes: Optional[int] = None) -> Optional[b
         if len(data) > max_bytes:
             raise UnsafePathError(too_large)
         return data
+
+
+def remove_tree(path: Path) -> bool:
+    """Remove a directory tree a command may have changed.
+
+    A command in a ``commands`` run can set a directory in its copy to mode
+    000 or 500, which makes ``shutil.rmtree`` fail. When rmtree fails, owner
+    ``rwx`` is restored on every directory and rmtree is retried once
+    (removal spec "Removal restores owner permissions and retries once").
+    Every chmod goes through a directory descriptor with nofollow, so a link
+    a still-running process swaps in cannot redirect it outside the tree.
+
+    :param path: The tree to remove; its parent must be a directory agy-hp
+        created and owns.
+    :returns: True when ``path`` no longer exists. False when it remains,
+        and always False, without touching anything, when ``shutil.rmtree``
+        does not resist symlink attacks on this platform.
+    """
+    if not shutil.rmtree.avoids_symlink_attacks:
+        return False
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass
+    else:
+        return True
+    _restore_owner_permissions(path)
+    shutil.rmtree(path, ignore_errors=True)
+    return _gone(path)
+
+
+def _gone(path: Path) -> bool:
+    # os.path.lexists reports False on any OSError, which would count a
+    # tree behind an unreadable parent as removed.
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _chmod_owner_rwx(name: str, dir_fd: int) -> bool:
+    try:
+        os.chmod(name, 0o700, dir_fd=dir_fd, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        # NotImplementedError: a glibc too old for nofollow fchmodat.
+        return False
+    return True
+
+
+def _ignore_walk_error(_exc: OSError) -> None:
+    return None
+
+
+def _restore_owner_permissions(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        root_done = _chmod_owner_rwx(path.name, parent_fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(parent_fd)
+    if not root_done:
+        return
+    # remove_tree promises callers no OSError or NotImplementedError, so the
+    # walk itself is guarded as well as each chmod.
+    with contextlib.suppress(OSError, NotImplementedError):
+        # topdown: each level's directories are opened up before fwalk
+        # descends into them.
+        for _root, dirs, _files, root_fd in os.fwalk(
+            path, topdown=True, follow_symlinks=False, onerror=_ignore_walk_error
+        ):
+            for name in dirs:
+                _chmod_owner_rwx(name, root_fd)

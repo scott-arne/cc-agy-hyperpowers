@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from agy_hp import fsafe
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 def test_cache_root_is_under_home() -> None:
@@ -92,3 +98,148 @@ def test_read_private_file(tmp_path: Path) -> None:
     link.symlink_to(good)
     with pytest.raises(fsafe.UnsafePathError):
         fsafe.read_private_file(link)
+
+
+# Saved before any test patches os.chmod, so teardown can always restore modes.
+_REAL_CHMOD = os.chmod
+
+needs_safe_rmtree = pytest.mark.skipif(
+    not shutil.rmtree.avoids_symlink_attacks,
+    reason="remove_tree removes nothing where rmtree is open to symlink attacks",
+)
+
+
+def _unlock(*dirs: Path) -> None:
+    # Parents first, so each later path is reachable.
+    for d in dirs:
+        with contextlib.suppress(FileNotFoundError):
+            _REAL_CHMOD(d, 0o700)
+
+
+@pytest.fixture
+def locked_tree(tmp_path: Path) -> Iterator[Path]:
+    """A tree with directories at mode 000 and 500, which plain rmtree cannot remove."""
+    tree = tmp_path / "tree"
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "f").write_text("x")
+    (tree / "c").mkdir()
+    (tree / "c" / "g").write_text("y")
+    _REAL_CHMOD(tree / "a" / "b", 0)
+    _REAL_CHMOD(tree / "a", 0o500)
+    _REAL_CHMOD(tree / "c", 0)
+    yield tree
+    _unlock(tree, tree / "a", tree / "a" / "b", tree / "c")
+
+
+@needs_safe_rmtree
+def test_remove_tree_removes_directories_at_mode_000_and_500(locked_tree: Path) -> None:
+    assert fsafe.remove_tree(locked_tree) is True
+    assert not os.path.lexists(locked_tree)
+
+
+@needs_safe_rmtree
+def test_remove_tree_removes_a_tree_whose_root_is_at_mode_000(locked_tree: Path) -> None:
+    _REAL_CHMOD(locked_tree, 0)
+    assert fsafe.remove_tree(locked_tree) is True
+    assert not os.path.lexists(locked_tree)
+
+
+@needs_safe_rmtree
+def test_remove_tree_leaves_a_linked_outside_directory_alone(
+    locked_tree: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("k")
+    _REAL_CHMOD(outside, 0o750)
+    (locked_tree / "link").symlink_to(outside)
+    assert fsafe.remove_tree(locked_tree) is True
+    assert (outside.stat().st_mode & 0o777) == 0o750
+    assert (outside / "keep").read_text() == "k"
+
+
+def test_remove_tree_does_nothing_where_rmtree_is_unsafe(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain = locked_tree.parent / "plain"
+    plain.mkdir()
+    monkeypatch.setattr(shutil.rmtree, "avoids_symlink_attacks", False)
+    assert fsafe.remove_tree(plain) is False
+    assert plain.is_dir()
+
+
+@needs_safe_rmtree
+def test_remove_tree_reports_a_tree_it_cannot_unlock(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unsupported(*_args: Any, **_kwargs: Any) -> None:
+        msg = "chmod: follow_symlinks unavailable on this platform"
+        raise NotImplementedError(msg)
+
+    monkeypatch.setattr(os, "chmod", unsupported)
+    assert fsafe.remove_tree(locked_tree) is False
+    assert os.path.lexists(locked_tree)
+
+
+@needs_safe_rmtree
+def test_remove_tree_removes_an_ordinary_tree_without_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "plain"
+    (tree / "d").mkdir(parents=True)
+    (tree / "d" / "f").write_text("x")
+    calls: list[object] = []
+
+    def record(*args: Any, **_kwargs: Any) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr(os, "chmod", record)
+    assert fsafe.remove_tree(tree) is True
+    assert not os.path.lexists(tree)
+    assert calls == []
+
+
+@needs_safe_rmtree
+@pytest.mark.parametrize("error", [NotImplementedError, PermissionError])
+def test_remove_tree_reports_a_walk_that_fails(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> Iterator[tuple[str, list[str], list[str], int]]:
+        msg = "walk failed"
+        raise error(msg)
+
+    monkeypatch.setattr(os, "fwalk", broken)
+    assert fsafe.remove_tree(locked_tree) is False
+    assert os.path.lexists(locked_tree)
+
+
+@needs_safe_rmtree
+def test_remove_tree_survives_a_failing_close(
+    locked_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the parent descriptor's close fails; rmtree closes its own too.
+    parent_fds: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == locked_tree.parent:
+            parent_fds.append(fd)
+        return fd
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        if fd in parent_fds:
+            msg = "close failed"
+            raise OSError(msg)
+
+    monkeypatch.setattr(os, "open", open_)
+    monkeypatch.setattr(os, "close", close)
+    assert fsafe.remove_tree(locked_tree) is True
+    assert parent_fds
+
+
+def test_remove_tree_of_a_missing_path_is_true(tmp_path: Path) -> None:
+    if not shutil.rmtree.avoids_symlink_attacks:
+        pytest.skip("remove_tree returns False before looking on this platform")
+    assert fsafe.remove_tree(tmp_path / "missing") is True
