@@ -679,6 +679,7 @@ def _started_at() -> Optional[dict[int, str]]:
 # How lsof prints the bytes below 0x20 that it does not print in caret form.
 _LSOF_ESCAPES = {0x08: "\\b", 0x09: "\\t", 0x0A: "\\n", 0x0C: "\\f", 0x0D: "\\r"}
 _BACKSLASH = 0x5C
+_CARET = 0x5E
 _FIRST_PRINTABLE = 0x20
 _DEL = 0x7F
 _LAST_BYTE = 0xFF
@@ -693,8 +694,9 @@ def _lsof_name(path: str) -> Optional[str]:
 
     :param path: A file system path.
     :returns: The name lsof would print, or ``None`` when the path holds a byte
-        lsof prints in caret form: lsof prints byte 0x01 and the two characters
-        ``^A`` alike, so such a name cannot be matched safely.
+        lsof prints in caret form or a literal ``^``: lsof prints byte 0x01 and
+        the two characters ``^A`` alike, so either one in the path could match
+        a look-alike directory.
     """
     out: list[str] = []
     for byte in os.fsencode(path):
@@ -702,7 +704,7 @@ def _lsof_name(path: str) -> Optional[str]:
             out.append("\\\\")
         elif byte in _LSOF_ESCAPES:
             out.append(_LSOF_ESCAPES[byte])
-        elif byte < _FIRST_PRINTABLE or byte == _LAST_BYTE:
+        elif byte < _FIRST_PRINTABLE or byte in (_LAST_BYTE, _CARET):
             return None
         elif byte < _DEL:
             out.append(chr(byte))

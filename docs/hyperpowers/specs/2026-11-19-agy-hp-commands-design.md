@@ -394,8 +394,8 @@ already do.
      wait"), then sends SIGKILL to those still alive, re-reading each
      PID's start time before each signal and skipping a PID whose start
      time differs from step 1's.
-  When the copy's path holds a byte lsof prints in caret form, the sweep
-  is skipped before step 1. The snapshot and the listing are each
+  When the copy's path holds a byte lsof prints in caret form or a `^`,
+  the sweep is skipped before step 1. The snapshot and the listing are each
   bounded at 10 s; the start-time re-reads and the polls use v1's
   unbounded `ps` call. When the snapshot's `ps` cannot start, exits
   non-zero or times out, or `lsof` cannot start or times out, the sweep
@@ -643,9 +643,9 @@ Recording and readiness:
 - A process a command starts that leaves the copy (`cd /`) before agy-hp
   removes the copy is not swept ("Leftover processes"): it keeps running
   after the run, under agy's terminal sandbox, until it exits.
-- When the copy's path holds a byte lsof prints in caret form (in
-  practice a control character in the home directory or in the path
-  `~/.cache/agy-hp/runs` resolves to), the sweep does not run
+- When the copy's path holds a byte lsof prints in caret form or a `^`
+  (in practice a control character or a caret in the home directory or
+  in the path `~/.cache/agy-hp/runs` resolves to), the sweep does not run
   ("Leftover processes"): a process a command left in the copy keeps
   running after the run.
 

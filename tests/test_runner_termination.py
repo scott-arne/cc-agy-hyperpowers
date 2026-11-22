@@ -94,12 +94,14 @@ def test_escaped_bytes_are_printed_as_lsof_prints_them(char: str, printed: str) 
     assert runner._lsof_name(f"/home/a{char}b") == f"/home/a{printed}b"
 
 
-@pytest.mark.parametrize("raw", [b"\x01", b"\x1b", b"\x1f", b"\xff"], ids=["01", "1b", "1f", "ff"])
+@pytest.mark.parametrize(
+    "raw", [b"\x01", b"\x1b", b"\x1f", b"\xff", b"^"], ids=["01", "1b", "1f", "ff", "caret"]
+)
 def test_a_byte_lsof_prints_in_caret_form_has_no_name(raw: bytes) -> None:
     assert runner._lsof_name(os.fsdecode(b"/home/a" + raw + b"b")) is None
 
 
-_UNAMBIGUOUS = sorted({0x08, 0x09, 0x0A, 0x0C, 0x0D} | set(range(0x20, 0xFF)))
+_UNAMBIGUOUS = sorted({0x08, 0x09, 0x0A, 0x0C, 0x0D} | (set(range(0x20, 0xFF)) - {ord("^")}))
 _names = st.lists(st.sampled_from(_UNAMBIGUOUS), min_size=1, max_size=16).map(bytes)
 
 
@@ -180,10 +182,11 @@ def test_a_directory_named_like_an_escape_is_not_the_copy(
 
 
 @needs_safe_rmtree
+@pytest.mark.parametrize("name", ["a\x01b", "a^Ab"], ids=["control-byte", "literal-caret"])
 def test_a_copy_under_a_caret_form_name_is_not_swept_but_is_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    root = _copy_under(tmp_path, "a\x01b")
+    root = _copy_under(tmp_path, name)
     procs = _Procs({999_831: "/anything"})
     procs.install(monkeypatch)
     workcopy.remove_copy(root.parent)

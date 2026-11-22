@@ -347,6 +347,24 @@ def test_remove_copy_terminates_a_process_left_in_the_copy(repo: Path, run_dir: 
         _kill_quietly(pid)
 
 
+@needs_safe_rmtree
+@pytest.mark.skipif(shutil.which("lsof") is None, reason="the sweep needs lsof")
+def test_remove_copy_terminates_a_process_in_a_copy_under_an_escaped_name(
+    repo: Path, tmp_path: Path
+) -> None:
+    # Real lsof prints this parent's name escaped; the sweep must match that form.
+    run_dir = tmp_path / "a\\b\tcé" / "run"
+    run_dir.mkdir(parents=True, mode=0o700)
+    made = workcopy.make_copy(repo, run_dir, [])
+    pid = _orphan_sleep(made.root / "src")
+    try:
+        workcopy.remove_copy(run_dir)
+        assert not made.root.exists()
+        assert _gone_within(pid, 10.0)
+    finally:
+        _kill_quietly(pid)
+
+
 def test_remove_copy_spares_a_process_in_a_sibling_directory(repo: Path, run_dir: Path) -> None:
     sibling = run_dir / "workspace-x"
     sibling.mkdir()

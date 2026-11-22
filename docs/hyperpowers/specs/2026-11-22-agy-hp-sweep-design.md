@@ -70,10 +70,11 @@ stay macOS and Linux.
 - **A copy path that lsof would print ambiguously skips the sweep.**
   Chosen: when the copy's path contains a byte that lsof prints in caret
   form (a control byte other than backspace, tab, newline, form feed and
-  carriage return, or byte 0xff), no query runs and the copy is removed
-  as usual. Rejected: matching the caret form anyway, because lsof prints
-  a literal `^A` and byte 0x01 the same way, so a directory whose name
-  holds the literal text could match and its processes be signalled.
+  carriage return, or byte 0xff), or a `^`, no query runs and the copy
+  is removed as usual. Rejected: matching the caret form anyway, because
+  lsof prints a literal `^A` and byte 0x01 the same way, so either one
+  in the copy's path could match a directory whose name holds the other,
+  and its processes be signalled.
 - **One batched liveness poll serves the sweep and `terminate_tree`.**
   Chosen: both waits poll with one `ps -o pid=,stat=,lstart= -p <list>`
   launch per 0.1 s slice, drop the PIDs found gone, and send SIGKILL only
@@ -116,7 +117,7 @@ why the locale is fixed.
 - `runner._lsof_name(path: str) -> Optional[str]` encodes
   `os.fsencode(path)` by the table and returns the result as a string, or
   `None` when the path holds a byte printed in caret form (any byte below
-  0x20 other than the five escaped ones, or 0xff).
+  0x20 other than the five escaped ones, or 0xff) or a `^`.
 - `runner._cwds()` runs lsof with `{**os.environ, "LC_ALL": "C"}`. Under
   that locale its output is ASCII; it keeps decoding with
   `errors="surrogateescape"`.
@@ -129,8 +130,9 @@ why the locale is fixed.
 
 A `/` in the path prints as itself, so the `name + "/"` rule still
 separates the copy from a sibling such as `workspace-x`. Every backslash
-in a name is doubled, so no other name prints as the encoding of a path
-that holds no caret-form byte. If some lsof build prints a byte
+is doubled and a path holding `^` gets no name, so the only way two
+names print alike (a caret form and the literal `^X` text) is excluded.
+If some lsof build prints a byte
 differently from the table, the result is a missed match, as in 0.5.2,
 not a wrong one.
 
@@ -197,12 +199,13 @@ instead of up to N.
 - Commands spec, "Leftover processes", step 2: lsof runs with
   `LC_ALL=C`, and the copy's path is compared in lsof's escaped form
   ("The sweep matches lsof's escaped form of the copy path" in this
-  spec); when the path holds a byte lsof prints in caret form, no query
-  runs. Step 3: the 5 s wait polls with one batched `ps` per slice ("One
+  spec); when the path holds a byte lsof prints in caret form or a `^`,
+  no query runs. Step 3: the 5 s wait polls with one batched `ps` per slice ("One
   liveness poll per wait").
 - Commands spec, "Residual risk": a new item says that when the copy's
-  path holds a byte lsof prints in caret form (in practice a control
-  character in the home directory or in the path the cache resolves to),
+  path holds a byte lsof prints in caret form or a `^` (in practice a
+  control character or a caret in the home directory or in the path the
+  cache resolves to),
   the sweep does not run and a leftover process keeps running.
 - V1 spec, "Process lifecycle", step 2: the wait polls the snapshotted
   PIDs with one batched `ps` per 0.1 s slice; the per-PID start-time
@@ -242,9 +245,9 @@ lsof and ps are stubbed with executables on `PATH`, as in
   - a plain path is returned unchanged;
   - `\`, tab, newline, backspace, form feed, carriage return, DEL and
     `é` encode as `\\`, `\t`, `\n`, `\b`, `\f`, `\r`, `\x7f`, `\xc3\xa9`;
-  - a path holding 0x01, 0x1b, 0x1f or 0xff returns `None`;
+  - a path holding 0x01, 0x1b, 0x1f, 0xff or `^` returns `None`;
   - a Hypothesis property: for paths drawn from bytes outside the
-    caret set, the encoding is injective (two different paths never
+    caret set and `^`, the encoding is injective (two different paths never
     encode alike) and the encoding of a path joined with `/` and a child
     starts with the parent's encoding plus `/`.
 - The sweep:
@@ -254,8 +257,12 @@ lsof and ps are stubbed with executables on `PATH`, as in
   - a directory literally named with the escaped text (for example the
     four characters `a\tb`) next to a copy whose path holds `a<TAB>b`
     is not selected;
-  - with the copy under a directory whose name holds 0x01, neither ps
-    nor lsof runs, and the copy is still removed;
+  - with the copy under a directory whose name holds 0x01, or the
+    literal text `^A`, neither ps nor lsof runs, and the copy is still
+    removed;
+  - against real lsof, a process left in a copy under a directory whose
+    name holds a backslash, a tab and `é` is terminated and the copy is
+    removed;
   - lsof sees `LC_ALL=C`;
   - the `²` listing above.
 - `_alive_among`:
