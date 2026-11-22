@@ -315,13 +315,18 @@ def _fake_queries(
     ps_code: int = 0,
     lsof_code: int = 0,
 ) -> list[str]:
-    """Answer the sweep's ``ps`` and ``lsof`` queries; return the commands asked for."""
+    """Answer the sweep's ``ps`` and ``lsof`` queries; return the commands asked for.
+
+    A liveness poll (``ps ... -p <PIDs>``) is recorded as ``ps -p`` and answered
+    the way ``ps`` reports that none of the PIDs exists.
+    """
     asked: list[str] = []
-    answers = {"ps": (ps, ps_code), "lsof": (lsof, lsof_code)}
+    answers = {"ps": (ps, ps_code), "lsof": (lsof, lsof_code), "ps -p": ("", 1)}
 
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        asked.append(argv[0])
-        answer, code = answers[argv[0]]
+        query = "ps -p" if argv[0] == "ps" and "-p" in argv else argv[0]
+        asked.append(query)
+        answer, code = answers[query]
         if isinstance(answer, BaseException):
             raise answer
         return subprocess.CompletedProcess(argv, code, answer, "")
@@ -369,7 +374,7 @@ def test_a_pid_whose_start_time_changed_is_not_signalled(
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr(runner, "_kill", lambda p, s: sent.append((p, s)))
     workcopy.remove_copy(run_dir)
-    assert asked == ["ps", "lsof"]
+    assert asked == ["ps", "lsof", "ps -p"]
     assert sent == []
     assert not made.root.exists()
 

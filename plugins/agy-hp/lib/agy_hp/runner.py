@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 from agy_hp import events, fsafe, locate
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
 WATCHDOG_GRACE_S = 30
@@ -551,9 +552,62 @@ def _snapshot_tree(root: int) -> dict[int, str]:
     return tree
 
 
-def _alive(pid: int, started: str) -> bool:
-    state = _proc_state(pid)
-    return state is not None and state[1] == started and not state[0].startswith("Z")
+def _alive_among(procs: Mapping[int, str]) -> set[int]:
+    """Return the PIDs of ``procs`` that are still alive, with one ``ps`` launch.
+
+    A PID is alive when ``ps`` lists it with its recorded start time and a state
+    other than zombie. A failed query returns every PID, so the wait it serves
+    runs on to its deadline and the re-read before SIGKILL decides each PID
+    (decision "A failed ``ps`` means running").
+
+    :param procs: PID to normalised start time.
+    :returns: The PIDs of ``procs`` still alive.
+    """
+    if not procs:
+        return set()
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "pid=,stat=,lstart=", "-p", ",".join(str(pid) for pid in procs)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=_ps_env(),
+        )
+    except OSError:
+        return set(procs)
+    if proc.stderr.strip():
+        return set(procs)
+    # ps exits 1 with no output when none of the PIDs exists.
+    if proc.returncode == 1 and not proc.stdout.strip():
+        return set()
+    if proc.returncode != 0:
+        return set(procs)
+    alive: set[int] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not (parts[0].isascii() and parts[0].isdigit()):  # noqa: PLR2004
+            continue
+        pid = int(parts[0])
+        if pid in procs and not parts[1].startswith("Z") and _normalize(parts[2]) == procs[pid]:
+            alive.add(pid)
+    return alive
+
+
+def _wait_for_exit(procs: Mapping[int, str]) -> dict[int, str]:
+    """Wait up to ``TERM_GRACE_S`` for ``procs`` to exit; return those still alive.
+
+    Each 0.1 s slice costs one ``ps`` launch however many PIDs are left.
+
+    :param procs: PID to normalised start time.
+    :returns: The PIDs not seen gone, with their start times.
+    """
+    remaining = dict(procs)
+    deadline = time.monotonic() + TERM_GRACE_S
+    while remaining and time.monotonic() < deadline:
+        remaining = {pid: remaining[pid] for pid in _alive_among(remaining)}
+        if remaining:
+            time.sleep(0.1)
+    return remaining
 
 
 def _signal_pid(pid: int, started: str, sig: int) -> None:
@@ -592,13 +646,10 @@ def terminate_tree(proc: subprocess.Popen[bytes]) -> None:
     _signal_group(proc.pid, signal.SIGTERM)
     for pid, started in tree.items():
         _signal_pid(pid, started, signal.SIGTERM)
-    deadline = time.monotonic() + TERM_GRACE_S
-    while time.monotonic() < deadline and any(_alive(p, s) for p, s in tree.items()):
-        time.sleep(0.1)
+    remaining = _wait_for_exit(tree)
     _signal_group(proc.pid, signal.SIGKILL)
-    for pid, started in tree.items():
-        if _alive(pid, started):
-            _signal_pid(pid, started, signal.SIGKILL)
+    for pid, started in remaining.items():
+        _signal_pid(pid, started, signal.SIGKILL)
     proc.wait()
 
 
@@ -728,16 +779,8 @@ def terminate_processes_in(root: Path) -> None:
         }
         for pid, start in selected.items():
             _signal_pid(pid, start, signal.SIGTERM)
-        deadline = time.monotonic() + TERM_GRACE_S
-        while (
-            selected
-            and time.monotonic() < deadline
-            and any(_alive(p, s) for p, s in selected.items())
-        ):
-            time.sleep(0.1)
-        for pid, start in selected.items():
-            if _alive(pid, start):
-                _signal_pid(pid, start, signal.SIGKILL)
+        for pid, start in _wait_for_exit(selected).items():
+            _signal_pid(pid, start, signal.SIGKILL)
     except Exception:  # noqa: BLE001
         # The copy must still be removed, and its removal ignores errors by
         # contract; a refused signal (PermissionError inside a sandbox), a
