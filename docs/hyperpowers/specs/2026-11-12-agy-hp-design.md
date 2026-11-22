@@ -326,7 +326,7 @@ cache lives at `~/.cache/agy-hp/preflight-<sha256 of fingerprint>.json`.
 
 ## Permission model
 
-### Fixed ceiling (every profile, not caller-adjustable)
+### Fixed ceiling (`sealed` and `read-only`, not caller-adjustable)
 
 The ceiling applies to `sealed` and `read-only`. The `commands` profile
 (`docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`, "Launch")
@@ -430,9 +430,9 @@ which is compared against that version's table
 
 ### Residual risk
 
-No command execution, workspace file writing or MCP remains in either
-profile. Two capabilities remain in both profiles because no deny rule or
-settings key blocks them in agy 1.5.8 (facts 9 and 10):
+No command execution, workspace file writing or MCP remains in the
+`sealed` or `read-only` profile. Two capabilities remain in both because
+no deny rule or settings key blocks them in agy 1.5.8 (facts 9 and 10):
 
 - `search_web` sends search queries the model chooses to Google. Prompt
   content can leave in a query, although it goes to the same provider that
@@ -480,10 +480,10 @@ files inside a denied directory, because a denied directory (from glob
 expansion or a literal `Read` rule) is denied by its path and not walked.
 A hard link elsewhere in the workspace to a file inside a denied
 directory therefore passes the inode check, and neither a deny rule nor
-the path check covers an innocuously named link. Neither profile lets agy
-create links and git cannot carry hard links, so the link must already
-exist through local same-user setup. Accepted; walking denied directories
-at launch would close it.
+the path check covers an innocuously named link. Neither `sealed` nor
+`read-only` lets agy create links and git cannot carry hard links, so the
+link must already exist through local same-user setup. Accepted; walking
+denied directories at launch would close it.
 
 ### Claude rule sources (`claude_rules.py`)
 
@@ -595,8 +595,9 @@ category fails closed for the run (`read_file(/)`) and `restricted`
 names the reason. The emitted paths are sorted and de-duplicated and
 passed to the pure overlay builder.
 
-**Why this is sound.** In both profiles agy cannot create, rename or write
-files: the ceiling denies `write_file(/)` and every command. The set of
+**Why this is sound.** In `sealed` and `read-only` agy cannot create,
+rename or write files: the ceiling denies `write_file(/)` and every
+command. The set of
 workspace paths agy could read is therefore fixed when the run starts, and
 a deny for each covered path present at launch covers every path agy can
 reach inside the workspace. Paths outside the workspace are denied by the
@@ -722,9 +723,9 @@ prompt does apply. Matching is conservative:
 - `agy-hp ask [--profile sealed|read-only | --sealed] [--model M]
   [--effort E] [--timeout S] [--schema FILE] [--input FILE]...
   [--format text|json] (--prompt-file F | -- TEXT)`. Default profile
-  `read-only`; `--sealed` is an alias for `--profile sealed`. In both
-  profiles each `--input` file is embedded in the prompt under a
-  `### <path>` header.
+  `read-only`; `--sealed` is an alias for `--profile sealed`. In
+  `sealed` and `read-only` each `--input` file is embedded in the prompt
+  under a `### <path>` header.
 - `agy-hp review [--base REF] [--focus TEXT] [--profile ... | --sealed]
   [--schema FILE] [--format ...]`. Default profile `sealed`. The wrapper
   builds the diff and embeds it in the prompt: with `--base`,
@@ -853,9 +854,12 @@ receives SIGINT or SIGTERM, the wrapper:
 1. snapshots agy's descendant tree with each process's start time
    (`ps -A -o pid=,ppid=,lstart=`, walking from agy's PID);
 2. sends SIGTERM to agy's process group and to every snapshotted PID,
-   waits up to 5 s, then sends SIGKILL to the group and to every snapshotted
-   PID still alive; before each per-PID signal it re-reads that PID's start
-   time and skips it if it differs (the PID was reused);
+   waits up to 5 s, polling the snapshotted PIDs with one batched `ps`
+   per 0.1 s slice
+   (`docs/hyperpowers/specs/2026-11-22-agy-hp-sweep-design.md`, "One
+   liveness poll per wait"), then sends SIGKILL to the group and to every
+   snapshotted PID still alive; before each per-PID signal it re-reads
+   that PID's start time and skips it if it differs (the PID was reused);
 3. reaps agy only after the group signals. While agy is unreaped its
    process-group id cannot be reused, so group signals cannot reach an
    unrelated group.
@@ -1008,14 +1012,15 @@ The commands return agy's answer and the footer, with no added commentary.
   a non-object top level, and each policy-bearing field of the wrong shape
   (for example `sandbox.filesystem.denyRead` as a string, or a non-string
   entry in `permissions.deny`) yield `blocked-by-claude`.
-- **Overlay invariants** (Hypothesis over generated rule sets, every
-  profile): the ceiling, including `command(regex:.*)` and
+- **Overlay invariants** (Hypothesis over generated rule sets, `sealed`
+  and `read-only`): the ceiling, including `command(regex:.*)` and
   `execute_url(regex:.*)`, is always present;
   no `allow` or `ask` key; `toolPermission` is always `request-review`;
   `--dangerously-skip-permissions` never appears in argv; caller agy flags
   are rejected.
 - **CLI**: `--sealed` selects the sealed profile for `ask`, `review` and
-  `overlay`; `--input` files appear under their headers in both profiles.
+  `overlay`; `--input` files appear under their headers in `sealed` and
+  `read-only`.
 - **Runner**: a fake `agy` script records argv and the settings file that
   `--settings` names, read at launch,
   and replays canned stream-json for ok, a deny-rule ERROR step, an

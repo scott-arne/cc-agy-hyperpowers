@@ -377,23 +377,34 @@ already do.
   copy, `remove_copy` therefore:
   1. records every process's start time (`ps -A -o pid=,lstart=`);
   2. lists the working directories of this user's processes (`lsof -w -a
-     -d cwd -u <uid> -Fpn`), reading its output whatever its exit status,
-     splitting records on newlines only (lsof escapes a newline in a name,
-     so a directory name cannot forge a record) and accepting a PID field
-     only as ASCII digits, and selects the PIDs whose directory is the
-     copy's path (its parent resolved; a link put in the copy's place is
-     not followed) or a path under it (never a sibling such as
-     `workspace-x`), that step 1 recorded, other than agy-hp's own;
+     -d cwd -u <uid> -Fpn`, run with `LC_ALL=C`), reading its output
+     whatever its exit status, splitting records on newlines only (lsof
+     escapes a newline in a name, so a directory name cannot forge a
+     record) and accepting a PID field only as ASCII digits, and selects
+     the PIDs whose directory is the copy's path (its parent resolved; a
+     link put in the copy's place is not followed) or a path under it
+     (never a sibling such as `workspace-x`), that step 1 recorded, other
+     than agy-hp's own. The copy's path is compared in the escaped form
+     lsof prints
+     (`docs/hyperpowers/specs/2026-11-22-agy-hp-sweep-design.md`, "The
+     sweep matches lsof's escaped form of the copy path");
   3. sends SIGTERM to each selected PID, waits up to 5 s while any is
-     alive, then sends SIGKILL to those still alive, re-reading each
+     alive, polling them all with one `ps` per 0.1 s slice (a failed
+     poll keeps the wait going; sweep spec, "One liveness poll per
+     wait"), then sends SIGKILL to those still alive, re-reading each
      PID's start time before each signal and skipping a PID whose start
      time differs from step 1's.
-  The snapshot and the listing are each bounded at 10 s; the start-time
-  re-reads use v1's unbounded `ps` call. When `ps` cannot start, exits
+  When the copy's path holds a byte lsof prints in caret form, the sweep
+  is skipped before step 1. The snapshot and the listing are each
+  bounded at 10 s; the start-time re-reads and the polls use v1's
+  unbounded `ps` call. When the snapshot's `ps` cannot start, exits
   non-zero or times out, or `lsof` cannot start or times out, the sweep
-  is skipped; the copy is removed either way, and the sweep never fails
-  the run. A process that left the copy before the sweep is not found
-  (see "Residual risk").
+  is skipped. A failed poll counts every polled PID as alive, so the
+  wait runs to its deadline. A re-read that fails leaves that PID
+  unsignalled, and one whose `ps` cannot start ends the sweep. The copy
+  is removed either way, and the sweep never fails the run. A process
+  that left the copy before the sweep is not found (see "Residual
+  risk").
 
 ## Launch
 
@@ -632,12 +643,18 @@ Recording and readiness:
 - A process a command starts that leaves the copy (`cd /`) before agy-hp
   removes the copy is not swept ("Leftover processes"): it keeps running
   after the run, under agy's terminal sandbox, until it exits.
+- When the copy's path holds a byte lsof prints in caret form (in
+  practice a control character in the home directory or in the path
+  `~/.cache/agy-hp/runs` resolves to), the sweep does not run
+  ("Leftover processes"): a process a command left in the copy keeps
+  running after the run.
 
 ## Changes to existing specs
 
-- v1 spec, "Fixed ceiling (every profile, not caller-adjustable)": the
-  ceiling applies to `sealed` and `read-only`; `commands` keeps it without
-  `command(regex:.*)`, as "Launch" above says.
+- v1 spec, "Fixed ceiling (`sealed` and `read-only`, not
+  caller-adjustable)": the ceiling applies to `sealed` and `read-only`;
+  `commands` keeps it without `command(regex:.*)`, as "Launch" above
+  says.
 - v1 spec, "Profiles": the list gains `commands`, defined by this spec.
 - v1 spec, "Statuses and exit codes": the `error` row adds the reason
   "agy stopped after a denied tool (<target>) without an answer" and notes
