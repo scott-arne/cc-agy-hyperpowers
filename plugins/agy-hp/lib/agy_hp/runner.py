@@ -625,6 +625,41 @@ def _started_at() -> Optional[dict[int, str]]:
     return started
 
 
+# How lsof prints the bytes below 0x20 that it does not print in caret form.
+_LSOF_ESCAPES = {0x08: "\\b", 0x09: "\\t", 0x0A: "\\n", 0x0C: "\\f", 0x0D: "\\r"}
+_BACKSLASH = 0x5C
+_FIRST_PRINTABLE = 0x20
+_DEL = 0x7F
+_LAST_BYTE = 0xFF
+
+
+def _lsof_name(path: str) -> Optional[str]:
+    """Return ``path`` as ``lsof -Fn`` prints it under ``LC_ALL=C``, or ``None``.
+
+    The rules were measured on macOS lsof 4.91 and Linux lsof 4.99.4 (sweep
+    spec, "The sweep matches lsof's escaped form of the copy path"). A build
+    that prints a byte differently only loses matches.
+
+    :param path: A file system path.
+    :returns: The name lsof would print, or ``None`` when the path holds a byte
+        lsof prints in caret form: lsof prints byte 0x01 and the two characters
+        ``^A`` alike, so such a name cannot be matched safely.
+    """
+    out: list[str] = []
+    for byte in os.fsencode(path):
+        if byte == _BACKSLASH:
+            out.append("\\\\")
+        elif byte in _LSOF_ESCAPES:
+            out.append(_LSOF_ESCAPES[byte])
+        elif byte < _FIRST_PRINTABLE or byte == _LAST_BYTE:
+            return None
+        elif byte < _DEL:
+            out.append(chr(byte))
+        else:
+            out.append(f"\\x{byte:02x}")
+    return "".join(out)
+
+
 def _cwds() -> Optional[list[tuple[int, str]]]:
     """List ``(pid, working directory)`` for this user's processes, or ``None`` when lsof fails."""
     try:
@@ -636,6 +671,8 @@ def _cwds() -> Optional[list[tuple[int, str]]]:
             errors="surrogateescape",
             check=False,
             timeout=SWEEP_QUERY_TIMEOUT_S,
+            # Fixes how lsof prints non-ASCII bytes, which _lsof_name mirrors.
+            env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -671,6 +708,11 @@ def terminate_processes_in(root: Path) -> None:
     # left in the copy could replace the copy by a symbolic link, and following
     # it would aim the sweep at the link's target.
     real = os.path.join(os.path.realpath(root.parent), root.name)  # noqa: PTH118
+    # lsof escapes some bytes of the names it prints, so the copy's path is
+    # compared in that form; a path lsof would print ambiguously is not swept.
+    name = _lsof_name(real)
+    if name is None:
+        return
     try:
         started = _started_at()
         if started is None:
@@ -682,7 +724,7 @@ def terminate_processes_in(root: Path) -> None:
         selected = {
             pid: started[pid]
             for pid, cwd in cwds
-            if (cwd == real or cwd.startswith(real + "/")) and pid in started and pid != own
+            if (cwd == name or cwd.startswith(name + "/")) and pid in started and pid != own
         }
         for pid, start in selected.items():
             _signal_pid(pid, start, signal.SIGTERM)
