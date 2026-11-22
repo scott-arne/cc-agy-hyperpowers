@@ -877,7 +877,7 @@ git commit -m "chore: check the outside path in the probe cap test, group COMMAN
 
 **Files:**
 - Modify: `docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md` ("Leftover processes", lines 371-397; "Residual risk", lines 606-635; "Changes to existing specs", lines 638-640)
-- Modify: `docs/hyperpowers/specs/2026-11-12-agy-hp-design.md` (lines 329, 433-435, 481-486, 598, 847-859, 1011-1012, 1017-1018)
+- Modify: `docs/hyperpowers/specs/2026-11-12-agy-hp-design.md` (lines 329, 433-435, 481-486, 598, 722-727, 847-859, 1011-1012, 1017-1018)
 
 **Interfaces:**
 - Consumes: nothing.
@@ -1021,7 +1021,23 @@ link must already exist through local same-user setup. Accepted; walking
 denied directories at launch would close it.
 ```
 
-- [ ] **Step 5: V1 spec, "Why this is sound" and "Process lifecycle"**
+- [ ] **Step 5: V1 spec, "Subcommands", "Why this is sound" and "Process lifecycle"**
+
+In "Subcommands", the `agy-hp ask` item, replace
+
+```markdown
+  `read-only`; `--sealed` is an alias for `--profile sealed`. In both
+  profiles each `--input` file is embedded in the prompt under a
+  `### <path>` header.
+```
+
+with
+
+```markdown
+  `read-only`; `--sealed` is an alias for `--profile sealed`. In
+  `sealed` and `read-only` each `--input` file is embedded in the prompt
+  under a `### <path>` header.
+```
 
 Replace
 
@@ -1090,8 +1106,20 @@ with
 
 - [ ] **Step 7: Check what is left**
 
-Run: `git grep -n "every profile\|either profile\|both profiles\|Neither profile\|In both profiles" -- docs/hyperpowers/specs/2026-11-12-agy-hp-design.md docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`
-Expected: exactly three lines. Lines 62 and 119 of the v1 spec, both inside `## Decisions`, and the commands spec's "This applies to every profile." (about `error` reasons, around line 516), which is true of all three profiles and stays.
+The phrases can wrap across lines, so a line-based grep misses some. Run this check, which matches across line breaks:
+
+```bash
+python3 - <<'EOF'
+import re
+for f in ["docs/hyperpowers/specs/2026-11-12-agy-hp-design.md",
+          "docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md"]:
+    text = open(f).read()
+    for m in re.finditer(r"\b(every|either|both|neither)\s+profiles?\b", text, re.I):
+        print(f.rsplit("/", 1)[-1], text.count("\n", 0, m.start()) + 1, repr(m.group(0)))
+EOF
+```
+
+Expected: exactly four lines. `2026-11-12-agy-hp-design.md` lines 62 (`'both profiles'`) and 119 (`'either profile'`), both inside `## Decisions`; and `2026-11-19-agy-hp-commands-design.md` lines 135 (`'every\n  profile'`, a decision about empty answers after denials) and about 527 after Step 1 (`'every profile'`, about `error` reasons), both true of all three profiles. Those four stay.
 
 - [ ] **Step 8: Commit**
 
