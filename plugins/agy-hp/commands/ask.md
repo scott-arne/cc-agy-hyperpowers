@@ -18,8 +18,8 @@ If no prompt was given, ask the user what to ask agy and stop. Otherwise make ex
 ```
 
 - Pass the options before `--` in their original order. Write each option value (`FILE`, `S`, `M`, `E`, `N`) as one single-quoted shell argument, for example `--input 'notes/a b.md'`.
-- Pass the prompt after `--` as one single-quoted shell argument.
 - Pass `--commands` as `--profile commands`: agy then works in a sandboxed copy of the repository and can run commands there, such as the tests.
+- Pass the prompt after `--` as one single-quoted shell argument.
 - In every single-quoted argument, write each `'` as `'\''`.
 
 Without `--background`: return the command's stdout exactly as printed (agy's answer and the `[agy-hp]` footer), with no commentary before or after. If it exits non-zero, return its stderr line verbatim.

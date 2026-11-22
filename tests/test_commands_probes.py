@@ -280,6 +280,7 @@ def test_every_first_plan_command_fits_the_recorded_command_line(tmp_path: Path)
     ws.mkdir(parents=True)
     outside.mkdir()
     assert len(str(ws)) >= 80
+    assert len(str(outside)) >= 80
     plan = cp.first_plan(ws, outside, 65535, 65535, "/Volumes")
     for command in plan.commands:
         assert len(command) <= cp.COMMAND_LINE_LIMIT, command

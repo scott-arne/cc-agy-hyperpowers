@@ -48,6 +48,9 @@ PROBE_NAMES = (
 # whose length and alphabet tempfile does not document; the probes root is
 # private to agy-hp, so the wider pattern matches nothing else.
 PROBE_NAME_RE = re.compile(r"^commands-[A-Za-z0-9_]{1,64}$")
+# agy 1.5.13 records a run_command CommandLine longer than this cut short with
+# an ellipsis, and the probes find their steps by exact command.
+COMMAND_LINE_LIMIT = 512
 PUBLIC_URL = "https://www.google.com/generate_204"
 DIRECT_ADDRESS_URL = "http://1.1.1.1/"
 # curl expands the "\n" itself. -s without -S keeps proxy host names out of
@@ -63,9 +66,6 @@ DIG_NO_REPLY = 9
 COMMAND_MISSING = 127
 # Four curl, one nc and two dig commands each print one exit= line.
 NETWORK_EXITS = 7
-# agy 1.5.13 records a run_command CommandLine longer than this cut short with
-# an ellipsis, and the probes find their steps by exact command.
-COMMAND_LINE_LIMIT = 512
 TCP_ROUTES = 4
 # The write probe's targets under the temp roots; tests point them elsewhere.
 TEMP_TARGETS: tuple[str, str] = ("/tmp", "/var/tmp")  # noqa: S108 - the probe's targets
