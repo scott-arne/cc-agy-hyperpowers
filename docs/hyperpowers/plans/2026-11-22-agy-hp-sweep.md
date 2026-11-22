@@ -106,7 +106,7 @@ class _Procs:
 
     def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[0] == "lsof":
-            self.lsof_env = kwargs["env"]
+            self.lsof_env = kwargs.get("env")
             out = "".join(f"p{pid}\nfcwd\nn{cwd}\n" for pid, cwd in self.printed.items())
             return subprocess.CompletedProcess(argv, 0, out, "")
         self.ps_calls.append(argv)
@@ -258,7 +258,7 @@ def test_a_copy_under_a_caret_form_name_is_not_swept_but_is_removed(
 - [ ] **Step 2: Run the tests to verify they fail**
 
 Run (outside the sandbox): `.venv/bin/pytest tests/test_runner_termination.py -q`
-Expected: 19 failed, 2 passed. The failures are `AttributeError: module 'agy_hp.runner' has no attribute '_lsof_name'`, a `KeyError: 'env'` in `test_lsof_runs_in_the_c_locale`, and the three sweep tests whose escaped names do not match. `test_the_unescaped_name_is_not_matched` passes against the current code, which matches plain text; it guards against regressing to that. `test_a_pid_field_that_is_not_ascii_digits_is_skipped` also passes, because the ASCII check exists; Step 5 confirms it fails without the check.
+Expected: 20 failed, 1 passed. The failures are `AttributeError: module 'agy_hp.runner' has no attribute '_lsof_name'` in the `_lsof_name` tests, `assert procs.lsof_env is not None` in `test_lsof_runs_in_the_c_locale` (the current `_cwds` passes no `env`), and the four sweep tests: the current code compares the raw path, so it misses the escaped names, signals the PID whose name is printed unescaped, and runs `ps` and lsof for the caret-form path. `test_a_pid_field_that_is_not_ascii_digits_is_skipped` passes, because the ASCII check exists; Step 5 confirms it fails without the check.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -787,7 +787,7 @@ git commit -m "fix: poll liveness with one ps launch per slice in the sweep and 
 
 ### Task 3: probe cap test, `COMMAND_LINE_LIMIT` placement and the `ask.md` bullet order
 
-**Risk tier:** low — one test assertion, one moved constant and one moved Markdown line, all written out verbatim here.
+**Risk tier:** standard — three small changes across three files (a test, a module and a command prompt), so not single-file transcription.
 
 **Depends on:** none
 
@@ -871,7 +871,7 @@ git commit -m "chore: check the outside path in the probe cap test, group COMMAN
 
 ### Task 4: the v1 and commands specs describe the new sweep and name the profiles
 
-**Risk tier:** low — spec wording only, every replacement written out verbatim here.
+**Risk tier:** standard — rewrites normative text in two specs that later work is held to.
 
 **Depends on:** none
 
@@ -902,6 +902,10 @@ In `docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`, replace
      time differs from step 1's.
   The snapshot and the listing are each bounded at 10 s; the start-time
   re-reads use v1's unbounded `ps` call. When `ps` cannot start, exits
+  non-zero or times out, or `lsof` cannot start or times out, the sweep
+  is skipped; the copy is removed either way, and the sweep never fails
+  the run. A process that left the copy before the sweep is not found
+  (see "Residual risk").
 ```
 
 with
@@ -928,7 +932,14 @@ with
   When the copy's path holds a byte lsof prints in caret form, the sweep
   is skipped before step 1. The snapshot and the listing are each
   bounded at 10 s; the start-time re-reads and the polls use v1's
-  unbounded `ps` call. When `ps` cannot start, exits
+  unbounded `ps` call. When the snapshot's `ps` cannot start, exits
+  non-zero or times out, or `lsof` cannot start or times out, the sweep
+  is skipped. A failed poll counts every polled PID as alive, so the
+  wait runs to its deadline. A re-read that fails leaves that PID
+  unsignalled, and one whose `ps` cannot start ends the sweep. The copy
+  is removed either way, and the sweep never fails the run. A process
+  that left the copy before the sweep is not found (see "Residual
+  risk").
 ```
 
 - [ ] **Step 2: Commands spec, "Residual risk"**
@@ -1080,7 +1091,7 @@ with
 - [ ] **Step 7: Check what is left**
 
 Run: `git grep -n "every profile\|either profile\|both profiles\|Neither profile\|In both profiles" -- docs/hyperpowers/specs/2026-11-12-agy-hp-design.md docs/hyperpowers/specs/2026-11-19-agy-hp-commands-design.md`
-Expected: only lines 62 and 119 of the v1 spec, both inside `## Decisions`.
+Expected: exactly three lines. Lines 62 and 119 of the v1 spec, both inside `## Decisions`, and the commands spec's "This applies to every profile." (about `error` reasons, around line 516), which is true of all three profiles and stays.
 
 - [ ] **Step 8: Commit**
 
