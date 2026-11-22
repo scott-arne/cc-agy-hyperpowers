@@ -158,7 +158,7 @@ The waits use it like this:
 
 - `terminate_processes_in`: after the SIGTERM loop, `remaining =
   dict(selected)`; while `remaining` is non-empty and the 5 s deadline
-  has not passed, `remaining = {pid: start for pid in
+  has not passed, `remaining = {pid: remaining[pid] for pid in
   _alive_among(remaining)}`, and the loop sleeps 0.1 s whenever something
   is left. Then `_signal_pid(pid, start, SIGKILL)` for each PID in
   `remaining`. `_signal_pid` still re-reads that PID's start time first.
@@ -220,6 +220,12 @@ instead of up to N.
   - "Why this is sound": "In both profiles agy cannot create, rename or
     write files" becomes "In `sealed` and `read-only` agy cannot create,
     rename or write files".
+  - "Testing", overlay invariants item: "(Hypothesis over generated rule
+    sets, every profile)" becomes "(Hypothesis over generated rule sets,
+    `sealed` and `read-only`)". The `commands` overlay has its own deny
+    list, empty `allow` and `ask` lists and `proceed-in-sandbox`, as the
+    decision "Per-run overlay with three profiles" records, so the item's
+    invariants hold only for the other two.
   - "Testing", CLI item: "in both profiles" becomes "in `sealed` and
     `read-only`".
   - The decisions "No shell commands in v1" and "Expand Read globs at
@@ -255,8 +261,8 @@ lsof and ps are stubbed with executables on `PATH`, as in
   - a PID that is missing, listed with another start time, or listed as
     a zombie is gone;
   - exit 1 with empty output returns an empty set;
-  - exit 2, exit 1 with output, stderr output and a signal death each
-    return every PID;
+  - exit 2, exit 1 with output, stderr output, a signal death and an
+    `OSError` from launching `ps` each return every PID;
   - an empty mapping runs no `ps`;
   - a non-digit PID field and an unknown PID are ignored.
 - The waits:
