@@ -160,11 +160,13 @@ The waits use it like this:
   dict(selected)`; while `remaining` is non-empty and the 5 s deadline
   has not passed, `remaining = {pid: remaining[pid] for pid in
   _alive_among(remaining)}`, and the loop sleeps 0.1 s whenever something
-  is left. Then `_signal_pid(pid, start, SIGKILL)` for each PID in
-  `remaining`. `_signal_pid` still re-reads that PID's start time first.
+  is left. Then `_signal_pid(pid, remaining[pid], SIGKILL)` for each PID
+  in `remaining`. `_signal_pid` still re-reads that PID's start time
+  first.
 - `terminate_tree`: the same over the snapshotted tree, after the
   group SIGTERM and the per-PID SIGTERMs. Then the group SIGKILL, then
-  `_signal_pid(pid, start, SIGKILL)` for each PID left, then `proc.wait()`.
+  `_signal_pid(pid, remaining[pid], SIGKILL)` for each PID left, then
+  `proc.wait()`.
   The group signals and the order of the steps do not change.
 
 The two waits are `_alive`'s only callers, so `_alive` is removed. A
@@ -267,8 +269,9 @@ lsof and ps are stubbed with executables on `PATH`, as in
   - a non-digit PID field and an unknown PID are ignored.
 - The waits:
   - in the sweep and in `terminate_tree`, a process that exits on
-    SIGTERM costs fewer `ps` launches than before (count the launches of
-    a stubbed `ps`: the SIGTERM re-read and one poll);
+    SIGTERM costs two `ps` launches after the snapshot (the SIGTERM
+    re-read and one poll), counted on a stubbed `ps`; the snapshot query
+    (`_snapshot_tree` or `_started_at`) and lsof are not counted;
   - a process that ignores SIGTERM still receives SIGKILL after the 5 s
     wait, in both;
   - a poll that fails keeps the wait going to the deadline, and SIGKILL
@@ -291,10 +294,11 @@ follow it, then the manual acceptance below.
 
 1. With the installed shim and `AGY_BIN` set to the validated binary,
    `ask --commands` with a prompt that has agy run
-   `nohup sleep 300 > /dev/null 2>&1 &` in its copy returns an answer.
-   Afterwards the run directory has no `workspace`, and no `sleep 300`
-   process of this user is left (`ps -A -o pid=,command=`, outside the
-   sandbox). This shows the sweep still finds the process with lsof under
+   `nohup sleep 3017 > /dev/null 2>&1 &` in its copy returns an answer.
+   The duration 3017 only marks the process. Afterwards the run
+   directory has no `workspace`, and no `sleep 3017` process of this
+   user is left (`ps -A -o pid=,command=`, outside the sandbox). This
+   shows the sweep still finds the process with lsof under
    `LC_ALL=C`.
 
 ## Measurements and assumptions
