@@ -67,9 +67,12 @@ The repository is a Claude Code plugin marketplace named `cc-agy-hyperpowers`.
 In Claude Code, add it and install the plugin:
 
 ```text
-/plugin marketplace add /path/to/cc-agy-hyperpowers
+/plugin marketplace add scott-arne/cc-agy-hyperpowers
 /plugin install agy-hp@cc-agy-hyperpowers
 ```
+
+To install from a local clone instead, give `/plugin marketplace add` the
+path to the clone.
 
 Then restart Claude Code and run `/agy-hp:setup`.
 
