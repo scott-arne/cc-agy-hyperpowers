@@ -1,5 +1,7 @@
 # agy-hp sweep: copy paths lsof escapes, fewer `ps` launches, tidying
 
+**Outcome:** implemented 2026-11-22 (2026-11-22-agy-hp-sweep.md); 4 decisions under docs/hyperpowers/decisions/.
+
 ## Goal
 
 These follow-ups remained after the 0.5.1 removal slice:
