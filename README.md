@@ -29,7 +29,7 @@ Version 0.5.3. macOS and Linux.
 
 | Command | What it does |
 |---|---|
-| `/agy-hp:setup` | Checks that agy is installed, signed in and supported, prints the two Claude Code settings entries agy-hp needs, and lets you turn automatic triggers on or off. |
+| `/agy-hp:setup` | Checks that agy is installed, signed in and supported, validates a new agy version, prints the two Claude Code settings entries agy-hp needs, and lets you choose ad hoc use only or automatic triggers. |
 | `/agy-hp:ask <prompt>` | Asks agy a question. agy can read files in your project, but cannot run commands or write anything. |
 | `/agy-hp:ask --sealed <prompt>` | Asks agy with no file access at all: it sees only your prompt. |
 | `/agy-hp:ask --commands <prompt>` | Lets agy run shell commands, such as your test suite, in a throwaway copy of the repository. |
@@ -51,10 +51,10 @@ and Claude picks the matching command.
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   ```
 
-- agy 1.5.8, 1.5.9 or 1.5.10 work out of the box. A later 1.5.x release works
-  after a one-time check, `agy-hp validate`, described under
-  [Set up](#set-up). Other versions, including 1.5.7 and 1.6 or later, need a
-  new agy-hp release.
+- agy 1.5.8, 1.5.9 or 1.5.10 work out of the box. A later 1.5.x release, or
+  any 1.6.x release, works after a one-time check, `agy-hp validate`, which
+  `/agy-hp:setup` runs for you (see [Set up](#set-up)). Other versions,
+  including 1.5.7 and 1.7 or later, need a new agy-hp release.
 
 agy-hp looks for agy in this order: the `AGY_BIN` environment variable, `agy`
 on your `PATH`, `~/.local/bin/agy`, `/opt/antigravity/bin/agy`, and
@@ -107,15 +107,11 @@ servers or write its own state under `~/.gemini/antigravity-cli`. Every call
 still goes through Claude's permission check. The path contains the plugin
 version, so re-add the entries when an update changes it.
 
-Third, if your agy version is not one of the built-in ones, setup tells you to
-run a validation in your own terminal (not through Claude):
-
-```sh
-"<path to agy-hp>" validate
-```
-
-If you point agy-hp at agy with `AGY_BIN`, set it the same way for the
-validation:
+Third, if your agy binary has not been validated, for example after an agy
+update, setup runs the validation itself. It runs with the same environment as
+Claude's other agy calls, so it checks the same binary, including the one
+`AGY_BIN` names. To run it yourself in a terminal instead, set `AGY_BIN` the
+same way Claude sees it:
 
 ```sh
 AGY_BIN="<path to agy>" "<path to agy-hp>" validate
@@ -128,8 +124,11 @@ tested, and agy updates itself, so expect to run it again after an agy update.
 It also decides whether `--commands` is available: that mode needs a passing
 validation even on the built-in versions.
 
-Fourth, it asks which [automatic triggers](#automatic-triggers) you want. All
-are off until you choose them.
+Fourth, it asks whether Claude should call agy on its own. Choose *Ad hoc
+only* to keep every trigger off, so agy runs only when you invoke an agy-hp
+command. Choose *Automatic triggers* to pick the
+[automatic triggers](#automatic-triggers) you want. All are off until you
+choose them.
 
 ## Usage
 
@@ -259,8 +258,9 @@ current directory outside a repository.
 ## Automatic triggers
 
 Triggers let Claude call agy on its own at set moments. Choose them in
-`/agy-hp:setup`. They take effect at the next session start: a new session,
-`/clear`, a resume or a compaction.
+`/agy-hp:setup`, or choose *Ad hoc only* there to turn them all off. They take
+effect at the next session start: a new session, `/clear`, a resume or a
+compaction.
 
 | Trigger | When | What Claude does |
 |---|---|---|
@@ -360,7 +360,7 @@ records your Google account. The directories are readable only by you.
 
 | Symptom | What to do |
 |---|---|
-| `not-ready` naming an unvalidated version | Run the validation command that `/agy-hp:setup` prints, in your own terminal. |
+| `not-ready` naming an unvalidated version | Run `/agy-hp:setup`, which validates the binary. |
 | `not-ready` naming models or sign-in | Sign in to agy, then check that `agy models` works in a terminal. |
 | Claude asks for permission on every call, or agy cannot sign in | The settings entries from `/agy-hp:setup` are missing or name an old path. Re-run setup and update them. |
 | `blocked-by-claude` naming a Bash rule | One of your Bash deny or ask rules matches the command that starts agy. Narrow the rule, or move an ask rule onto `Bash(<path to agy-hp>:*)`. |

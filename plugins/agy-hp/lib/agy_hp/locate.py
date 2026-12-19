@@ -445,8 +445,9 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
 
 
 # Tool inventory per validated version (spec "Tool inventory"), classified
-# by the 2026-11-13 spike against agy 1.5.8; the 1.5.9 and 1.5.10
-# inventories were confirmed identical on 2026-11-14 and 2026-11-17. Keys
+# by the 2026-11-13 spike against agy 1.5.8; the 1.5.9, 1.5.10 and 1.6.0
+# inventories were confirmed identical on 2026-11-14, 2026-11-17 and
+# 2026-12-18. Pinning 1.6.0 lets later 1.6.x patch releases borrow it. Keys
 # are init.tools names.
 # governed:<kind> tools are stopped by that deny rule; not-offered tools are
 # registered but never offered to the model in headless mode; inert tools
@@ -521,6 +522,7 @@ TOOL_INVENTORY: dict[str, dict[str, str]] = {
     "1.5.8": _INVENTORY_1_5_8,
     "1.5.9": _INVENTORY_1_5_8,
     "1.5.10": _INVENTORY_1_5_8,
+    "1.6.0": _INVENTORY_1_5_8,
 }
 # Names the model is offered that init.tools does not list (spec fact 8).
 MODEL_FACING_TOOLS: dict[str, str] = {

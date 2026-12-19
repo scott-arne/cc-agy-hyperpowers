@@ -323,6 +323,22 @@ def test_pinned_inventory_1_5_10_matches_1_5_8() -> None:
     assert locate.TOOL_INVENTORY["1.5.10"] == locate.TOOL_INVENTORY["1.5.8"]
 
 
+def test_pinned_inventory_1_6_0_matches_1_5_8() -> None:
+    assert locate.TOOL_INVENTORY["1.6.0"] == locate.TOOL_INVENTORY["1.5.8"]
+
+
+def test_a_1_6_patch_release_borrows_the_1_6_0_inventory() -> None:
+    names = frozenset(locate.TOOL_INVENTORY["1.6.0"])
+    out = probes.inventory_outcome("1.6.1", census(names))
+    assert (out.passed, out.note) == (True, "matches the pinned inventory of agy 1.6.0")
+
+
+def test_a_patch_release_of_an_older_series_borrows_within_its_series() -> None:
+    names = frozenset(locate.TOOL_INVENTORY["1.5.10"])
+    out = probes.inventory_outcome("1.5.11", census(names))
+    assert (out.passed, out.note) == (True, "matches the pinned inventory of agy 1.5.10")
+
+
 def test_pinned_inventory_for_1_5_8() -> None:
     table = locate.TOOL_INVENTORY["1.5.8"]
     assert len(table) == 60

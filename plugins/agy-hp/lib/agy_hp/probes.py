@@ -259,9 +259,12 @@ def _inventory_source(version: str) -> tuple[Optional[str], str]:
     """Pick the pinned version whose tool table ``version`` is checked against.
 
     A version with its own table uses it. A version without one borrows the
-    table of the newest pinned version only when it is a newer release in the
-    same major.minor series (spec 2026-11-18 "Patch releases borrow the newest
-    pinned tool inventory"); the blocking probes still run on the binary.
+    table of the newest pinned version in its own major.minor series, and only
+    when it is a newer release than that version (spec 2026-11-18 "Patch
+    releases borrow the newest pinned tool inventory"); the blocking probes
+    still run on the binary. Looking within the series, not at the newest
+    pinned version overall, keeps pinning a new series from stranding later
+    patch releases of an older one.
 
     :param version: agy version under validation.
     :returns: The pinned version to compare against and an empty note, or
@@ -269,17 +272,21 @@ def _inventory_source(version: str) -> tuple[Optional[str], str]:
     """
     if version in locate.TOOL_INVENTORY:
         return version, ""
+    mine = locate.parse_version(version)
+    in_series = [v for v in locate.TOOL_INVENTORY if locate.parse_version(v)[:2] == mine[:2]]
+    if in_series:
+        top = max(in_series, key=locate.parse_version)
+        if mine <= locate.parse_version(top):
+            return None, f"no pinned tool inventory for agy {version}"
+        return top, ""
     newest = max(locate.TOOL_INVENTORY, key=locate.parse_version)
-    mine, top = locate.parse_version(version), locate.parse_version(newest)
-    if mine <= top:
+    if mine <= locate.parse_version(newest):
         return None, f"no pinned tool inventory for agy {version}"
-    if mine[:2] != top[:2]:
-        series = ".".join(str(n) for n in top[:2])
-        return None, (
-            f"agy {version} has no pinned tool inventory and is outside the "
-            f"{series} series of agy {newest}, the newest pinned version"
-        )
-    return newest, ""
+    series = ".".join(str(n) for n in locate.parse_version(newest)[:2])
+    return None, (
+        f"agy {version} has no pinned tool inventory and is outside the "
+        f"{series} series of agy {newest}, the newest pinned version"
+    )
 
 
 def inventory_outcome(version: str, census: Census) -> ProbeOutcome:

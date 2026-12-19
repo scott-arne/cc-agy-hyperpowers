@@ -47,8 +47,21 @@ def test_setup_prints_both_entries() -> None:
 
 
 def test_setup_validates_the_binary_preflight_found() -> None:
-    # A terminal without Claude's AGY_BIN validates a different agy.
-    assert 'AGY_BIN="<agyPath>" "<shimPath>" validate' in _body("setup")
+    # Claude runs validate itself; inheriting its environment keeps AGY_BIN,
+    # and comparing agyPath and source catches a different binary.
+    body = _body("setup")
+    assert '"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate' in body
+    assert "run_in_background: true" in body
+    assert "Do not set `AGY_BIN`" in body
+    assert "`agyPath` or `source` differs from preflight's" in body
+    assert "own terminal" not in body
+
+
+def test_setup_retries_validate_once_after_a_self_update() -> None:
+    # agy updates itself; an update during validation fails only fingerprint.
+    body = _body("setup")
+    assert "only probe whose `passed` is false is `fingerprint`" in body
+    assert "at most two validate calls" in body
 
 
 @pytest.mark.parametrize("name", [*RUN_COMMANDS, "result"])
@@ -162,12 +175,14 @@ TRIGGERS = ["change-done", "commit", "stuck", "design"]
 def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
     body = _body("setup")
     preflight = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" preflight')
+    validate = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate')
     read = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config\n')
+    mode = body.index("single-select")
     ask = body.index("multi-select")
     write = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config --triggers')
-    assert preflight < read < ask < write
+    assert preflight < validate < read < mode < ask < write
     assert "--triggers none" in body
-    assert "at most these three Bash calls" in body
+    assert "Make only the Bash calls below" in body
     for name in TRIGGERS:
         assert f"`{name}`" in body
     assert "remove it" in body
@@ -191,6 +206,13 @@ def test_ask_passes_commands_as_the_commands_profile() -> None:
     assert "--commands" in hint
     assert "`--commands`" in body
     assert "`--profile commands`" in body
+
+
+def test_setup_offers_ad_hoc_use_only() -> None:
+    body = _body("setup")
+    assert "`Ad hoc only`" in body
+    assert "`Automatic triggers`" in body
+    assert "If they choose `Ad hoc only`, skip step 6 and write `--triggers none`" in body
 
 
 def test_setup_reports_the_commands_key() -> None:
