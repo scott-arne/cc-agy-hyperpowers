@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
+import stat
 from typing import TYPE_CHECKING
 
 import pytest
 
+from agy_hp import settings_update
 from agy_hp.settings_update import (
     ALLOW,
     EXCLUDED,
+    SETTINGS_CHANGED_REASON,
     Plan,
     SettingsFile,
     SettingsUpdateError,
@@ -16,7 +21,9 @@ from agy_hp.settings_update import (
     entry_path,
     make_plan,
     plan_id,
+    run,
     serialize,
+    write_file,
 )
 
 if TYPE_CHECKING:
@@ -27,6 +34,17 @@ Layout = tuple["Path", "Path", "Path"]
 SHIM = "/opt/new/agy-hp/0.7.0/bin/agy-hp"
 OLD = "/opt/old/agy-hp/0.6.1/bin/agy-hp"
 CLONE = "/src/cc/plugins/agy-hp/bin/agy-hp"
+RESULT_KEYS = {
+    "status",
+    "exitCode",
+    "reason",
+    "shimPath",
+    "planId",
+    "applied",
+    "written",
+    "changes",
+    "unchanged",
+}
 
 
 def write(path: Path, obj: object) -> Path:
@@ -392,3 +410,265 @@ def test_plan_id_changes_with_any_input(layout: Layout) -> None:
     touched = plan_id(SHIM, files_for(layout))
     assert touched != first
     assert plan_id(OLD, files_for(layout)) != touched
+
+
+def run_for(layout: Layout, apply_id: str | None = None) -> dict[str, object]:
+    root, home, managed = layout
+    return run(root, None, home=home, managed_root=managed, shim=SHIM, apply_id=apply_id)
+
+
+def plan_id_of(out: dict[str, object]) -> str:
+    value = out["planId"]
+    assert isinstance(value, str)
+    return value
+
+
+def stale(*, excluded: bool = False) -> dict[str, object]:
+    obj: dict[str, object] = {"permissions": {"allow": [f"Bash({OLD}:*)"]}}
+    if excluded:
+        obj["sandbox"] = {"excludedCommands": [f"{OLD} *"]}
+    return obj
+
+
+def wrap_write_file(
+    monkeypatch: pytest.MonkeyPatch, after_first: object
+) -> list[tuple[Path, bytes, int]]:
+    """Record write_file calls and run ``after_first`` once the first returns."""
+    calls: list[tuple[Path, bytes, int]] = []
+    real = settings_update.write_file
+
+    def wrapped(target: Path, data: bytes, mode: int) -> None:
+        calls.append((target, data, mode))
+        if len(calls) == 2 and isinstance(after_first, BaseException):
+            raise after_first
+        real(target, data, mode)
+        if len(calls) == 1 and callable(after_first):
+            after_first()
+
+    monkeypatch.setattr(settings_update, "write_file", wrapped)
+    return calls
+
+
+def test_apply_writes_and_reports(layout: Layout) -> None:
+    user = write(user_path(layout), stale())
+    local = write(local_path(layout), stale(excluded=True))
+    first = run_for(layout)
+    assert set(first) == RESULT_KEYS
+    assert (first["status"], first["exitCode"], first["reason"]) == ("ok", 0, None)
+    assert (first["shimPath"], first["applied"], first["written"]) == (SHIM, False, [])
+    assert first["changes"] == [
+        {
+            "path": str(user),
+            "role": "user",
+            "remove": [{"key": ALLOW, "entry": f"Bash({OLD}:*)"}],
+            "add": [
+                {"key": ALLOW, "entry": f"Bash({SHIM}:*)"},
+                {"key": EXCLUDED, "entry": f"{SHIM} *"},
+            ],
+            "reformats": False,
+        },
+        {
+            "path": str(local),
+            "role": "local",
+            "remove": [
+                {"key": ALLOW, "entry": f"Bash({OLD}:*)"},
+                {"key": EXCLUDED, "entry": f"{OLD} *"},
+            ],
+            "add": [],
+            "reformats": False,
+        },
+    ]
+    out = run_for(layout, plan_id_of(first))
+    assert set(out) == RESULT_KEYS
+    assert (out["status"], out["exitCode"], out["applied"]) == ("ok", 0, True)
+    assert out["written"] == [str(user.resolve()), str(local.resolve())]
+    assert out["planId"] == first["planId"]
+    again = run_for(layout)
+    assert again["changes"] == []
+    empty = run_for(layout, plan_id_of(again))
+    assert (empty["applied"], empty["written"]) == (True, [])
+
+
+def test_apply_leaves_unrelated_content_byte_identical(layout: Layout) -> None:
+    user = user_path(layout)
+    obj = {"hooks": {"x": "echo é"}, **stale(excluded=True), "model": "m"}
+    before = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    user.write_bytes(before.encode("utf-8"))
+    out = run_for(layout, plan_id_of(run_for(layout)))
+    assert out["applied"] is True
+    assert user.read_bytes() == before.replace(OLD, SHIM).encode("utf-8")
+
+
+def test_apply_keeps_non_string_items(layout: Layout) -> None:
+    user = write(user_path(layout), {"permissions": {"allow": [None, 3, f"Bash({OLD}:*)"]}})
+    run_for(layout, plan_id_of(run_for(layout)))
+    data = json.loads(user.read_text())
+    assert get(data, ALLOW) == [None, 3, f"Bash({SHIM}:*)"]
+
+
+def test_stale_plan_id_writes_nothing(layout: Layout) -> None:
+    user = write(user_path(layout), stale())
+    first = run_for(layout)
+    write(user, {"permissions": {"allow": [f"Bash({OLD}:*)", "Read(q)"]}})
+    out = run_for(layout, plan_id_of(first))
+    assert (out["status"], out["reason"], out["written"]) == ("error", SETTINGS_CHANGED_REASON, [])
+    assert (out["exitCode"], out["applied"]) == (5, False)
+    assert out["planId"] != first["planId"]
+    assert out["changes"]
+    assert f"Bash({OLD}:*)" in user.read_text()
+
+
+def test_change_between_files_stops_after_first(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = write(user_path(layout), stale())
+    local = write(local_path(layout), stale())
+    first = run_for(layout)
+
+    def edit_local() -> None:
+        write(local, {"permissions": {"allow": [f"Bash({OLD}:*)", "Read(q)"]}})
+
+    calls = wrap_write_file(monkeypatch, edit_local)
+    out = run_for(layout, plan_id_of(first))
+    assert len(calls) == 1
+    assert out["status"] == "error"
+    assert out["reason"] == SETTINGS_CHANGED_REASON
+    assert out["written"] == [str(user.resolve())]
+    assert out["applied"] is False
+    monkeypatch.undo()
+    assert out["planId"] == run_for(layout)["planId"]
+    assert "Read(q)" in local.read_text()
+
+
+def test_write_failure_on_second_file(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = write(user_path(layout), stale())
+    local = write(local_path(layout), stale())
+    local_before = local.read_bytes()
+    first = run_for(layout)
+    wrap_write_file(monkeypatch, PermissionError(errno.EACCES, "Permission denied"))
+    out = run_for(layout, plan_id_of(first))
+    assert (out["status"], out["applied"]) == ("error", False)
+    assert out["written"] == [str(user.resolve())]
+    reason = out["reason"]
+    assert isinstance(reason, str)
+    assert reason.startswith(f"cannot write {local.resolve()}")
+    assert local.read_bytes() == local_before
+    assert out["planId"] is not None
+    assert out["planId"] != first["planId"]
+
+
+def test_not_durable_is_reported_as_written(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = write(user_path(layout), stale())
+    write(local_path(layout), stale())
+    first = run_for(layout)
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    out = run_for(layout, plan_id_of(first))
+    assert out["status"] == "error"
+    assert out["written"] == [str(user.resolve())]
+    reason = out["reason"]
+    assert isinstance(reason, str)
+    assert reason.startswith(f"{user.resolve()} was written but may not survive a crash: ")
+    assert out["applied"] is False
+    assert f"Bash({SHIM}:*)" in user.read_text()
+
+
+def test_apply_keeps_mode_and_symlink(layout: Layout) -> None:
+    target = write(layout[0].parent / "dotfiles" / "settings.json", stale())
+    target.chmod(0o644)
+    link = user_path(layout)
+    link.symlink_to(target)
+    out = run_for(layout, plan_id_of(run_for(layout)))
+    assert out["applied"] is True
+    assert link.is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert out["written"] == [str(target.resolve())]
+    assert f"Bash({SHIM}:*)" in target.read_text()
+
+
+def test_new_user_file_is_created_0600(layout: Layout) -> None:
+    user = user_path(layout)
+    out = run_for(layout, plan_id_of(run_for(layout)))
+    assert out["applied"] is True
+    assert stat.S_IMODE(user.stat().st_mode) == 0o600
+    assert json.loads(user.read_text()) == {
+        "permissions": {"allow": [f"Bash({SHIM}:*)"]},
+        "sandbox": {"excludedCommands": [f"{SHIM} *"]},
+    }
+
+
+def test_refresh_failure_after_partial_write(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = write(user_path(layout), stale())
+    local = write(local_path(layout), stale())
+    first = run_for(layout)
+    wrap_write_file(monkeypatch, lambda: local.write_text("{"))
+    out = run_for(layout, plan_id_of(first))
+    assert (out["status"], out["reason"]) == ("error", SETTINGS_CHANGED_REASON)
+    assert out["written"] == [str(user.resolve())]
+    assert out["applied"] is False
+    assert (out["planId"], out["changes"], out["unchanged"]) == (None, [], [])
+
+
+def test_malformed_gives_error_object(layout: Layout) -> None:
+    user_path(layout).write_text("{")
+    out = run_for(layout)
+    assert set(out) == RESULT_KEYS
+    assert (out["planId"], out["changes"], out["unchanged"]) == (None, [], [])
+    assert (out["status"], out["exitCode"], out["applied"]) == ("error", 5, False)
+    reason = out["reason"]
+    assert isinstance(reason, str)
+    assert reason.startswith(str(user_path(layout)))
+
+
+def test_user_path_to_managed_gives_error_object(layout: Layout) -> None:
+    link_user_to_managed(layout, {})
+    out = run_for(layout, "0" * 16)
+    assert (out["status"], out["planId"], out["written"]) == ("error", None, [])
+    assert "managed settings file" in str(out["reason"])
+
+
+def test_unchanged_files_stay_byte_identical(layout: Layout) -> None:
+    shared = write(shared_path(layout), stale())
+    managed = write(managed_path(layout), stale(excluded=True))
+    user = write(user_path(layout), stale())
+    before = {shared: shared.read_bytes(), managed: managed.read_bytes()}
+    first = run_for(layout)
+    unchanged = first["unchanged"]
+    assert isinstance(unchanged, list)
+    assert len(unchanged) == 3
+    out = run_for(layout, plan_id_of(first))
+    assert out["applied"] is True
+    assert out["written"] == [str(user.resolve())]
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_write_file_failure_keeps_target_and_removes_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "settings.json"
+    target.write_bytes(b"old")
+
+    def replace(*_args: object) -> None:
+        raise OSError(errno.EXDEV, "Cross-device link")
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="Cross-device"):
+        write_file(target, b"new", 0o600)
+    assert target.read_bytes() == b"old"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["settings.json"]
+
+
+def test_result_object_takes_exit_code_override() -> None:
+    out = settings_update.result_object("interrupted", "x", SHIM, None, [], False, exit_code=130)
+    assert set(out) == RESULT_KEYS
+    assert (out["status"], out["exitCode"], out["planId"]) == ("interrupted", 130, None)
