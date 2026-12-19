@@ -1,6 +1,6 @@
 [project]
 name = "agy-hp"
-version = "0.5.3"
+version = "0.6.0"
 description = "Antigravity CLI plugin for Claude Code, read-only by default"
 requires-python = ">=3.9"
 dependencies = []
