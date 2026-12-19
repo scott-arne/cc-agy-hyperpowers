@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from agy_hp import locate
+
 if sys.version_info >= (3, 11):
     import tomllib
 
@@ -55,6 +57,12 @@ def test_setup_validates_the_binary_preflight_found() -> None:
     assert "Do not set `AGY_BIN`" in body
     assert "`agyPath` or `source` differs from preflight's" in body
     assert "own terminal" not in body
+
+
+def test_setup_recognises_the_not_validated_reason() -> None:
+    # Step 1 keys on preflight's reason text, which points users at setup.
+    body = _body("setup")
+    assert f"the reason says `{locate.NOT_VALIDATED_MARKER}`" in body
 
 
 def test_setup_retries_validate_once_after_a_self_update() -> None:

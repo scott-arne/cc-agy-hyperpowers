@@ -21,7 +21,7 @@ Make only the Bash calls below, in this order (steps 5 and 6 are questions, not 
 
    Tell them the entries hold the shim's absolute path, so they must be re-added whenever that path changes, for example after a plugin update when the plugin is installed from a versioned marketplace cache.
 
-   If `status` is `not-ready` and the reason names `agy-hp validate`, or `commands` is `false`, the binary is not validated, usually because agy was updated: go on to step 2. Otherwise skip to step 4.
+   If `status` is `not-ready` and the reason says `has not been validated`, or `commands` is `false`, the binary is not validated, usually because agy was updated: go on to step 2. Otherwise skip to step 4.
 
 2. Validate the binary yourself. Tell the user that validation makes a series of real agy runs that try to read, write and run commands where the rules forbid it, and that it can take several minutes. Then run, as a background Bash command (`run_in_background: true`, because validation can outlast the 600 s foreground limit):
 

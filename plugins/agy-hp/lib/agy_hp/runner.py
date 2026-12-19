@@ -251,10 +251,13 @@ def check_version(agy: locate.Resolved, *, validation: bool = False, commands: b
         return version
     fp = locate.fingerprint(agy.path, version)
     if not locate.is_supported(fp):
-        msg = f"agy {version} has not been validated; run `agy-hp validate`"
+        msg = f"agy {version} {locate.NOT_VALIDATED_MARKER}; {locate.VALIDATE_HINT}"
         raise RunRefused("not-ready", msg, version)  # noqa: EM101
     if commands and not locate.commands_supported(fp):
-        msg = f"the commands profile has not been validated on agy {version}; run `agy-hp validate`"
+        msg = (
+            f"the commands profile {locate.NOT_VALIDATED_MARKER} on agy {version}; "
+            f"{locate.VALIDATE_HINT}"
+        )
         raise RunRefused("not-ready", msg, version)  # noqa: EM101
     return version
 

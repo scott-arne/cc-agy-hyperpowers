@@ -364,7 +364,7 @@ def test_check_version_refuses_an_unvalidated_version(
         runner.check_version(agy)
     assert (info.value.status, info.value.reason, info.value.version) == (
         "not-ready",
-        "agy 1.5.99 has not been validated; run `agy-hp validate`",
+        "agy 1.5.99 has not been validated; run /agy-hp:setup to validate it",
         "1.5.99",
     )
     # Validation probes exist to validate such a version.
@@ -598,7 +598,7 @@ def test_no_answer_without_denials_keeps_todays_reasons(tmp_path: Path) -> None:
 
 
 COMMANDS_NOT_READY = (
-    "the commands profile has not been validated on agy 1.5.8; run `agy-hp validate`"
+    "the commands profile has not been validated on agy 1.5.8; run /agy-hp:setup to validate it"
 )
 
 

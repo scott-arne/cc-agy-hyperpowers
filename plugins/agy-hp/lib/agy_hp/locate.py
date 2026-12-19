@@ -31,6 +31,11 @@ PREFLIGHT_TTL_S = 600.0
 # The profile a validation record lists when the commands probes passed
 # (commands spec "Validation"); SUPPORTED_VERSIONS never covers it.
 COMMANDS_PROFILE = "commands"
+# The reason a run is refused on an unvalidated binary. The validate
+# subcommand lives in the plugin's shim, which is not on PATH, so the reason
+# names the setup command, which runs it; setup.md keys on the marker.
+NOT_VALIDATED_MARKER = "has not been validated"
+VALIDATE_HINT = "run /agy-hp:setup to validate it"
 VALIDATED_FILE = "validated-versions.json"
 LOCK_FILE = "validated-versions.lock"
 FALLBACK_PATHS: tuple[str, ...] = (
@@ -428,7 +433,7 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
     out["commands"] = commands_supported(fp)
     supported, note = support_status(fp)
     if not supported:
-        reason = f"agy {version} has not been validated; run `agy-hp validate`"
+        reason = f"agy {version} {NOT_VALIDATED_MARKER}; {VALIDATE_HINT}"
         out.update(status="not-ready", reason=f"{reason} ({note})" if note else reason)
         return out
     if not cached_ready(fp):

@@ -141,7 +141,7 @@ def test_unvalidated_version_refused(
     with pytest.raises(runner.RunRefused) as info:
         runner.run_agy(_request(fake_agy, tmp_path, validation=False))
     assert info.value.status == "not-ready"
-    assert "agy-hp validate" in info.value.reason
+    assert "run /agy-hp:setup" in info.value.reason
 
 
 def test_version_floor_applies_to_validation(

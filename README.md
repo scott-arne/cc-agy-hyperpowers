@@ -52,7 +52,7 @@ and Claude picks the matching command.
   ```
 
 - agy 1.5.8, 1.5.9 or 1.5.10 work out of the box. A later 1.5.x release, or
-  any 1.6.x release, works after a one-time check, `agy-hp validate`, which
+  any 1.6.x release, works after a one-time check on each machine, which
   `/agy-hp:setup` runs for you (see [Set up](#set-up)). Other versions,
   including 1.5.7 and 1.7 or later, need a new agy-hp release.
 
@@ -338,7 +338,7 @@ answer and details such as `toolsUsed`. An answer over 8 KiB is not inlined:
 - In `--commands` mode, processes left running in the copy are not stopped if
   your home directory path contains a control character or `^`.
 - On Linux, `--commands` has not been validated yet. It stays unavailable until
-  `agy-hp validate` passes on that machine.
+  the validation that `/agy-hp:setup` runs passes on that machine.
 - agy-hp may fail to delete a `--commands` copy in which a command set macOS's
   immutable file flags, or that a command made unreadable on Linux systems with
   glibc older than 2.32.

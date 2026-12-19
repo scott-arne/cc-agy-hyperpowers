@@ -188,7 +188,7 @@ def test_pre_run_failures_arrive_as_results(project: Path) -> None:
     ("version", "reason"),
     [
         ("1.0.0", "agy 1.0.0 is older than 1.5.7; run `agy update`"),
-        ("1.5.99", "agy 1.5.99 has not been validated; run `agy-hp validate`"),
+        ("1.5.99", "agy 1.5.99 has not been validated; run /agy-hp:setup to validate it"),
     ],
 )
 @pytest.mark.parametrize("command", ["ask", "review"])

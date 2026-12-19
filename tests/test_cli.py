@@ -1331,7 +1331,9 @@ COMMANDS_NOTE_HEAD = "agy-hp note: you are working in a throwaway copy of the re
 # `env -i` Python child shows it); Python's locale coercion adds LC_CTYPE,
 # which the LC_ prefix already allows.
 PLATFORM_ADDED = frozenset({"__CF_USER_TEXT_ENCODING"})
-NOT_VALIDATED = "the commands profile has not been validated on agy 1.5.8; run `agy-hp validate`"
+NOT_VALIDATED = (
+    "the commands profile has not been validated on agy 1.5.8; run /agy-hp:setup to validate it"
+)
 REFUSED = ev_step(
     1,
     "run_command",

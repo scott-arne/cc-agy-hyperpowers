@@ -45,7 +45,7 @@ def test_unvalidated_version(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_AGY_VERSION", "1.6.0")
     out = locate.preflight()
     assert out["status"] == "not-ready"
-    assert "agy-hp validate" in str(out["reason"])
+    assert "run /agy-hp:setup" in str(out["reason"])
 
 
 @pytest.mark.usefixtures("fake_agy")
