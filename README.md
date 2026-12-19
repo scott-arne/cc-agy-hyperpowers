@@ -7,7 +7,7 @@ for each run so that the deny and ask rules you already have in Claude Code
 apply to agy too, and it keeps agy's work out of Claude's context except for
 the answer.
 
-Version 0.5.3. macOS and Linux.
+Version 0.6.1. macOS and Linux.
 
 ## Contents
 
@@ -75,6 +75,29 @@ To install from a local clone instead, give `/plugin marketplace add` the
 path to the clone.
 
 Then restart Claude Code and run `/agy-hp:setup`.
+
+If `/plugin` then shows an older version than the one at the top of this
+README, Claude Code is installing from a `cc-agy-hyperpowers` marketplace added
+earlier, for example from an old local clone. Remove it and add it again from
+GitHub:
+
+```text
+/plugin marketplace remove cc-agy-hyperpowers
+/plugin marketplace add scott-arne/cc-agy-hyperpowers
+/plugin install agy-hp@cc-agy-hyperpowers
+```
+
+### Update
+
+Refresh the marketplace, then update the plugin, from a terminal:
+
+```sh
+claude plugin marketplace update cc-agy-hyperpowers
+claude plugin update agy-hp@cc-agy-hyperpowers
+```
+
+Restart Claude Code and run `/agy-hp:setup` again: the plugin's path changes
+with each version, so the settings entries it prints change too.
 
 ## Set up
 
