@@ -53,7 +53,7 @@
 
 ### Task 1: Entry recognition, discovery and the plan
 
-**Risk tier:** standard — new module deciding which entries change; no writes yet
+**Risk tier:** high — decides which Claude Code permission and sandbox-exclusion entries change (a security surface); no writes yet
 
 **Depends on:** none
 
@@ -235,7 +235,7 @@ git commit -m "feat: plan agy-hp's Claude Code settings entries"
   - `SETTINGS_CHANGED_REASON = "the settings changed since the plan was shown"`
   - `class NotDurableError(Exception)` with attribute `cause: OSError`.
   - `write_file(target: Path, data: bytes, mode: int) -> None`: raises `OSError` when the rename did not happen (target unchanged, temp file removed), `NotDurableError` when the rename happened and the directory fsync failed.
-  - `result_object(status: str, reason: Optional[str], shim: str, plan: Optional[Plan], written: Sequence[Path], applied: bool) -> dict[str, object]` with exactly the keys `status, exitCode, reason, shimPath, planId, applied, written, changes, unchanged`; `exitCode` from `contract.STATUS_EXIT[status]`; with `plan=None`, `planId` is `None` and `changes`/`unchanged` are `[]`; each change renders as `{"path": str(file.path), "role", "remove": [{"key", "entry"}], "add": [...], "reformats"}`; `written` as `[str(p) for p in written]`.
+  - `result_object(status: str, reason: Optional[str], shim: str, plan: Optional[Plan], written: Sequence[Path], applied: bool, exit_code: Optional[int] = None) -> dict[str, object]` with exactly the keys `status, exitCode, reason, shimPath, planId, applied, written, changes, unchanged`; `exitCode` is `exit_code` when given, else `contract.STATUS_EXIT[status]` (callers pass `exit_code` for statuses outside that table, such as `interrupted`); with `plan=None`, `planId` is `None` and `changes`/`unchanged` are `[]`; each change renders as `{"path": str(file.path), "role", "remove": [{"key", "entry"}], "add": [...], "reformats"}`; `written` as `[str(p) for p in written]`.
   - `run(project_root: Path, launch_dir: Optional[Path], *, home: Path, managed_root: Optional[Path], shim: str, apply_id: Optional[str]) -> dict[str, object]`: never raises `SettingsUpdateError` or `OSError`; returns the result object.
 
 **Mirror:** `plugins/agy-hp/lib/agy_hp/config.py:182-230` (temp file with `O_EXCL | O_NOFOLLOW`, fsync, `replace`, temp cleanup in `finally`, directory fsync raising a not-durable error).
@@ -300,6 +300,12 @@ def test_apply_keeps_mode_and_symlink(layout):
 def test_new_user_file_is_created_0600(layout):
     assert stat.S_IMODE(user.stat().st_mode) == 0o600
 
+def test_refresh_failure_after_partial_write(layout, monkeypatch):
+    # stale user + stale local; wrap write_file so after its first call it writes "{" into the local file
+    assert (out["status"], out["reason"]) == ("error", SETTINGS_CHANGED_REASON)
+    assert out["written"] == [str(user.resolve())] and out["applied"] is False
+    assert out["planId"] is None and out["changes"] == [] and out["unchanged"] == []
+
 def test_malformed_gives_error_object(layout):
     # user file "{"
     out = run(..., apply_id=None)
@@ -337,7 +343,7 @@ git commit -m "feat: apply the settings plan with per-file atomic writes"
 
 ### Task 3: The `agy-hp settings` subcommand
 
-**Risk tier:** standard — CLI wiring and signal handling over Task 2's code
+**Risk tier:** high — exposes the writer of Claude Code permission and sandbox settings through the CLI, with signal handling
 
 **Depends on:** Task 2
 
@@ -354,11 +360,11 @@ git commit -m "feat: apply the settings plan with per-file atomic writes"
 Rules:
 - Add `"settings"` to `_ALWAYS_JSON`. Parser: `add_parser("settings", allow_abbrev=False, add_help=False)` with `--apply` (one value, metavar `PLAN_ID`) and `--format` (accepted, ignored).
 - `_settings(args) -> int`: `project = _project()`; call `settings_update.run(project.root, project.launch_dir if project.launch_dir != project.root else None, home=Path.home(), managed_root=claude_rules.default_managed_root(), shim=str(locate.shim_path()), apply_id=args.apply)` with SIGINT and SIGTERM held (`signal.pthread_sigmask`) from before the call until the line is printed with `_print_final`; return the object's `exitCode`.
-- `_emit_any`: for `command == "settings"`, print `settings_update.result_object(result.status, result.reason, str(locate.shim_path()), None, [], False)` with `exitCode` equal to `result.exit_code`, and return it.
+- `_emit_any`: for `command == "settings"`, print `settings_update.result_object(result.status, result.reason, str(locate.shim_path()), None, [], False, exit_code=result.exit_code)` and return `result.exit_code`. This path also serves an interrupted run (`contract.Result("interrupted")`, whose exit code is 130 or 143 and whose status is not in `STATUS_EXIT`).
 
 - [ ] **Step 1: Write the failing tests**
 
-In `tests/test_cli.py` (the module already has a `settings(project, data)` helper; import the module as `from agy_hp import settings_update`):
+In `tests/test_cli.py` (the module already has a `settings(project, data)` helper). Add `claude_rules`, `contract` and `settings_update` to the existing `from agy_hp import (...)` block at `tests/test_cli.py:15-30`; the tests below use all three:
 
 ```python
 SETTINGS_KEYS = {"status", "exitCode", "reason", "shimPath", "planId", "applied",
@@ -385,6 +391,12 @@ def test_settings_usage_errors_keep_the_shape(args):
     [line] = proc.stdout.splitlines()
     out = json.loads(line)
     assert set(out) == SETTINGS_KEYS and out["status"] == "usage-error" and proc.returncode == 2
+
+def test_settings_interrupted_result_keeps_the_shape(capsys):
+    code = cli._emit_any("settings", contract.Result("interrupted", signal_received=15), True)
+    out = json.loads(capsys.readouterr().out)
+    assert set(out) == SETTINGS_KEYS
+    assert (code, out["status"], out["exitCode"]) == (143, "interrupted", 143)
 
 def test_settings_subprocess_prints_one_line():
     proc = run("settings", "--format", "text")
@@ -425,9 +437,9 @@ git commit -m "feat: add the agy-hp settings subcommand"
 
 ### Task 4: Setup offers the settings update
 
-**Risk tier:** standard — command text that changes a behaviour rule (Claude now applies settings after consent)
+**Risk tier:** high — command text that holds the consent step before agy-hp rewrites Claude Code permission and sandbox settings
 
-**Depends on:** none
+**Depends on:** Task 3
 
 **Files:**
 - Modify: `plugins/agy-hp/commands/setup.md`
@@ -439,7 +451,7 @@ git commit -m "feat: add the agy-hp settings subcommand"
 
 Content (spec "Setup"):
 - Step 1 keeps the preflight report (`status`, `reason`, `agyPath`, `agyVersion`, `source`, `commands`) and drops the entries list and the "re-added whenever that path changes" paragraph. Its routing line points at step 3 (validate) and step 5 (config).
-- New step 2 runs `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings` and handles: `status` `error` (show `reason`, print both entries with `<shimPath>` filled in from `shimPath`, go on); `changes` empty (entries current; show `unchanged` as entries only the user or an administrator can remove); otherwise show each file's removed and added entries, note each file whose `reformats` is true, show `unchanged`, and ask one single-select question with `Update settings` and `Leave settings`, where a dismissed question counts as `Leave settings` and `Leave settings` prints both entries. On `Update settings`, run `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings --apply <planId>` and report the files in `written`. If the reason is the settings-changed reason, show the new `changes` and ask once more with the new `planId`; a second such failure or any other `error` shows `reason` and prints both entries.
+- New step 2 runs `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings` and handles: `status` `error` (show `reason`, print both entries with `<shimPath>` filled in from `shimPath`, go on); `changes` empty (entries current; show `unchanged` as entries only the user or an administrator can remove); otherwise show each file's removed and added entries, note each file whose `reformats` is true, show `unchanged`, and ask one single-select question with `Update settings` and `Leave settings`, where a dismissed question counts as `Leave settings` and `Leave settings` prints both entries. On `Update settings`, run `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings --apply <planId>` and report the files in `written`. If the reason is the settings-changed reason and `planId` is not null, show the new `changes` and ask once more with the new `planId`. A null `planId` (the files could not be planned again), a second such failure, or any other `error` shows `reason`, reports the files in `written`, and prints both entries; setup then asks nothing more about settings and runs no further `--apply`.
 - After a successful apply, tell the user that if an agy-hp call still asks for permission, they should restart Claude Code. (Spec assumption: Claude Code reloads settings on change; validated in Task 6.)
 - Old steps 2 to 7 become 3 to 8 with every cross-reference renumbered. The intro line names the new step numbers (`Steps 3 and 4 run only when step 1 calls for them, and step 3 makes at most two validate calls`) and says step 2 makes at most two `--apply` calls.
 - The closing paragraph keeps "Do not edit any settings file yourself." and adds that only `agy-hp settings --apply` changes one, after the user agreed.
@@ -546,8 +558,8 @@ Run each, from the repository root:
 
 - [ ] **Step 2: Manual acceptance 1 on a copy of real settings**
 
-Copy `~/.claude/settings.json` to `$TMPDIR/acc/home/.claude/settings.json`. In the copy, replace the current shim path in both agy-hp entries with `/opt/old/agy-hp/0.6.1/bin/agy-hp`, and keep that edited file as `before.json`. Then run, outside any git repository so no project files apply: `HOME=$TMPDIR/acc/home CLAUDE_PROJECT_DIR=$TMPDIR/acc plugins/agy-hp/bin/agy-hp settings`.
-Expected: one change for the user file, with one remove and one add per key and `reformats` false. Run the same with `--apply <planId>`, then `diff before.json $TMPDIR/acc/home/.claude/settings.json`. Expected: exactly the two entry lines differ. Delete `$TMPDIR/acc` afterwards; it holds a copy of private settings.
+Copy `~/.claude/settings.json` to `$TMPDIR/acc/home/.claude/settings.json`. In the copy, replace the current shim path in both agy-hp entries with `/opt/old/agy-hp/0.6.1/bin/agy-hp`, and keep that edited file as `$TMPDIR/acc/before.json`. Then run, from the repository root (`$TMPDIR/acc` is outside any git repository, so `CLAUDE_PROJECT_DIR` pointing there brings in no project files): `HOME=$TMPDIR/acc/home CLAUDE_PROJECT_DIR=$TMPDIR/acc plugins/agy-hp/bin/agy-hp settings`.
+Expected: one change for the user file, with one remove and one add per key and `reformats` false. Run the same with `--apply <planId>`. Then compare without printing the file contents, because they are private: a short `python3 -c` script that reads `before.json` and the new file, prints the number of differing lines and whether every differing line in the old file contains `/opt/old/agy-hp/0.6.1/bin/agy-hp` and every one in the new file contains the current shim path. Expected: `2 True True`. Delete `$TMPDIR/acc` afterwards; it holds a copy of private settings.
 
 - [ ] **Step 3: Bump and commit**
 
