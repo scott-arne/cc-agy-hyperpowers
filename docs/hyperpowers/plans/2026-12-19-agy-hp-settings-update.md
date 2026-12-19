@@ -451,7 +451,8 @@ git commit -m "feat: add the agy-hp settings subcommand"
 
 Content (spec "Setup"):
 - Step 1 keeps the preflight report (`status`, `reason`, `agyPath`, `agyVersion`, `source`, `commands`) and drops the entries list and the "re-added whenever that path changes" paragraph. Its routing line points at step 3 (validate) and step 5 (config).
-- New step 2 runs `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings` and handles: `status` `error` (show `reason`, print both entries with `<shimPath>` filled in from `shimPath`, go on); `changes` empty (entries current; show `unchanged` as entries only the user or an administrator can remove); otherwise show each file's removed and added entries, note each file whose `reformats` is true, show `unchanged`, and ask one single-select question with `Update settings` and `Leave settings`, where a dismissed question counts as `Leave settings` and `Leave settings` prints both entries. On `Update settings`, run `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings --apply <planId>` and report the files in `written`. If the reason is the settings-changed reason and `planId` is not null, show the new `changes` and ask once more with the new `planId`. A null `planId` (the files could not be planned again), a second such failure, or any other `error` shows `reason`, reports the files in `written`, and prints both entries; setup then asks nothing more about settings and runs no further `--apply`.
+- New step 2 runs `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings` and handles three cases. On `status` `error`: show `reason`, print both entries with `<shimPath>` filled in from `shimPath`, and go on. If `changes` is empty: say the entries are current, ask no question, and show `unchanged` as entries only the user or an administrator can remove. Otherwise: show each file's removed and added entries, note each file whose `reformats` is true, show `unchanged`, and ask one single-select question with `Update settings` and `Leave settings`, where a dismissed question counts as `Leave settings` and `Leave settings` prints both entries. On `Update settings`, run `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings --apply <planId>` and report the files in `written`. If the reason is the settings-changed reason and `planId` is not null, show the new `changes` and ask once more with the new `planId`. A null `planId` (the files could not be planned again), a second such failure, or any other `error` shows `reason`, reports the files in `written`, and prints both entries; setup then asks nothing more about settings and runs no further `--apply`.
+- `test_setup_guards_the_settings_apply` below pins these exact phrases in step 2: "If `changes` is empty", "single-select", "On `Update settings`, run", "A dismissed question counts as `Leave settings`", "and `planId` is not null", "ask once more", "asks nothing more about settings and runs no further `--apply`". Use them verbatim, in that order where the test checks order.
 - After a successful apply, tell the user that if an agy-hp call still asks for permission, they should restart Claude Code. (Spec assumption: Claude Code reloads settings on change; validated in Task 6.)
 - Old steps 2 to 7 become 3 to 8 with every cross-reference renumbered. The intro line names the new step numbers (`Steps 3 and 4 run only when step 1 calls for them, and step 3 makes at most two validate calls`) and says step 2 makes at most two `--apply` calls.
 - The closing paragraph keeps "Do not edit any settings file yourself." and adds that only `agy-hp settings --apply` changes one, after the user agreed.
@@ -484,6 +485,20 @@ def test_setup_offers_the_settings_update():
     closing = body.rstrip().rsplit("\n\n", 1)[-1]
     assert "Do not edit any settings file yourself" in closing
     assert "agy-hp settings --apply" in closing
+
+def test_setup_guards_the_settings_apply():
+    body = _body("setup")
+    step2 = body[body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings\n'):
+                 body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate')]
+    # no question when nothing changes; the question comes before any apply
+    assert step2.index("If `changes` is empty") < step2.index("single-select")
+    assert step2.index("single-select") < step2.index("On `Update settings`, run")
+    assert step2.index("On `Update settings`, run") < step2.index("settings --apply <planId>")
+    assert "A dismissed question counts as `Leave settings`" in step2
+    # one retry, only with a new plan id; every other failure ends the settings step
+    assert "and `planId` is not null" in step2
+    assert "ask once more" in step2
+    assert "asks nothing more about settings and runs no further `--apply`" in step2
 
 def test_setup_offers_ad_hoc_use_only():
     assert "If they choose `Ad hoc only`, skip step 7 and write `--triggers none`" in body
