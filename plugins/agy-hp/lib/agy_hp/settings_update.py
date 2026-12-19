@@ -90,6 +90,9 @@ class SettingsFile:
     :param raw: The file's bytes, or ``None`` when it is missing or a skipped
         malformed shared file.
     :param data: The parsed content, ``None`` likewise.
+    :param user_alias: ``~/.claude/settings.json`` when that path resolves to
+        this file but the file has a higher-priority role (managed), else
+        ``None``. :func:`make_plan` then has no user file to add entries to.
     """
 
     path: Path
@@ -97,6 +100,7 @@ class SettingsFile:
     role: str
     raw: Optional[bytes]
     data: Optional[dict[str, object]]
+    user_alias: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +154,13 @@ def _resolve(path: Path) -> Path:
         return Path(os.path.abspath(path))  # noqa: PTH100 - must not touch the filesystem
 
 
+def _reject_constant(name: str) -> object:
+    # json accepts NaN and Infinity, but they are not JSON and Claude Code's
+    # parser rejects them, so such a file is malformed.
+    msg = f"{name} is not allowed"
+    raise ValueError(msg)
+
+
 def _read(path: Path) -> tuple[Optional[bytes], Optional[dict[str, object]]]:
     try:
         raw = path.read_bytes()
@@ -159,7 +170,7 @@ def _read(path: Path) -> tuple[Optional[bytes], Optional[dict[str, object]]]:
         msg = f"{path}: cannot be read ({exc.strerror})"
         raise SettingsUpdateError(msg) from exc
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=_reject_constant)
     except (ValueError, RecursionError) as exc:
         msg = f"{path}: is not valid JSON ({exc})"
         raise SettingsUpdateError(msg) from exc
@@ -214,9 +225,11 @@ def discover(
             roles[resolved] = role
         elif _ROLE_ORDER.index(role) < _ROLE_ORDER.index(roles[resolved]):
             roles[resolved] = role
+    user_resolved = _resolve(user)
     files: list[SettingsFile] = []
     for resolved, path in first.items():
         role = roles[resolved]
+        alias = user if resolved == user_resolved and role != "user" else None
         try:
             raw, data = _read(path)
         except SettingsUpdateError:
@@ -228,7 +241,7 @@ def discover(
         if role == "user" and raw is None and not (home / ".claude").exists():
             msg = f"{home / '.claude'} does not exist; start Claude Code once to create it"
             raise SettingsUpdateError(msg)
-        files.append(SettingsFile(path, resolved, role, raw, data))
+        files.append(SettingsFile(path, resolved, role, raw, data, alias))
     return files
 
 
@@ -317,6 +330,8 @@ def make_plan(files: Sequence[SettingsFile], shim: str) -> Plan:
     :param files: The files from :func:`discover`.
     :param shim: Absolute path of the installed shim.
     :returns: The plan.
+    :raises SettingsUpdateError: When ``~/.claude/settings.json`` resolves to
+        a managed file and a current entry would have to be added to it.
     """
     current = current_entries(shim)
     unchanged: list[dict[str, str]] = []
@@ -333,6 +348,14 @@ def make_plan(files: Sequence[SettingsFile], shim: str) -> Plan:
         key: any(current[key] in _items(f.data, key) for f in files if f.role == "managed")
         for key in KEYS
     }
+    if not all(managed_holds.values()) and not any(f.role == "user" for f in files):
+        for file in files:
+            if file.user_alias is not None:
+                msg = (
+                    f"{file.user_alias}: resolves to the managed settings file "
+                    f"{file.resolved}, so agy-hp cannot add its entries"
+                )
+                raise SettingsUpdateError(msg)
     planned = [_change(f, shim, managed_holds) for f in files if f.role == "user"]
     planned += [_change(f, shim, None) for f in files if f.role == "local"]
     changes = [c for c in planned if c is not None]

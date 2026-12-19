@@ -247,6 +247,9 @@ def test_current_entries_only_in_shared_still_go_to_user(layout: Layout) -> None
         '{"sandbox": 1}',
         '{"permissions": {"allow": {}}}',
         '{"sandbox": {"excludedCommands": "x"}}',
+        '{"model": NaN}',
+        '{"model": Infinity}',
+        '{"model": -Infinity}',
     ],
 )
 def test_malformed_files_are_errors(layout: Layout, role: str, content: str) -> None:
@@ -277,6 +280,53 @@ def test_malformed_shared_file_is_skipped(layout: Layout) -> None:
     plan = make_plan(files, SHIM)
     assert plan.unchanged == []
     assert plan.changes[0].file.role == "user"
+
+
+def test_shared_file_with_non_finite_constant_is_skipped(layout: Layout) -> None:
+    shared_path(layout).write_text(f'{{"permissions": {{"allow": ["Bash({OLD}:*)"]}}, "x": NaN}}')
+    write(user_path(layout), {})
+    files = files_for(layout)
+    [shared] = [f for f in files if f.role == "shared"]
+    assert shared.raw is None
+    assert shared.data is None
+    assert make_plan(files, SHIM).unchanged == []
+
+
+def link_user_to_managed(layout: Layout, obj: object) -> None:
+    write(managed_path(layout), obj)
+    user_path(layout).symlink_to(managed_path(layout))
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        {},
+        {"permissions": {"allow": [f"Bash({SHIM}:*)"]}},
+        {"sandbox": {"excludedCommands": [f"{SHIM} *"]}},
+    ],
+    ids=["lacks-both", "lacks-excluded", "lacks-allow"],
+)
+def test_user_path_resolving_to_managed_file_cannot_add(layout: Layout, obj: object) -> None:
+    link_user_to_managed(layout, obj)
+    files = files_for(layout)
+    assert "user" not in [f.role for f in files]
+    with pytest.raises(SettingsUpdateError) as exc:
+        make_plan(files, SHIM)
+    assert exc.value.reason.startswith(f"{user_path(layout)}: ")
+    assert "managed settings file" in exc.value.reason
+
+
+def test_user_path_resolving_to_managed_file_holding_both_is_fine(layout: Layout) -> None:
+    link_user_to_managed(
+        layout,
+        {
+            "permissions": {"allow": [f"Bash({SHIM}:*)"]},
+            "sandbox": {"excludedCommands": [f"{SHIM} *", f"{OLD} *"]},
+        },
+    )
+    plan = plan_for(layout)
+    assert plan.changes == []
+    assert [(u["role"], u["key"]) for u in plan.unchanged] == [("managed", EXCLUDED)]
 
 
 def test_home_as_project_root_plans_user_file_once(tmp_path: Path) -> None:
