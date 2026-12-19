@@ -140,9 +140,10 @@ for you to remove. If an agy-hp call still asks for permission after the
 update, restart Claude Code.
 
 The first entry lets Claude run agy-hp without asking each time. The second
-runs agy-hp outside Claude's Bash sandbox, which agy needs: inside the sandbox it cannot reach Google's sign-in
-servers or write its own state under `~/.gemini/antigravity-cli`. Every call
-still goes through Claude's permission check.
+runs agy-hp outside Claude's Bash sandbox, which agy needs: inside the sandbox
+it cannot reach Google's sign-in servers or write its own state under
+`~/.gemini/antigravity-cli`. Every call still goes through Claude's permission
+check.
 
 Third, if your agy binary has not been validated, for example after an agy
 update, setup runs the validation itself. It runs with the same environment as
