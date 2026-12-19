@@ -227,14 +227,22 @@ def test_setup_guards_the_settings_apply() -> None:
             '"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate'
         )
     ]
-    # No question when nothing changes; the question comes before any apply.
-    assert step2.index("If `changes` is empty") < step2.index("single-select")
+    # No question when nothing changes; the question comes before any apply. The
+    # empty-changes case applies only to an ok plan, since an error plan also has
+    # empty `changes`.
+    assert step2.index("If `status` is `ok` and `changes` is empty") < step2.index("single-select")
     assert step2.index("single-select") < step2.index("On `Update settings`, run")
     assert step2.index("On `Update settings`, run") < step2.index("settings --apply <planId>")
     assert "A dismissed question counts as `Leave settings`" in step2
     # One retry, only with a new plan id; every other failure ends the settings step.
     assert "and `planId` is not null" in step2
     assert "ask once more" in step2
+    # A failed apply can leave some files written; report them before re-planning.
+    retry = step2[
+        step2.index("the settings changed since the plan was shown") : step2.index("ask once more")
+    ]
+    assert "Report the files in `written`" in retry
+    assert retry.index("Report the files in `written`") < retry.index("show the new plan")
     assert "asks nothing more about settings and runs no further `--apply`" in step2
 
 

@@ -34,7 +34,7 @@ Make only the Bash calls below, in this order (steps 6 and 7 are questions, not 
    Then handle the plan:
 
    - If `status` is `error`, show `reason`, print both entries, and ask no question.
-   - If `changes` is empty, tell the user the entries are current and ask no question. Show each entry in `unchanged`, if any, with its `path`, and say only the user or an administrator can remove it.
+   - If `status` is `ok` and `changes` is empty, tell the user the entries are current and ask no question. Show each entry in `unchanged`, if any, with its `path`, and say only the user or an administrator can remove it.
    - Otherwise, for each file in `changes`, show its `path` and `role` and the entries in `remove` and `add`, each with its `key`. For each file whose `reformats` is true, say that the update also rewrites the rest of that file in agy-hp's JSON formatting. Show `unchanged` as above. Then ask the user one single-select question (AskUserQuestion with `multiSelect: false`) with two options:
      - `Update settings`: agy-hp makes the changes shown.
      - `Leave settings`: no file changes, and setup prints both entries for hand editing.
