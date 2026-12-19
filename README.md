@@ -96,8 +96,10 @@ claude plugin marketplace update cc-agy-hyperpowers
 claude plugin update agy-hp@cc-agy-hyperpowers
 ```
 
-Restart Claude Code and run `/agy-hp:setup` again: the plugin's path changes
-with each version, so the settings entries it prints change too.
+Restart Claude Code and run `/agy-hp:setup` again. The plugin's path changes
+with each version, so your settings entries can name an old path. Setup shows
+the stale entries it found and offers to replace them. Claude Code removes old
+plugin version directories itself.
 
 ## Set up
 
@@ -108,8 +110,9 @@ First, it runs a readiness check and reports what it found: the agy path and
 version, whether `agy models` lists at least one model (which shows that agy
 is signed in), and whether the `--commands` mode is available.
 
-Second, it prints two entries for your Claude Code settings, with the real path
-of the plugin's `agy-hp` script filled in:
+Second, it checks the two entries agy-hp needs in your Claude Code settings,
+with the real path of the plugin's `agy-hp` script filled in. They look like
+this:
 
 ```json
 {
@@ -122,13 +125,24 @@ of the plugin's `agy-hp` script filled in:
 }
 ```
 
-Add them to your settings yourself, for example in `~/.claude/settings.json`.
-agy-hp never edits Claude Code settings. The first entry lets Claude run
-agy-hp without asking each time. The second runs agy-hp outside Claude's Bash
-sandbox, which agy needs: inside the sandbox it cannot reach Google's sign-in
+If an entry is missing or names an old path, setup shows the change it would
+make and asks first. Choose *Update settings* to let it add or replace the
+entries, or *Leave settings* to get both entries printed so you can edit your
+settings yourself.
+
+agy-hp changes only these two entries, only in `~/.claude/settings.json` and
+the project's `.claude/settings.local.json`, and only after you agree. It
+replaces stale entries in `~/.claude/settings.json`, removes them from the
+project's `.claude/settings.local.json`, and adds missing entries to
+`~/.claude/settings.json`. It never changes a project's shared
+`.claude/settings.json` or managed settings: setup lists their stale entries
+for you to remove. If an agy-hp call still asks for permission after the
+update, restart Claude Code.
+
+The first entry lets Claude run agy-hp without asking each time. The second
+runs agy-hp outside Claude's Bash sandbox, which agy needs: inside the sandbox it cannot reach Google's sign-in
 servers or write its own state under `~/.gemini/antigravity-cli`. Every call
-still goes through Claude's permission check. The path contains the plugin
-version, so re-add the entries when an update changes it.
+still goes through Claude's permission check.
 
 Third, if your agy binary has not been validated, for example after an agy
 update, setup runs the validation itself. It runs with the same environment as
@@ -385,7 +399,7 @@ records your Google account. The directories are readable only by you.
 |---|---|
 | `not-ready` naming an unvalidated version | Run `/agy-hp:setup`, which validates the binary. |
 | `not-ready` naming models or sign-in | Sign in to agy, then check that `agy models` works in a terminal. |
-| Claude asks for permission on every call, or agy cannot sign in | The settings entries from `/agy-hp:setup` are missing or name an old path. Re-run setup and update them. |
+| Claude asks for permission on every call, or agy cannot sign in | The settings entries from `/agy-hp:setup` are missing or name an old path. Re-run `/agy-hp:setup` and choose *Update settings*. |
 | `blocked-by-claude` naming a Bash rule | One of your Bash deny or ask rules matches the command that starts agy. Narrow the rule, or move an ask rule onto `Bash(<path to agy-hp>:*)`. |
 | `blocked-by-claude` naming a Read rule that is malformed or uses braces | Rewrite the rule without braces, as one rule per pattern. Until then agy-hp refuses reviews and `--input` files. |
 | `blocked-by-claude` naming a file that matches a Read rule | The file you passed with `--input`, `--schema` or `--prompt-file` is covered by your Claude Code `Read` rules. Leave it out. |
