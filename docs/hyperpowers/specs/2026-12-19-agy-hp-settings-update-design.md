@@ -66,7 +66,9 @@ Claude never edits a settings file itself.
   step.
 - **The shared project file is reported, never edited.** Chosen: stale
   agy-hp entries in the project's `.claude/settings.json` appear in the
-  plan as not changed. Rejected: removing them, because that file is
+  plan as not changed, unless that file is also the user's
+  `~/.claude/settings.json` (see "Entries and plan"). Rejected: removing
+  them, because that file is
   usually committed and shared, and an entry naming another person's shim
   path looks stale from here. Managed settings are reported the same way,
   because only an administrator can change them.
@@ -112,7 +114,13 @@ its own path), and paths with the same resolved target are planned once,
 under the first role in the order managed, user, shared, local, and under
 the first candidate path in `settings_files` order. A local file that links
 to the shared file is therefore only reported, and the home-directory case
-plans `~/.claude/settings.json` as the user file.
+plans `~/.claude/settings.json` as the user file. The user role comes before
+shared on purpose: the file Claude Code loads as `~/.claude/settings.json`
+is the user's own settings whatever other path names it, so when
+`~/.claude/settings.json` links to a project's `.claude/settings.json` (a
+dotfiles repository opened as the project, say), that file is planned as
+the user file and can be changed. "Shared" in this spec means a project
+settings file that is not also the user file.
 
 The plan, for each of the two keys:
 
@@ -218,7 +226,10 @@ match, it writes each file in `changes`, user file first:
 - Just before writing a file, `--apply` reads it again and compares its
   SHA-256 with the hash that went into the plan id; on a mismatch it stops
   with `error` (settings changed since the plan was shown) and writes no
-  further file.
+  further file. As with a plan-id mismatch, it then works the plan out
+  again from the files as they now are, including those it already wrote,
+  and returns that plan in `changes` with its `planId`, alongside
+  `written`; setup handles both cases the same way.
   A write by another program in the moment between that check and the
   rename can still be lost; the check narrows that window to one file
   operation, which is as far as plain-file JSON settings without locking
@@ -308,7 +319,10 @@ directories and an explicit `managed_root`:
   plan;
 - a file changed between the plan-id check and its own write (simulated by
   changing it in a hook between files) stops `--apply` with `error`; the
-  files before it are in `written` and `applied` is false;
+  files before it are in `written`, `applied` is false, and `changes` and
+  `planId` describe a fresh plan from the files as they now are;
+- a user file that is a symlink to the project's `.claude/settings.json`
+  is planned once, as the user file, and changed through the link;
 - a write failure on the second of two files leaves the first in `written`,
   the second unchanged, and `applied` false;
 - current entries and entries of other forms are untouched;
