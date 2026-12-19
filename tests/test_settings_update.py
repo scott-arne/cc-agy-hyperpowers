@@ -661,7 +661,7 @@ def test_write_file_failure_keeps_target_and_removes_temp(
     def replace(*_args: object) -> None:
         raise OSError(errno.EXDEV, "Cross-device link")
 
-    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(type(target), "replace", replace)
     with pytest.raises(OSError, match="Cross-device"):
         write_file(target, b"new", 0o600)
     assert target.read_bytes() == b"old"
