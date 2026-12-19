@@ -1,5 +1,5 @@
 ---
-description: Check the agy-hp wrapper, validate a new agy version, print the Claude Code settings entries it needs, and choose whether Claude runs agy on its own or only when asked
+description: Check the agy-hp wrapper, validate a new agy version, check and offer to update the Claude Code settings entries it needs, and choose whether Claude runs agy on its own or only when asked
 ---
 
 Make only the Bash calls below, in this order (steps 6 and 7 are questions, not Bash calls), each with `dangerouslyDisableSandbox: true`, no `cd`, no environment prefix and no chaining. Make no other Bash calls. Step 2 makes at most two `--apply` calls. Steps 3 and 4 run only when step 1 calls for them, and step 3 makes at most two validate calls.
@@ -50,7 +50,7 @@ Make only the Bash calls below, in this order (steps 6 and 7 are questions, not 
    It prints a JSON line of the same shape. Handle it this way:
 
    - If `status` is `ok`, report the files in `written`. Tell the user that if an agy-hp call still asks for permission, they should restart Claude Code.
-   - If this was the first `--apply` call, `reason` is `the settings changed since the plan was shown` and `planId` is not null, a settings file changed after the plan was shown and nothing was written. Show the new plan from `changes` and `unchanged` as above and ask once more with the same question. If the user picks `Update settings`, run the same `--apply` call with the new `planId` and handle its result by these rules. A dismissed question or `Leave settings` prints both entries.
+   - If this was the first `--apply` call, `reason` is `the settings changed since the plan was shown` and `planId` is not null, a settings file changed after the plan was shown. Report the files in `written`, if any. If the new `changes` is empty, tell the user the entries are current and ask no question. Otherwise show the new plan from `changes` and `unchanged` as above and ask once more with the same question. If the user picks `Update settings`, run the same `--apply` call with the new `planId` and handle its result by these rules. A dismissed question or `Leave settings` prints both entries.
    - On a null `planId` (the files could not be planned again), a second settings-changed failure, or any other `error`, show `reason`, report the files in `written`, and print both entries. Then setup asks nothing more about settings and runs no further `--apply`.
 
    Then go on as step 1 says.
