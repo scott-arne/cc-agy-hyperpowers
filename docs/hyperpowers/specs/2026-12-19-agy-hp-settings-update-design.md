@@ -77,9 +77,12 @@ Claude never edits a settings file itself.
 - **Only the exact forms setup prints are recognised.** Chosen: an entry is
   agy-hp's when it is `Bash(<path>:*)` in `permissions.allow` or
   `<path> *` in `sandbox.excludedCommands`, with `<path>` an absolute path
-  ending in `/agy-hp/bin/agy-hp`. Rejected: matching any entry that
-  mentions agy-hp, because a hand-written variant may be deliberate and its
-  intent cannot be told from the text.
+  ending in `/bin/agy-hp`. That covers a marketplace install
+  (`…/agy-hp/<version>/bin/agy-hp`) and a local clone
+  (`…/plugins/agy-hp/bin/agy-hp`); the executable name `agy-hp` is this
+  plugin's. Rejected: matching any entry that mentions agy-hp, because a
+  hand-written variant may be deliberate and its intent cannot be told from
+  the text.
 
 ## Entries and plan
 
@@ -99,6 +102,17 @@ directory, plus the launch directory when it differs). Each file is one of:
 | user | `~/.claude/settings.json` | Replaces stale entries in place; adds missing current entries |
 | shared | `<root>/.claude/settings.json` | Reports stale entries; never changed |
 | local | `<root>/.claude/settings.local.json` | Removes stale entries |
+
+Two candidate paths can name the same file: launched from the home
+directory outside a git repository, the project root is the home directory,
+so `~/.claude/settings.json` is both the user file and the shared file; and
+any settings path can be a symlink to another. Each candidate path is
+resolved (`Path.resolve()`, following symlinks; a missing file resolves to
+its own path), and paths with the same resolved target are planned once,
+under the first role in the order managed, user, shared, local, and under
+the first candidate path in `settings_files` order. A local file that links
+to the shared file is therefore only reported, and the home-directory case
+plans `~/.claude/settings.json` as the user file.
 
 The plan, for each of the two keys:
 
@@ -130,12 +144,19 @@ the user file does not exist and `~/.claude` does not exist either, the
 command returns `error` rather than create Claude Code's directory.
 
 A file to be changed **reformats** when its current bytes differ from
-`json.dumps(json.loads(raw), indent=2, ensure_ascii=False) + "\n"`.
+`json.dumps(json.loads(raw), indent=2, ensure_ascii=False) + "\n"`. A user
+file the plan creates has `reformats` false.
+
+The **plan id** is the first 16 hex digits of the SHA-256 of a canonical
+JSON array: `shimPath`, then for every planned file in `settings_files`
+order its resolved path and the SHA-256 hex of its bytes (`null` for a
+missing or skipped file). Any change to an input file, or a different shim,
+gives a different plan id.
 
 ## Interface
 
 ```
-agy-hp settings [--apply]
+agy-hp settings [--apply <plan id>]
 ```
 
 `settings` joins the commands that always print one JSON line
@@ -148,7 +169,9 @@ answers `-h` and `--help` with a `usage-error` line. The line:
   "exitCode": 0,
   "reason": null,
   "shimPath": "/…/agy-hp/0.7.0/bin/agy-hp",
+  "planId": "3f9a0c1d7e2b4a65",
   "applied": false,
+  "written": [],
   "changes": [
     {
       "path": "/Users/you/.claude/settings.json",
@@ -164,35 +187,58 @@ answers `-h` and `--help` with a `usage-error` line. The line:
 }
 ```
 
-- `changes` lists only files the plan changes; it is empty when every entry
-  is current. An in-place replacement shows as one `remove` and one `add`.
+- `changes` lists only files the plan changes. It is empty when the user
+  and local files hold no stale entry and the user file or a managed file
+  holds both current entries; current entries only in a shared or local
+  file do not count, so the plan still adds them to the user file. An
+  in-place replacement shows as one `remove` and one `add`.
 - `unchanged` lists stale entries in shared and managed files.
-- `applied` is true only when `--apply` wrote every file in `changes`.
+- `planId` is the plan id above; it is `null` when the plan could not be
+  made.
+- `written` lists, in write order, the resolved path of every file whose
+  rename `--apply` completed; it is empty without `--apply`.
+- `applied` is true only when `--apply` wrote every file in `changes` and
+  the directory fsync after each rename succeeded.
 - `status` is `ok` or `error` with `exitCode` from `contract.STATUS_EXIT`
   (0 or 5); on `error`, `reason` names the file and the problem, and
   `changes` and `unchanged` are empty when the plan could not be made.
 
-Without `--apply` the command reads only. With `--apply` it works the plan
-out again from the files, then writes each file in `changes`, user file
-first:
+Without `--apply` the command reads only. `--apply` takes the `planId` of
+the plan setup showed. It works the plan out again from the files; when
+the new plan id differs, it returns `error` with the reason that the
+settings changed since the plan was shown, writes nothing, and reports the
+new plan in `changes`, so setup can show it and ask again. When the ids
+match, it writes each file in `changes`, user file first:
 
 - The new content is the planned object serialized as
   `json.dumps(obj, indent=2, ensure_ascii=False) + "\n"`, which keeps key
   order.
 - When the settings path is a symlink, the write goes to its resolved
   target, so the link stays a link.
+- Just before writing a file, `--apply` reads it again and compares its
+  SHA-256 with the hash that went into the plan id; on a mismatch it stops
+  with `error` (settings changed since the plan was shown) and writes no
+  further file.
+  A write by another program in the moment between that check and the
+  rename can still be lost; the check narrows that window to one file
+  operation, which is as far as plain-file JSON settings without locking
+  allow.
 - The write goes to a temporary file in the target's directory, is fsynced,
   gets the existing file's permission bits (0600 for a new user file), and
-  is renamed over the target. The signal handling follows `_config`:
-  SIGINT and SIGTERM are held from before the first write until the line is
-  printed.
-- A write that fails returns `error` naming the file; files written before
-  it stay written, and `applied` is false. Running `settings --apply` again
-  finishes the change, because the plan comes from the files each time.
+  is renamed over the target; the rename is the commit point, after which
+  the file is listed in `written`. The directory is then fsynced. The
+  signal handling follows `_config`: SIGINT and SIGTERM are held from
+  before the first write until the line is printed.
+- A failure before a file's rename returns `error` naming the file; the
+  file is unchanged, earlier files stay written and listed in `written`,
+  and `applied` is false. A directory fsync that fails after a rename
+  returns `error` naming the file as written but possibly not durable; the
+  file is in `written`, `--apply` writes no further file, and `applied` is
+  false. Running setup again finishes the change, because the plan comes
+  from the files each time.
 
-The plan the user agreed to and the plan `--apply` works out can differ
-only if a settings file changed in the seconds between the two calls;
-`--apply` reports what it actually wrote, and setup shows that.
+Setup reports `written` to the user, so the report matches what is on disk
+even after a partial failure.
 
 ## Setup
 
@@ -213,8 +259,12 @@ only if a settings file changed in the seconds between the two calls;
      shown) or `Leave settings` (setup prints the entries for hand
      editing). A dismissed question counts as `Leave settings`.
    - On `Update settings`, run `"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings
-     --apply` and report what it wrote. On `error`, show `reason` and print
-     the entries for hand editing.
+     --apply <planId>` with the `planId` from the plan shown, and report the
+     files in `written`. When it returns `error` because the settings
+     changed since the plan was shown, show the new plan from its `changes`
+     and ask the same question once more, applying with the new `planId`;
+     if that also fails the same way, or on any other `error`, show
+     `reason` and print the entries for hand editing.
 3. The current steps 2 to 7 become steps 3 to 8 with their cross-references
    renumbered.
 4. The closing line keeps "Do not edit any settings file yourself" and adds
@@ -244,9 +294,23 @@ Code after an update.
 `tests/test_settings.py` (new), with temporary home and project
 directories and an explicit `managed_root`:
 
-- a stale entry in the user file is replaced at its position, for each key;
+- a stale entry in the user file is replaced at its position, for each key,
+  both for an old marketplace path (`…/agy-hp/<version>/bin/agy-hp`) and
+  for a local-clone path (`…/plugins/agy-hp/bin/agy-hp`);
 - missing entries are appended to the user file, creating the keys, and a
-  missing user file is created with mode 0600;
+  missing user file is created with mode 0600 and `reformats` false;
+- with the project root equal to the home directory,
+  `~/.claude/settings.json` is planned once, as the user file; a local file
+  that is a symlink to the shared file is only reported; a local file that
+  is a symlink to the user file is planned once, as the user file;
+- `--apply` with a plan id that no longer matches (a settings file changed
+  after the plan) returns `error`, writes nothing, and reports the new
+  plan;
+- a file changed between the plan-id check and its own write (simulated by
+  changing it in a hook between files) stops `--apply` with `error`; the
+  files before it are in `written` and `applied` is false;
+- a write failure on the second of two files leaves the first in `written`,
+  the second unchanged, and `applied` false;
 - current entries and entries of other forms are untouched;
 - a stale entry next to the current one in the user file is removed;
 - stale entries in a local file are removed and the current entries go to
@@ -262,28 +326,30 @@ directories and an explicit `managed_root`:
   link in place;
 - a second `--apply` after a successful one reports empty `changes`.
 
-`tests/test_cli.py`: `settings` and `settings --apply` print one JSON line
-with the keys above and exit 0; `--help` gives `usage-error`.
+`tests/test_cli.py`: `settings` and `settings --apply <planId>` print one
+JSON line with the keys above and exit 0; `--apply` without a plan id and
+`--help` give `usage-error`.
 
 `tests/test_commands.py`: setup runs preflight, then `settings`, then
 validation and the trigger steps, in that order; it asks the update
-question only when `changes` is non-empty; it runs `settings --apply` only
-after `Update settings`; the closing line still contains "Do not edit any
-settings file yourself".
+question only when `changes` is non-empty; it runs `settings --apply
+<planId>` only after `Update settings`; it asks again once when the plan
+changed; it reports `written`; the closing line still contains "Do not
+edit any settings file yourself".
 
 ## Release
 
 A minor release, 0.7.0, because `settings` is a new interface. The version
 moves only through `vrzn bump minor -y`; afterwards `vrzn get` shows 0.7.0
-in every configured location, including the README's version line. The bump comes after the full suite, mypy and
-ruff pass.
+in every configured location, including the README's version line. The
+bump comes after the full suite, mypy and ruff pass.
 
 ## Manual acceptance
 
 1. In a copy of `~/.claude/settings.json` holding entries for a previous
    version's shim path, `agy-hp settings` lists one remove and one add per
-   key, with `reformats` false, and `settings --apply` leaves exactly those
-   two lines changed (`diff` of before and after).
+   key, with `reformats` false, and `settings --apply <planId>` leaves
+   exactly those two lines changed (`diff` of before and after).
 2. After a plugin update, `/agy-hp:setup` shows the plan, `Update settings`
    applies it, and an agy-hp call Claude makes in the same session runs
    without a permission prompt. If it prompts, the assumption under Setup
