@@ -183,12 +183,14 @@ TRIGGERS = ["change-done", "commit", "stuck", "design"]
 def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
     body = _body("setup")
     preflight = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" preflight')
+    plan = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings\n')
+    apply = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings --apply <planId>')
     validate = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate')
     read = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config\n')
-    mode = body.index("single-select")
+    mode = body.index("single-select", read)
     ask = body.index("multi-select")
     write = body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config --triggers')
-    assert preflight < validate < read < mode < ask < write
+    assert preflight < plan < apply < validate < read < mode < ask < write
     assert "--triggers none" in body
     assert "Make only the Bash calls below" in body
     for name in TRIGGERS:
@@ -196,6 +198,44 @@ def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
     assert "remove it" in body
     assert "a new session, `/clear`, a resume or a compaction" in body
     assert "Do not edit any settings file yourself" in body
+
+
+def test_setup_offers_the_settings_update() -> None:
+    body = _body("setup")
+    for word in (
+        "`Update settings`",
+        "`Leave settings`",
+        "`changes`",
+        "`unchanged`",
+        "`reformats`",
+        "`written`",
+        "`planId`",
+    ):
+        assert word in body
+    assert "the settings changed since the plan was shown" in body
+    assert "once more" in body
+    assert "restart Claude Code" in body
+    closing = body.rstrip().rsplit("\n\n", 1)[-1]
+    assert "Do not edit any settings file yourself" in closing
+    assert "agy-hp settings --apply" in closing
+
+
+def test_setup_guards_the_settings_apply() -> None:
+    body = _body("setup")
+    step2 = body[
+        body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings\n') : body.index(
+            '"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate'
+        )
+    ]
+    # No question when nothing changes; the question comes before any apply.
+    assert step2.index("If `changes` is empty") < step2.index("single-select")
+    assert step2.index("single-select") < step2.index("On `Update settings`, run")
+    assert step2.index("On `Update settings`, run") < step2.index("settings --apply <planId>")
+    assert "A dismissed question counts as `Leave settings`" in step2
+    # One retry, only with a new plan id; every other failure ends the settings step.
+    assert "and `planId` is not null" in step2
+    assert "ask once more" in step2
+    assert "asks nothing more about settings and runs no further `--apply`" in step2
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS)
@@ -220,7 +260,11 @@ def test_setup_offers_ad_hoc_use_only() -> None:
     body = _body("setup")
     assert "`Ad hoc only`" in body
     assert "`Automatic triggers`" in body
-    assert "If they choose `Ad hoc only`, skip step 6 and write `--triggers none`" in body
+    assert "If they choose `Ad hoc only`, skip step 7 and write `--triggers none`" in body
+
+
+def test_setup_names_the_renumbered_steps() -> None:
+    assert "Steps 3 and 4 run only when step 1 calls for them" in _body("setup")
 
 
 def test_setup_reports_the_commands_key() -> None:
