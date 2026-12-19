@@ -11,7 +11,7 @@ import signal
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, NoReturn, Optional
+from typing import TYPE_CHECKING, Callable, NoReturn, Optional, cast
 
 from agy_hp import (
     background,
@@ -33,6 +33,7 @@ from agy_hp import (
     runner,
     sandbox,
     session_context,
+    settings_update,
     translate,
     workcopy,
 )
@@ -79,7 +80,16 @@ class _JobSink:
 
 
 _JOB = _JobSink()
-_ALWAYS_JSON = ("preflight", "validate", "config", "status", "wait", "result", "cancel")
+_ALWAYS_JSON = (
+    "preflight",
+    "validate",
+    "config",
+    "settings",
+    "status",
+    "wait",
+    "result",
+    "cancel",
+)
 
 
 class UsageError(Exception):
@@ -102,6 +112,10 @@ def _parser() -> _Parser:
     sp = sub.add_parser("config", allow_abbrev=False, add_help=False)
     sp.add_argument("--triggers", help="comma-separated triggers to turn on, or none")
     # Accepted and ignored: config always prints JSON.
+    sp.add_argument("--format", choices=("text", "json"), default="json")
+    sp = sub.add_parser("settings", allow_abbrev=False, add_help=False)
+    sp.add_argument("--apply", metavar="PLAN_ID")
+    # Accepted and ignored: settings always prints JSON.
     sp.add_argument("--format", choices=("text", "json"), default="json")
     for name in _JOB_COMMANDS:
         sp = sub.add_parser(name, allow_abbrev=False, add_help=False)
@@ -287,12 +301,43 @@ def _config(args: argparse.Namespace) -> int:
     return code
 
 
+def _settings(args: argparse.Namespace) -> int:
+    project = _project()
+    launch_dir = project.launch_dir if project.launch_dir != project.root else None
+    # Held from before the first write until the line is printed, as in
+    # _config: an interrupt can then neither leave a temporary file behind
+    # nor lose the written list, the only record of what the apply changed.
+    # _print_final ignores both signals, so any that arrived in the meantime
+    # are discarded when the mask is restored.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, _SIGNALS)
+    try:
+        out = settings_update.run(
+            project.root,
+            launch_dir,
+            home=Path.home(),
+            managed_root=claude_rules.default_managed_root(),
+            shim=str(locate.shim_path()),
+            apply_id=args.apply,
+        )
+        _print_final(out)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+    return cast("int", out["exitCode"])
+
+
 def _emit_any(command: str, result: contract.Result, as_json: bool) -> int:
     """Emit ``result`` in the output shape of ``command``."""
     if command == "config":
         path = _config_path_or_none()
         triggers = config.all_off()
         _print_final(_config_object(result.status, result.exit_code, result.reason, path, triggers))
+        return result.exit_code
+    if command == "settings":
+        shim = str(locate.shim_path())
+        out = settings_update.result_object(
+            result.status, result.reason, shim, None, [], False, exit_code=result.exit_code
+        )
+        _print_final(out)
         return result.exit_code
     if command in _LIST_COMMANDS:
         _print_final(jobs.jobs_object(result.status, result.exit_code, result.reason, []))
@@ -1015,7 +1060,7 @@ def main(argv: Sequence[str]) -> int:
         _JOB.path = None
 
 
-def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
+def _dispatch(  # noqa: PLR0911, PLR0912, C901 - one early return per subcommand
     argv: Sequence[str], as_json: bool, state: contract.Result
 ) -> int:
     if sys.version_info < (3, 9):  # noqa: UP036 - the shim runs whatever python3 is on PATH
@@ -1058,6 +1103,8 @@ def _dispatch(  # noqa: PLR0911, C901 - one early return per subcommand
         return {"ok": 0, "not-installed": 3}.get(str(out["status"]), 5)
     if args.command == "config":
         return _config(args)
+    if args.command == "settings":
+        return _settings(args)
     if args.command == "overlay":
         return _overlay(args)
     if args.command in _JOB_COMMANDS:

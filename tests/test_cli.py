@@ -13,8 +13,10 @@ from typing import Any, Optional, cast
 import pytest
 
 from agy_hp import (
+    claude_rules,
     cli,
     commands_probes,
+    contract,
     events,
     expand,
     fsafe,
@@ -26,6 +28,7 @@ from agy_hp import (
     review_schema,
     runner,
     sandbox,
+    settings_update,
     workcopy,
 )
 from conftest import DENY_MESSAGE, ev_init, ev_result, ev_step
@@ -1696,3 +1699,104 @@ def test_a_failed_probe_prune_does_not_block_validate(
     monkeypatch.setattr(probes, "validate_binary", lambda **_kwargs: _validated())
     assert cli.main(["validate"]) == 0
     capsys.readouterr()
+
+
+SETTINGS_KEYS = {
+    "status",
+    "exitCode",
+    "reason",
+    "shimPath",
+    "planId",
+    "applied",
+    "written",
+    "changes",
+    "unchanged",
+}
+
+
+def main_settings(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any]]:
+    old = os.umask(0o022)
+    os.umask(old)
+    try:
+        code = cli.main(["settings", *args])
+    finally:
+        os.umask(old)  # cli.main sets umask 077 for the whole test process.
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1, lines
+    out = json.loads(lines[0])
+    assert isinstance(out, dict)
+    assert set(out) == SETTINGS_KEYS
+    assert out["exitCode"] == code
+    return code, out
+
+
+@pytest.mark.usefixtures("project")
+def test_settings_plans_and_applies(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(claude_rules, "MANAGED_ROOTS", {sys.platform: tmp_path / "managed"})
+    (Path.home() / ".claude").mkdir()
+    code, out = main_settings(capsys)
+    assert (code, out["status"], out["shimPath"]) == (0, "ok", str(SHIM.resolve()))
+    assert len(out["changes"]) == 1
+    assert out["changes"][0]["role"] == "user"
+    code, out = main_settings(capsys, "--apply", out["planId"])
+    assert (code, out["applied"]) == (0, True)
+    data = json.loads((Path.home() / ".claude" / "settings.json").read_text())
+    assert data["permissions"]["allow"] == [f"Bash({SHIM.resolve()}:*)"]
+
+
+@pytest.mark.parametrize("args", [["--apply"], ["--help"], ["-h"], ["--bogus"]])
+def test_settings_usage_errors_keep_the_shape(args: list[str]) -> None:
+    proc = run("settings", *args)
+    [line] = proc.stdout.splitlines()
+    out = json.loads(line)
+    assert set(out) == SETTINGS_KEYS
+    assert (out["status"], out["exitCode"], proc.returncode) == ("usage-error", 2, 2)
+
+
+def test_settings_interrupted_result_keeps_the_shape(capsys: pytest.CaptureFixture[str]) -> None:
+    code = cli._emit_any("settings", contract.Result("interrupted", signal_received=15), True)
+    out = json.loads(capsys.readouterr().out)
+    assert set(out) == SETTINGS_KEYS
+    assert (code, out["status"], out["exitCode"]) == (143, "interrupted", 143)
+
+
+def test_settings_subprocess_prints_one_line() -> None:
+    proc = run("settings", "--format", "text")
+    [line] = proc.stdout.splitlines()
+    out = json.loads(line)
+    assert set(out) == SETTINGS_KEYS
+    assert out["exitCode"] == proc.returncode
+
+
+def test_settings_interrupt_is_held_until_the_line_is_printed(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    project: Path,
+) -> None:
+    monkeypatch.setattr(claude_rules, "MANAGED_ROOTS", {sys.platform: tmp_path / "managed"})
+    stale = {"permissions": {"allow": ["Bash(/old/agy-hp/0.6.1/bin/agy-hp:*)"]}}
+    user = Path.home() / ".claude" / "settings.json"
+    local = project / ".claude" / "settings.local.json"
+    for path in (user, local):
+        path.parent.mkdir()
+        path.write_text(json.dumps(stale))
+    _, out = main_settings(capsys)
+    plan_id = out["planId"]
+    real_write = settings_update.write_file
+    calls: list[Path] = []
+
+    def interrupted_write(target: Path, data: bytes, mode: int) -> None:
+        # Delivered while _settings holds the signals, so it can cut neither
+        # this write nor the next one short.
+        if not calls:
+            os.kill(os.getpid(), signal.SIGINT)
+        calls.append(target)
+        real_write(target, data, mode)
+
+    monkeypatch.setattr(settings_update, "write_file", interrupted_write)
+    code, out = main_settings(capsys, "--apply", plan_id)
+    assert (code, out["status"], out["applied"]) == (0, "ok", True)
+    assert out["written"] == [str(user.resolve()), str(local.resolve())]
