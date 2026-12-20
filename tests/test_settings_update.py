@@ -4,7 +4,7 @@ import errno
 import json
 import os
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
@@ -255,6 +255,46 @@ def test_current_entries_only_in_shared_still_go_to_user(layout: Layout) -> None
     assert len(plan.changes[0].add) == 2
 
 
+@pytest.mark.parametrize(("held", "added"), [(ALLOW, EXCLUDED), (EXCLUDED, ALLOW)])
+def test_managed_holding_one_entry_adds_only_the_other(
+    layout: Layout, held: str, added: str
+) -> None:
+    current = current_entries(SHIM)
+    section, field = held.split(".")
+    write(managed_path(layout), {section: {field: [current[held]]}})
+    write(user_path(layout), {})
+    [change] = plan_for(layout).changes
+    assert change.file.role == "user"
+    assert change.remove == []
+    assert change.add == [(added, current[added])]
+    assert get(change.new_data, added) == [current[added]]
+    assert section not in change.new_data
+
+
+def test_stale_user_entries_are_replaced_while_managed_holds_current(layout: Layout) -> None:
+    write(
+        managed_path(layout),
+        {
+            "permissions": {"allow": [f"Bash({SHIM}:*)"]},
+            "sandbox": {"excludedCommands": [f"{SHIM} *"]},
+        },
+    )
+    write(
+        user_path(layout),
+        {
+            "permissions": {"allow": ["Read(x)", f"Bash({OLD}:*)"]},
+            "sandbox": {"excludedCommands": [f"{OLD} *"]},
+        },
+    )
+    plan = plan_for(layout)
+    [change] = plan.changes
+    assert get(change.new_data, ALLOW) == ["Read(x)", f"Bash({SHIM}:*)"]
+    assert get(change.new_data, EXCLUDED) == [f"{SHIM} *"]
+    assert change.remove == [(ALLOW, f"Bash({OLD}:*)"), (EXCLUDED, f"{OLD} *")]
+    assert change.add == [(ALLOW, f"Bash({SHIM}:*)"), (EXCLUDED, f"{SHIM} *")]
+    assert plan.unchanged == []
+
+
 @pytest.mark.parametrize("role", ["user", "local", "managed"])
 @pytest.mark.parametrize(
     "content",
@@ -325,6 +365,48 @@ def test_shared_file_with_non_finite_constant_is_skipped(layout: Layout) -> None
     assert shared.raw is None
     assert shared.data is None
     assert make_plan(files, SHIM).unchanged == []
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("Symlink loop from 'x'"),
+        OSError(errno.ELOOP, "Too many levels of symbolic links"),
+    ],
+)
+def test_resolve_falls_back_to_abspath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    path = tmp_path / "a" / ".." / "settings.json"
+
+    # Python 3.13 and later no longer raise on a symlink loop, so the
+    # fallback is reached by making resolve() raise directly.
+    def raising(*_args: object, **_kwargs: object) -> NoReturn:
+        raise exc
+
+    monkeypatch.setattr(type(path), "resolve", raising)
+    assert settings_update._resolve(path) == tmp_path / "settings.json"
+
+
+@pytest.mark.parametrize("which", ["user", "local", "managed"])
+def test_symlink_loop_settings_file_is_an_error(layout: Layout, which: str) -> None:
+    path = {"user": user_path, "local": local_path, "managed": managed_path}[which](layout)
+    if which != "user":
+        write(user_path(layout), {})
+    path.parent.mkdir(parents=True, exist_ok=True)  # the layout does not create managed/
+    path.symlink_to(path)
+    with pytest.raises(SettingsUpdateError, match="cannot be read") as info:
+        files_for(layout)
+    assert info.value.reason.startswith(str(path))
+
+
+def test_symlink_loop_shared_file_is_skipped(layout: Layout) -> None:
+    shared_path(layout).symlink_to(shared_path(layout))
+    write(user_path(layout), stale())
+    files = files_for(layout)
+    [shared] = [f for f in files if f.role == "shared"]
+    assert (shared.raw, shared.data) == (None, None)
+    assert [c.file.role for c in make_plan(files, SHIM).changes] == ["user"]
 
 
 def link_user_to_managed(layout: Layout, obj: object) -> None:
