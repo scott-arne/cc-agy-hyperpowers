@@ -1788,6 +1788,7 @@ def test_settings_from_a_subdirectory_plans_its_local_file(
     (Path.home() / ".claude").mkdir()
     expected = str(sub.resolve() / ".claude" / "settings.local.json")
     _, at_root = main_settings(capsys)
+    assert at_root["status"] == "ok"
     assert expected not in [c["path"] for c in at_root["changes"]]
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(sub))
     code, out = main_settings(capsys)
