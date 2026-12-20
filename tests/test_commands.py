@@ -220,13 +220,23 @@ def test_setup_offers_the_settings_update() -> None:
     assert "agy-hp settings --apply" in closing
 
 
-def test_setup_guards_the_settings_apply() -> None:
+def _settings_step() -> str:
     body = _body("setup")
-    step2 = body[
+    return body[
         body.index('"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" settings\n') : body.index(
             '"${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" validate'
         )
     ]
+
+
+def _bullet(step: str, prefix: str) -> str:
+    matches = [line.strip() for line in step.splitlines() if line.strip().startswith(prefix)]
+    assert len(matches) == 1, f"expected one line starting with {prefix!r}, found {len(matches)}"
+    return matches[0]
+
+
+def test_setup_guards_the_settings_apply() -> None:
+    step2 = _settings_step()
     # No question when nothing changes; the question comes before any apply. The
     # empty-changes case applies only to an ok plan, since an error plan also has
     # empty `changes`.
@@ -244,6 +254,22 @@ def test_setup_guards_the_settings_apply() -> None:
     assert "Report the files in `written`" in retry
     assert retry.index("Report the files in `written`") < retry.index("show the new plan")
     assert "asks nothing more about settings and runs no further `--apply`" in step2
+
+
+def test_setup_settings_step_bounds_questions_and_retries() -> None:
+    step2 = _settings_step()
+    assert "ask no question" in _bullet(step2, "- If `status` is `error`")
+    assert "ask no question" in _bullet(step2, "- If `status` is `ok` and `changes` is empty")
+    retry = _bullet(step2, "- If this was the first `--apply` call")
+    assert "and `planId` is not null" in retry
+    assert (
+        "If the new `changes` is empty, tell the user the entries are current and ask no question"
+        in retry
+    )
+    assert step2.count("ask once more") == 1
+    stop = _bullet(step2, "- On a null `planId`")
+    assert "a second settings-changed failure" in stop
+    assert "runs no further `--apply`" in stop
 
 
 @pytest.mark.parametrize("manifest", MANIFESTS)
