@@ -1746,6 +1746,57 @@ def test_settings_plans_and_applies(
     assert data["permissions"]["allow"] == [f"Bash({SHIM.resolve()}:*)"]
 
 
+@pytest.mark.parametrize("below", [False, True])
+def test_settings_passes_launch_dir_only_below_the_root(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    below: bool,
+) -> None:
+    _init_repo(project)
+    sub = project / "pk" / "fo"
+    sub.mkdir(parents=True)
+    if below:
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(sub))
+    calls: list[tuple[Path, Optional[Path]]] = []
+
+    def record(
+        project_root: Path, launch_dir: Optional[Path], **kwargs: object
+    ) -> dict[str, object]:
+        calls.append((project_root, launch_dir))
+        return settings_update.result_object("ok", None, str(kwargs["shim"]), None, [], False)
+
+    monkeypatch.setattr(settings_update, "run", record)
+    code, _ = main_settings(capsys)
+    assert code == 0
+    assert calls == [(project.resolve(), sub.resolve() if below else None)]
+
+
+def test_settings_from_a_subdirectory_plans_its_local_file(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(claude_rules, "MANAGED_ROOTS", {sys.platform: tmp_path / "managed"})
+    _init_repo(project)
+    sub = project / "pk" / "fo"
+    entry = "Bash(/opt/old/agy-hp/0.6.1/bin/agy-hp:*)"
+    local = sub / ".claude" / "settings.local.json"
+    local.parent.mkdir(parents=True)
+    local.write_text(json.dumps({"permissions": {"allow": [entry]}}))
+    (Path.home() / ".claude").mkdir()
+    expected = str(sub.resolve() / ".claude" / "settings.local.json")
+    _, at_root = main_settings(capsys)
+    assert expected not in [c["path"] for c in at_root["changes"]]
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(sub))
+    code, out = main_settings(capsys)
+    assert code == 0
+    [change] = [c for c in out["changes"] if c["role"] == "local"]
+    assert change["path"] == expected
+    assert change["remove"] == [{"key": "permissions.allow", "entry": entry}]
+
+
 @pytest.mark.parametrize("args", [["--apply"], ["--help"], ["-h"], ["--bogus"]])
 def test_settings_usage_errors_keep_the_shape(args: list[str]) -> None:
     proc = run("settings", *args)
