@@ -168,7 +168,7 @@ git commit -m "test: pin settings plan rules for managed entries and symlink loo
 
 **Risk tier:** low — test-only change.
 
-**Depends on:** Task 1 (same test file)
+**Depends on:** Task 1
 
 **Files:**
 - Test: `tests/test_settings_update.py`
