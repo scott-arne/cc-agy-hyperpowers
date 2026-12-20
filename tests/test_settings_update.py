@@ -28,6 +28,7 @@ from agy_hp.settings_update import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import IO
 
 Layout = tuple["Path", "Path", "Path"]
 
@@ -511,6 +512,38 @@ def test_plan_id_changes_with_any_input(layout: Layout) -> None:
     assert plan_id(OLD, files_for(layout)) != touched
 
 
+def failing_discover(*_args: object, **_kwargs: object) -> NoReturn:
+    raise OSError(errno.EACCES, "Permission denied")
+
+
+def fail(*_args: object) -> NoReturn:
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+class FailingWriter:
+    """Stands in for the file object, failing on write and passing the rest through."""
+
+    def __init__(self, real: IO[bytes]) -> None:
+        self.real = real
+
+    # typing.Self needs Python 3.11, and the package supports 3.9.
+    def __enter__(self) -> FailingWriter:  # noqa: PYI034
+        self.real.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.real.__exit__(None, None, None)
+
+    def fileno(self) -> int:
+        return self.real.fileno()
+
+    def flush(self) -> None:
+        self.real.flush()
+
+    def write(self, _data: bytes) -> NoReturn:
+        fail()
+
+
 def run_for(layout: Layout, apply_id: str | None = None) -> dict[str, object]:
     root, home, managed = layout
     return run(root, None, home=home, managed_root=managed, shim=SHIM, apply_id=apply_id)
@@ -718,6 +751,53 @@ def test_refresh_failure_after_partial_write(
     assert (out["planId"], out["changes"], out["unchanged"]) == (None, [], [])
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a mode-000 file")
+def test_reread_failure_stops_apply(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = write(user_path(layout), stale())
+    local = write(local_path(layout), stale())
+    first = run_for(layout)
+    before = local.read_bytes()
+    wrap_write_file(monkeypatch, lambda: local.chmod(0))
+    try:
+        out = run_for(layout, plan_id_of(first))
+    finally:
+        local.chmod(0o600)
+    assert (out["status"], out["applied"]) == ("error", False)
+    reason = str(out["reason"])
+    assert reason.startswith(f"cannot write {local.resolve()}: ")
+    assert "Permission denied" in reason
+    assert out["written"] == [str(user.resolve())]
+    # The fresh plan cannot read the local file either.
+    assert (out["planId"], out["changes"]) == (None, [])
+    assert local.read_bytes() == before
+
+
+def test_plan_oserror_becomes_error_object(layout: Layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings_update, "discover", failing_discover)
+    out = run_for(layout)
+    assert set(out) == RESULT_KEYS
+    assert (out["status"], out["exitCode"], out["planId"]) == ("error", 5, None)
+    assert out["reason"] == "cannot read the settings files: [Errno 13] Permission denied"
+
+
+def test_refresh_oserror_after_partial_write(
+    layout: Layout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = write(user_path(layout), stale())
+    local = write(local_path(layout), stale())
+    first = run_for(layout)
+
+    def edit_local_then_fail_discovery() -> None:
+        write(local, {"permissions": {"allow": [f"Bash({OLD}:*)", "Read(q)"]}})
+        monkeypatch.setattr(settings_update, "discover", failing_discover)
+
+    wrap_write_file(monkeypatch, edit_local_then_fail_discovery)
+    out = run_for(layout, plan_id_of(first))
+    assert (out["status"], out["reason"]) == ("error", SETTINGS_CHANGED_REASON)
+    assert out["written"] == [str(user.resolve())]
+    assert (out["planId"], out["changes"], out["unchanged"]) == (None, [], [])
+
+
 def test_malformed_gives_error_object(layout: Layout) -> None:
     user_path(layout).write_text("{")
     out = run_for(layout)
@@ -762,6 +842,29 @@ def test_write_file_failure_keeps_target_and_removes_temp(
 
     monkeypatch.setattr(type(target), "replace", replace)
     with pytest.raises(OSError, match="Cross-device"):
+        write_file(target, b"new", 0o600)
+    assert target.read_bytes() == b"old"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["settings.json"]
+
+
+@pytest.mark.parametrize("point", ["write", "fchmod", "fsync"])
+def test_write_file_failure_before_rename_keeps_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    target = tmp_path / "settings.json"
+    target.write_bytes(b"old")
+    if point == "write":
+        real_fdopen = os.fdopen
+
+        def fdopen(fd: int, mode: str) -> FailingWriter:
+            return FailingWriter(real_fdopen(fd, mode))
+
+        monkeypatch.setattr(os, "fdopen", fdopen)
+    else:
+        # The file fsync runs before the rename, so it fails ahead of the
+        # directory fsync that would raise NotDurableError.
+        monkeypatch.setattr(os, point, fail)
+    with pytest.raises(OSError, match="No space left"):
         write_file(target, b"new", 0o600)
     assert target.read_bytes() == b"old"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["settings.json"]
