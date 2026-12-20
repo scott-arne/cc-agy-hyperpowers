@@ -136,8 +136,10 @@ replaces stale entries in `~/.claude/settings.json`, removes them from the
 project's `.claude/settings.local.json`, and adds missing entries to
 `~/.claude/settings.json`. It never changes a project's shared
 `.claude/settings.json` or managed settings: setup lists their stale entries
-for you to remove. If an agy-hp call still asks for permission after the
-update, restart Claude Code.
+for you to remove. When a file is not already in agy-hp's formatting
+(two-space indented JSON with a trailing newline), setup warns you first that
+the update also rewrites the rest of that file that way. If an agy-hp call
+still asks for permission after the update, restart Claude Code.
 
 The first entry lets Claude run agy-hp without asking each time. The second
 runs agy-hp outside Claude's Bash sandbox, which agy needs: inside the sandbox
