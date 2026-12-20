@@ -187,6 +187,9 @@ def _read(path: Path) -> tuple[Optional[bytes], Optional[dict[str, object]]]:
         raise SettingsUpdateError(msg) from exc
     try:
         data = json.loads(raw, parse_constant=_reject_constant)
+        # Parsing accepts content that cannot be written back, such as 1e999
+        # (inf) or a lone surrogate escape, and the update rewrites the file.
+        serialize(data)
     except (ValueError, RecursionError) as exc:
         msg = f"{path}: is not valid JSON ({exc})"
         raise SettingsUpdateError(msg) from exc
@@ -384,7 +387,7 @@ def serialize(data: dict[str, object]) -> bytes:
     :param data: Settings content.
     :returns: Two-space indented UTF-8 JSON with a trailing newline.
     """
-    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
 
 
 def write_file(target: Path, data: bytes, mode: int) -> None:

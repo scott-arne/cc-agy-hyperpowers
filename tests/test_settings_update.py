@@ -268,6 +268,8 @@ def test_current_entries_only_in_shared_still_go_to_user(layout: Layout) -> None
         '{"model": NaN}',
         '{"model": Infinity}',
         '{"model": -Infinity}',
+        '{"model": 1e999}',
+        '{"model": "\\ud800"}',
     ],
 )
 def test_malformed_files_are_errors(layout: Layout, role: str, content: str) -> None:
@@ -278,6 +280,21 @@ def test_malformed_files_are_errors(layout: Layout, role: str, content: str) -> 
     with pytest.raises(SettingsUpdateError) as exc:
         discover(root, home=home, managed_root=managed, launch_dir=None)
     assert exc.value.reason.startswith(str(path))
+
+
+@pytest.mark.parametrize("content", ['{"x": 1e999}', '{"x": "\\ud800"}'])
+def test_unwritable_content_is_rejected_without_writing(layout: Layout, content: str) -> None:
+    path = user_path(layout)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'{{"permissions": {{"allow": ["Bash({OLD}:*)"]}}, {content[1:]}')
+    before = path.read_bytes()
+    out = run_for(layout)
+    assert out["status"] == "error"
+    assert "is not valid JSON" in str(out["reason"])
+    assert path.read_bytes() == before
+    out = run_for(layout, "0123456789abcdef")
+    assert out["status"] == "error"
+    assert path.read_bytes() == before
 
 
 def test_unreadable_file_is_an_error(layout: Layout) -> None:
