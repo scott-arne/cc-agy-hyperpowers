@@ -7,7 +7,7 @@ for each run so that the deny and ask rules you already have in Claude Code
 apply to agy too, and it keeps agy's work out of Claude's context except for
 the answer.
 
-Version 0.7.0. macOS and Linux.
+Version 0.8.0. macOS and Linux.
 
 ## Contents
 

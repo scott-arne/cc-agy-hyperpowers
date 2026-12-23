@@ -1,6 +1,6 @@
 {
   "name": "agy-hp",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "author": { "name": "Scott Arne Johnson" },
   "description": "Antigravity CLI (agy) for Claude Code and hyperpowers, read-only by default: /agy-hp:setup, /agy-hp:ask, /agy-hp:review, and /agy-hp:status, /agy-hp:result, /agy-hp:cancel for background jobs. /agy-hp:ask --commands lets agy run commands in a sandboxed copy of the repository. Optional triggers, off until chosen in /agy-hp:setup, let Claude run agy on its own when a change is done, before a commit, when stuck on a bug, before presenting a design, or around UI work. Enforces agy settings and Claude Code permissions together."
 }
