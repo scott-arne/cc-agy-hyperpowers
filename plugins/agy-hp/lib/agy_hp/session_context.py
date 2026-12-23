@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 STUCK_TIMEOUT_S = 990
 WAIT_TIMEOUT_S = 540
 
+# The ui trigger passes this as one single-quoted --focus argument, so it must
+# hold no single quote.
+UI_FOCUS = (
+    "user interface: accessibility (labels, keyboard use, focus order, contrast), loading, "
+    "empty and error states, layout and responsiveness, consistency with nearby components, "
+    "and interaction edge cases"
+)
+
 # "{shim}" is replaced with the quoted shim path. str.replace is used rather
 # than str.format so a literal brace added to the text later cannot break it.
 _COMMON_LINES: tuple[str, ...] = (
@@ -92,9 +100,9 @@ PROCEDURES: dict[str, str] = {
         "commit that index with a plain git commit (no -a, no pathspec). Any change to the index "
         "after the review, including a fix for one of its findings, means staging again and "
         "reviewing again before committing. For git commit --amend, the review covers only the "
-        "newly staged changes. Skip the review when a change-done review already covered exactly "
-        "the staged changes and nothing changed since. If a high-severity finding holds up, fix "
-        "it or ask the user before committing; mention the others."
+        "newly staged changes. Skip the review when a change-done or ui review already covered "
+        "exactly the staged changes and nothing changed since. If a high-severity finding holds "
+        "up, fix it or ask the user before committing; mention the others."
     ),
     "stuck": (
         "Trigger stuck: after two failed attempts to fix the same bug (a fix was applied and the "
@@ -115,6 +123,30 @@ PROCEDURES: dict[str, str] = {
         "missed alternatives and risks. Run `{shim} ask --sealed -- '<prompt>'` in the "
         "foreground. Fold in the points that hold up and tell the user which came from agy. "
         + _QUOTING
+    ),
+    # Overlap with design and change-done is resolved in this paragraph, so a
+    # UI plan or UI change gets one agy run whichever triggers are on.
+    "ui": (
+        "Trigger ui: at two moments. Before presenting a plan for a user interface (a layout, "
+        "screen flow or mockup) that has real alternatives, compose a prompt holding the draft "
+        "and asking for usability problems, missing loading, empty and error states, "
+        "accessibility gaps, missed layout alternatives and risks. Run "
+        "`{shim} ask --sealed -- '<prompt>'` in the foreground. Fold in the points that hold up "
+        "and tell the user which came from agy. When the design trigger is also on, make this "
+        "one call cover the design trigger's questions too, rather than making two calls. "
+        "After you write a UI code change, one that changes how a web page or app, desktop "
+        "window, notebook widget or terminal UI looks or behaves, including style and layout "
+        "edits but not edits to wording alone, review it before reporting it as done. As soon "
+        "as the code is written, start "
+        f"`{{shim}} review --background --schema builtin:review --focus '{UI_FOCUS}'`, adding "
+        "`--base <commit before the work started>` when the work is already committed. Run the "
+        "final checks and tests while it runs, then "
+        f"`{{shim}} wait --timeout {WAIT_TIMEOUT_S} <jobId>` "
+        "and `{shim} result <jobId>`. If wait reports the job still running, run "
+        "`{shim} cancel <jobId>` and treat the review as a failed call. Check the findings, fix "
+        "the ones that hold, rerun the affected checks, and include agy's outcome in your report. "
+        "When the change-done trigger is also on, this review replaces its review for that "
+        "change, so the change gets one review, not two. " + _QUOTING
     ),
 }
 

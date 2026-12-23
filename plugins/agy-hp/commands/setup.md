@@ -75,7 +75,7 @@ Make only the Bash calls below, in this order (steps 6 and 7 are questions, not 
    "${CLAUDE_PLUGIN_ROOT}/bin/agy-hp" config
    ```
 
-   It prints one JSON line with `status`, `reason`, `path` and `triggers`, which maps each of `change-done`, `commit`, `stuck` and `design` to true or false. Tell the user which triggers are on now.
+   It prints one JSON line with `status`, `reason`, `path` and `triggers`, which maps each of `change-done`, `commit`, `stuck`, `design` and `ui` to true or false. Tell the user which triggers are on now.
 
    - If `status` is `error` and `reason` says to remove it, show the reason, tell the user to remove the entry at `path`, and stop here: ask nothing and make no further call.
    - If `status` is `error` otherwise, show the reason and say that choosing settings below replaces the file.
@@ -87,14 +87,20 @@ Make only the Bash calls below, in this order (steps 6 and 7 are questions, not 
 
    If the user dismisses the question without answering, leave the settings unchanged and skip steps 7 and 8. If they choose `Ad hoc only`, skip step 7 and write `--triggers none` in step 8.
 
-7. Ask the user one multi-select question (AskUserQuestion with `multiSelect: true`) that names the triggers on now. Offer these four options:
+7. Ask the user two multi-select questions in one AskUserQuestion call (each with `multiSelect: true`), because one question holds at most four options. Name the triggers on now in each question.
+
+   The first question, headed `Code changes`, offers:
 
    - `change-done`: when Claude finishes a non-trivial code change, agy reviews the diff in the background before Claude reports the work as done.
    - `commit`: before each commit Claude makes, agy reviews the staged changes.
    - `stuck`: after two failed fixes for the same bug, Claude asks agy for a diagnosis.
-   - `design`: before Claude presents a design or plan with real alternatives, agy critiques the draft.
 
-   If the user dismisses the question without answering, leave the settings unchanged and skip the next call.
+   The second question, headed `Designs and UI`, offers:
+
+   - `design`: before Claude presents a design or plan with real alternatives, agy critiques the draft.
+   - `ui`: agy critiques a UI plan before Claude presents it, and reviews a finished UI code change for accessibility, missing states, layout and consistency.
+
+   The chosen triggers are the ones picked in either question. If the user dismisses the questions without answering, leave the settings unchanged and skip the next call.
 
 8. Write the answer:
 

@@ -177,7 +177,7 @@ def test_session_start_hook_runs_session_context() -> None:
     assert set(data["hooks"]) == {"SessionStart"}
 
 
-TRIGGERS = ["change-done", "commit", "stuck", "design"]
+TRIGGERS = ["change-done", "commit", "stuck", "design", "ui"]
 
 
 def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
@@ -198,6 +198,18 @@ def test_setup_reads_asks_and_writes_triggers_in_order() -> None:
     assert "remove it" in body
     assert "a new session, `/clear`, a resume or a compaction" in body
     assert "Do not edit any settings file yourself" in body
+
+
+def test_setup_asks_for_triggers_in_two_questions_of_at_most_four_options() -> None:
+    body = _body("setup")
+    step7 = body[body.index("\n7. ") : body.index("\n8. ")]
+    assert "two multi-select questions" in step7
+    code = step7.index("Code changes")
+    design = step7.index("Designs and UI")
+    names = [step7.index(f"- `{name}`:") for name in TRIGGERS]
+    # change-done, commit and stuck under the first question; design and ui under the second.
+    assert code < names[0] < names[1] < names[2] < design < names[3] < names[4]
+    assert "dismisses" in step7
 
 
 def test_setup_offers_the_settings_update() -> None:

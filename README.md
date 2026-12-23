@@ -308,6 +308,10 @@ compaction.
 | `commit` | Before each commit Claude makes | Stages the changes and reviews the staged diff before committing |
 | `stuck` | After two failed attempts to fix the same bug | Starts a background diagnosis in `--commands` mode, with a budget of 990 seconds |
 | `design` | Before presenting a design | Asks agy, sealed, to critique the draft |
+| `ui` | Before presenting a UI plan, and after finishing a UI code change | Asks agy, sealed, to critique the plan; starts a background review of the change focused on accessibility, loading, empty and error states, layout and consistency |
+
+When `design` or `change-done` is also on, `ui` takes their place for UI work, so
+a UI plan or UI change gets one agy run, not two.
 
 `stuck` needs `--commands`, so it works only after a passing validation. On an
 agy binary without one, its first call fails and the trigger turns itself off

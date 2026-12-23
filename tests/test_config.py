@@ -9,7 +9,13 @@ import pytest
 
 from agy_hp import config
 
-ALL_OFF = {"change-done": False, "commit": False, "stuck": False, "design": False}
+ALL_OFF = {
+    "change-done": False,
+    "commit": False,
+    "stuck": False,
+    "design": False,
+    "ui": False,
+}
 
 
 @pytest.fixture
@@ -51,6 +57,12 @@ def test_valid_file(path: Path) -> None:
 def test_absent_trigger_is_off_and_unknown_keys_are_ignored(path: Path) -> None:
     _write(path, {"schema": 1, "extra": [1], "triggers": {"stuck": True, "later": "x"}})
     assert config.read_triggers(path) == {**ALL_OFF, "stuck": True}
+
+
+def test_file_from_before_the_ui_trigger_reads_ui_as_off(path: Path) -> None:
+    four = {"change-done": True, "commit": False, "stuck": False, "design": True}
+    _write(path, {"schema": 1, "triggers": four})
+    assert config.read_triggers(path) == {**four, "ui": False}
 
 
 def test_missing_triggers_object_is_all_off(path: Path) -> None:
@@ -123,7 +135,11 @@ def test_non_regular_entry_is_refused_on_read(path: Path, kind: str) -> None:
         ("none", []),
         ("commit", ["commit"]),
         ("design,change-done", ["design", "change-done"]),
-        ("change-done,commit,stuck,design", ["change-done", "commit", "stuck", "design"]),
+        ("ui", ["ui"]),
+        (
+            "change-done,commit,stuck,design,ui",
+            ["change-done", "commit", "stuck", "design", "ui"],
+        ),
     ],
 )
 def test_parse_list(value: str, on: list[str]) -> None:

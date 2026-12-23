@@ -283,6 +283,17 @@ The text tells Claude:
   draft and asking for its weaknesses, missed alternatives and risks. Run
   `<shim> ask --sealed -- '<prompt>'` in the foreground. Fold in the
   points that hold up and tell the user which came from agy.
+- **ui.** (Added 2026-12-22 as a fifth trigger, last in the order.)
+  Before presenting a UI plan with real alternatives, a sealed `ask`
+  critiques it for usability, missing loading, empty and error states,
+  accessibility gaps and missed layout alternatives; with `design` also
+  on, that one call covers design's questions too. After a UI code change
+  (including style and layout edits, not wording alone), the change-done
+  review runs with `--focus` set to `session_context.UI_FOCUS`; with
+  `change-done` also on, it replaces that review. The commit trigger also
+  skips a review a ui review already covered. Setup asks for triggers in
+  two multi-select questions, because one question holds at most four
+  options.
 
 In both, the prompt is one single-quoted shell argument, with each `'`
 inside it written as `'\''`. No prompt file is written.

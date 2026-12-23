@@ -12,7 +12,13 @@ import pytest
 from agy_hp import cli, config, runner, session_context
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
-ALL_OFF = {"change-done": False, "commit": False, "stuck": False, "design": False}
+ALL_OFF = {
+    "change-done": False,
+    "commit": False,
+    "stuck": False,
+    "design": False,
+    "ui": False,
+}
 HEADINGS = {name: f"Trigger {name}:" for name in ALL_OFF}
 
 
@@ -158,6 +164,53 @@ def test_stuck_budget_fits_two_waits() -> None:
     budget = session_context.STUCK_TIMEOUT_S + runner.WATCHDOG_GRACE_S + 60
     assert budget <= 2 * session_context.WAIT_TIMEOUT_S
     assert session_context.WAIT_TIMEOUT_S <= runner.DEFAULT_TIMEOUT_S
+
+
+def _ui_paragraph() -> str:
+    text = session_context.build_context({**ALL_OFF, "ui": True}, "/x/agy-hp")
+    assert text is not None
+    return text[text.index("Trigger ui:") :]
+
+
+def test_ui_critiques_a_ui_plan_sealed() -> None:
+    ui = _ui_paragraph()
+    plan = ui[: ui.index("UI code change")]
+    assert "/x/agy-hp ask --sealed -- '<prompt>'" in plan
+    for point in ("usability", "loading, empty and error states", "accessibility"):
+        assert point in plan
+    assert "'\\''" in ui
+
+
+def test_ui_reviews_a_ui_code_change_with_the_ui_focus() -> None:
+    ui = _ui_paragraph()
+    code = ui[ui.index("UI code change") :]
+    focus = session_context.UI_FOCUS
+    # The focus goes in as one single-quoted argument, so it must hold no quote.
+    assert "'" not in focus
+    for point in ("accessibility", "loading, empty and error states", "layout"):
+        assert point in focus
+    steps = [
+        f"/x/agy-hp review --background --schema builtin:review --focus '{focus}'",
+        "/x/agy-hp wait --timeout 540 <jobId>",
+        "/x/agy-hp result <jobId>",
+    ]
+    positions = [code.index(step) for step in steps]
+    assert positions == sorted(positions)
+    assert "/x/agy-hp cancel <jobId>" in code
+    assert "--base <commit before the work started>" in code
+    assert "style and layout edits" in code
+
+
+def test_ui_runs_agy_once_when_design_or_change_done_is_also_on() -> None:
+    ui = _ui_paragraph()
+    assert "When the design trigger is also on, make this one call cover" in ui
+    assert "When the change-done trigger is also on, this review replaces its review" in ui
+
+
+def test_commit_skips_a_review_a_ui_review_already_covered() -> None:
+    text = session_context.build_context({**ALL_OFF, "commit": True}, "/x/agy-hp")
+    assert text is not None
+    assert "Skip the review when a change-done or ui review already covered exactly" in text
 
 
 def test_shim_path_with_a_space_is_quoted() -> None:

@@ -17,7 +17,13 @@ if TYPE_CHECKING:
 
 SHIM = Path(__file__).resolve().parents[1] / "plugins" / "agy-hp" / "bin" / "agy-hp"
 KEYS = {"status", "exitCode", "reason", "path", "triggers"}
-ALL_OFF = {"change-done": False, "commit": False, "stuck": False, "design": False}
+ALL_OFF = {
+    "change-done": False,
+    "commit": False,
+    "stuck": False,
+    "design": False,
+    "ui": False,
+}
 
 
 def _path() -> Path:
@@ -60,7 +66,7 @@ def test_read_without_a_file() -> None:
 
 @pytest.mark.parametrize(
     ("value", "on"),
-    [("commit,stuck", ["commit", "stuck"]), ("none", []), ("design", ["design"])],
+    [("commit,stuck", ["commit", "stuck"]), ("none", []), ("design", ["design"]), ("ui", ["ui"])],
 )
 def test_write_then_read(value: str, on: list[str]) -> None:
     expected = {**ALL_OFF, **dict.fromkeys(on, True)}

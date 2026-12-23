@@ -19,7 +19,7 @@ from agy_hp import fsafe
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-TRIGGERS: tuple[str, ...] = ("change-done", "commit", "stuck", "design")
+TRIGGERS: tuple[str, ...] = ("change-done", "commit", "stuck", "design", "ui")
 SCHEMA = 1
 MAX_BYTES = 64 * 1024
 _USAGE = "usage-error"

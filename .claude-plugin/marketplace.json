@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "agy-hp",
-      "description": "Antigravity CLI (agy) for Claude Code and hyperpowers, read-only by default: /agy-hp:setup, /agy-hp:ask, /agy-hp:review, and /agy-hp:status, /agy-hp:result, /agy-hp:cancel for background jobs. /agy-hp:ask --commands lets agy run commands in a sandboxed copy of the repository. Optional triggers, off until chosen in /agy-hp:setup, let Claude run agy on its own when a change is done, before a commit, when stuck on a bug, or before presenting a design.",
+      "description": "Antigravity CLI (agy) for Claude Code and hyperpowers, read-only by default: /agy-hp:setup, /agy-hp:ask, /agy-hp:review, and /agy-hp:status, /agy-hp:result, /agy-hp:cancel for background jobs. /agy-hp:ask --commands lets agy run commands in a sandboxed copy of the repository. Optional triggers, off until chosen in /agy-hp:setup, let Claude run agy on its own when a change is done, before a commit, when stuck on a bug, before presenting a design, or around UI work.",
       "version": "0.7.0",
       "source": "./plugins/agy-hp"
     }
