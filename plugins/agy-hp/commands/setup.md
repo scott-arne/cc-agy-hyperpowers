@@ -80,12 +80,16 @@ Make only the Bash calls below, in this order (steps 6 and 7 are questions, not 
    - If `status` is `error` and `reason` says to remove it, show the reason, tell the user to remove the entry at `path`, and stop here: ask nothing and make no further call.
    - If `status` is `error` otherwise, show the reason and say that choosing settings below replaces the file.
 
-6. Ask the user one single-select question (AskUserQuestion with `multiSelect: false`) about how Claude should use agy. Name the triggers on now and say every trigger is off by default. Offer these two options:
+6. Ask the user one single-select question (AskUserQuestion with `multiSelect: false`) about how Claude should use agy. Name the triggers on now and say every trigger is off by default. Only when step 5's `status` was `ok` and at least one trigger is on, offer this option first:
+
+   - `Keep previous trigger settings (Recommended)`: the triggers on now stay on. Name them in the description.
+
+   Always offer these two options, in this order:
 
    - `Ad hoc only`: Claude never calls agy on its own; agy runs only when the user invokes an agy-hp command such as `/agy-hp:ask` or `/agy-hp:review`. This turns every trigger off.
    - `Automatic triggers`: choose the moments at which Claude calls agy on its own.
 
-   If the user dismisses the question without answering, leave the settings unchanged and skip steps 7 and 8. If they choose `Ad hoc only`, skip step 7 and write `--triggers none` in step 8.
+   If the user dismisses the question without answering, leave the settings unchanged and skip steps 7 and 8. If they choose `Keep previous trigger settings`, skip steps 7 and 8, which leaves the config file as it is, and report which triggers stay on. If they choose `Ad hoc only`, skip step 7 and write `--triggers none` in step 8.
 
 7. Ask the user two multi-select questions in one AskUserQuestion call (each with `multiSelect: true`), because one question holds at most four options. Name the triggers on now in each question.
 

@@ -309,6 +309,19 @@ def test_setup_offers_ad_hoc_use_only() -> None:
     assert "If they choose `Ad hoc only`, skip step 7 and write `--triggers none`" in body
 
 
+def test_setup_offers_to_keep_the_previous_triggers_first() -> None:
+    body = _body("setup")
+    step6 = body[body.index("\n6. ") : body.index("\n7. ")]
+    keep = step6.index("- `Keep previous trigger settings (Recommended)`:")
+    assert keep < step6.index("- `Ad hoc only`:") < step6.index("- `Automatic triggers`:")
+    # An unreadable config reports every trigger off, so it has nothing to keep.
+    condition = "Only when step 5's `status` was `ok` and at least one trigger is on"
+    assert condition in step6
+    assert step6.index(condition) < keep
+    # Keeping must not rewrite the file.
+    assert "If they choose `Keep previous trigger settings`, skip steps 7 and 8" in step6
+
+
 def test_setup_names_the_renumbered_steps() -> None:
     assert "Steps 3 and 4 run only when step 1 calls for them" in _body("setup")
 

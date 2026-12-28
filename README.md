@@ -164,11 +164,12 @@ tested, and agy updates itself, so expect to run it again after an agy update.
 It also decides whether `--commands` is available: that mode needs a passing
 validation even on the built-in versions.
 
-Fourth, it asks whether Claude should call agy on its own. Choose *Ad hoc
-only* to keep every trigger off, so agy runs only when you invoke an agy-hp
-command. Choose *Automatic triggers* to pick the
-[automatic triggers](#automatic-triggers) you want. All are off until you
-choose them.
+Fourth, it asks whether Claude should call agy on its own. If any trigger is
+already on, the first option is *Keep previous trigger settings*, which leaves
+your choices as they are. Choose *Ad hoc only* to turn every trigger off, so
+agy runs only when you invoke an agy-hp command. Choose *Automatic triggers*
+to pick the [automatic triggers](#automatic-triggers) you want. All are off
+until you choose them.
 
 ## Usage
 
