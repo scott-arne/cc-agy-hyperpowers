@@ -279,7 +279,7 @@ the job if there is exactly one; otherwise Claude asks which job you mean.
 | sealed (`--sealed`, default for `review`) | No | No | No | URL reads denied |
 | commands (`--commands`) | The copy and system directories | Yes, in the copy | Only in the copy | URL reads denied; commands have no network |
 
-In every mode, agy itself can still use web search, its subagent and image
+In every mode, agy itself can still use web search, subagents and image
 generation, which no deny rule can block (see
 [Limits](#limits-you-should-know-about)).
 
@@ -363,10 +363,15 @@ answer and details such as `toolsUsed`. An answer over 8 KiB is not inlined:
 ## Limits you should know about
 
 - Everything agy reads is sent to Google's model.
-- agy has three tools that its deny rules cannot block: web search, its
-  subagent, and image generation. agy-hp cannot prevent their use. It records
-  them in `toolsUsed`, in `--format json` output and in `result.json` in the
-  run directory; the slash commands do not display it.
+- agy has tools that its deny rules cannot block: web search, subagents
+  (`invoke_subagent`, and `swarm` on newer versions), and image generation.
+  agy-hp cannot prevent their use. It records them in `toolsUsed`, in
+  `--format json` output and in `result.json` in the run directory; the slash
+  commands do not display it.
+- Subagents obey the deny rules, but agy can give one its own git worktree.
+  That adds a branch and a worktree entry to your repository, even in the
+  read-only and sealed modes. It does not change your files. `git worktree
+  list` shows any that were left behind.
 - `ok` means agy-hp detected no denial. It is not proof that agy never tried
   something forbidden.
 - agy-hp checks after each run that agy read nothing it was denied. If the

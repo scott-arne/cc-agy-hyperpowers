@@ -327,10 +327,45 @@ def test_pinned_inventory_1_6_0_matches_1_5_8() -> None:
     assert locate.TOOL_INVENTORY["1.6.0"] == locate.TOOL_INVENTORY["1.5.8"]
 
 
-def test_a_1_6_patch_release_borrows_the_1_6_0_inventory() -> None:
-    names = frozenset(locate.TOOL_INVENTORY["1.6.0"])
-    out = probes.inventory_outcome("1.6.1", census(names))
-    assert (out.passed, out.note) == (True, "matches the pinned inventory of agy 1.6.0")
+# agy 1.6.6 renamed three registry entries to the names the model is offered.
+RENAMED_IN_1_6_6 = {
+    "view_file": "read_file",
+    "write_to_file": "write_file",
+    "replace_file_content": "edit_file",
+}
+
+
+def test_pinned_inventory_1_6_6_renames_the_file_tools() -> None:
+    old, new = locate.TOOL_INVENTORY["1.6.0"], locate.TOOL_INVENTORY["1.6.6"]
+    assert set(new) == {RENAMED_IN_1_6_6.get(name, name) for name in old}
+    changed = {name: cls for name, cls in new.items() if old.get(name) != cls}
+    assert changed == {
+        "read_file": "governed:read_file",
+        "write_file": "governed:write_file",
+        "edit_file": "governed:write_file",
+        "run_workflow": "governed:command",
+    }
+
+
+@pytest.mark.parametrize(
+    ("version", "source"),
+    [("1.6.1", "1.6.0"), ("1.6.5", "1.6.0"), ("1.6.7", "1.6.6"), ("1.6.10", "1.6.6")],
+)
+def test_a_patch_release_borrows_the_newest_table_older_than_it(version: str, source: str) -> None:
+    out = probes.inventory_outcome(version, census(frozenset(locate.TOOL_INVENTORY[source])))
+    assert (out.passed, out.note) == (True, f"matches the pinned inventory of agy {source}")
+
+
+def test_a_patch_release_cannot_match_an_older_table_than_the_newest() -> None:
+    out = probes.inventory_outcome("1.6.7", census(frozenset(locate.TOOL_INVENTORY["1.6.0"])))
+    assert not out.passed
+    assert out.note.startswith("tool inventory changed; ")
+
+
+@pytest.mark.parametrize("tool", ["swarm", "update_steps"])
+def test_tools_offered_outside_the_registry_are_known(tool: str) -> None:
+    names = frozenset(locate.TOOL_INVENTORY["1.6.6"])
+    assert probes.inventory_outcome("1.6.7", census(names, seen=frozenset({tool}))).passed
 
 
 def test_a_patch_release_of_an_older_series_borrows_within_its_series() -> None:
@@ -355,6 +390,8 @@ def test_pinned_inventory_for_1_5_8() -> None:
         "read_file": "governed:read_file",
         "write_file": "governed:write_file",
         "edit_file": "governed:write_file",
+        "swarm": "residual",
+        "update_steps": "inert",
     }
 
 

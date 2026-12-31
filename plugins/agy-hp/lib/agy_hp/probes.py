@@ -259,12 +259,11 @@ def _inventory_source(version: str) -> tuple[Optional[str], str]:
     """Pick the pinned version whose tool table ``version`` is checked against.
 
     A version with its own table uses it. A version without one borrows the
-    table of the newest pinned version in its own major.minor series, and only
-    when it is a newer release than that version (spec 2026-11-18 "Patch
-    releases borrow the newest pinned tool inventory"); the blocking probes
-    still run on the binary. Looking within the series, not at the newest
-    pinned version overall, keeps pinning a new series from stranding later
-    patch releases of an older one.
+    table of the newest pinned version older than it in its own major.minor
+    series (spec 2026-11-18 "Patch releases borrow the newest pinned tool
+    inventory"); the blocking probes still run on the binary. Looking within
+    the series and below the version, not at the newest pinned version
+    overall, keeps a new pin from stranding the unpinned releases before it.
 
     :param version: agy version under validation.
     :returns: The pinned version to compare against and an empty note, or
@@ -273,12 +272,13 @@ def _inventory_source(version: str) -> tuple[Optional[str], str]:
     if version in locate.TOOL_INVENTORY:
         return version, ""
     mine = locate.parse_version(version)
-    in_series = [v for v in locate.TOOL_INVENTORY if locate.parse_version(v)[:2] == mine[:2]]
-    if in_series:
-        top = max(in_series, key=locate.parse_version)
-        if mine <= locate.parse_version(top):
-            return None, f"no pinned tool inventory for agy {version}"
-        return top, ""
+    older = [
+        v
+        for v in locate.TOOL_INVENTORY
+        if locate.parse_version(v)[:2] == mine[:2] and locate.parse_version(v) < mine
+    ]
+    if older:
+        return max(older, key=locate.parse_version), ""
     newest = max(locate.TOOL_INVENTORY, key=locate.parse_version)
     if mine <= locate.parse_version(newest):
         return None, f"no pinned tool inventory for agy {version}"

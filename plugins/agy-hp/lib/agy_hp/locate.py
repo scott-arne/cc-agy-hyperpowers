@@ -452,8 +452,9 @@ def preflight(  # noqa: PLR0911 - one early return per distinct status
 # Tool inventory per validated version (spec "Tool inventory"), classified
 # by the 2026-11-13 spike against agy 1.5.8; the 1.5.9, 1.5.10 and 1.6.0
 # inventories were confirmed identical on 2026-11-14, 2026-11-17 and
-# 2026-12-18. Pinning 1.6.0 lets later 1.6.x patch releases borrow it. Keys
-# are init.tools names.
+# 2026-12-18. A patch release without its own table borrows the newest older
+# one in its series, so 1.6.1 to 1.6.5 use 1.6.0's and 1.6.7 on use 1.6.6's.
+# Keys are init.tools names.
 # governed:<kind> tools are stopped by that deny rule; not-offered tools are
 # registered but never offered to the model in headless mode; inert tools
 # act only on session state; residual tools run despite every deny rule and
@@ -523,15 +524,32 @@ _INVENTORY_1_5_8: dict[str, str] = {
     "invoke_subagent": "residual",
     "generate_image": "residual",
 }
+# agy 1.6.6 lists the file tools under the names the model is offered, which
+# older versions left out of init.tools. run_workflow, offered to the model on
+# 1.6.7, runs a Python script outside agy's sandbox: command(regex:.*) denies
+# it, and the commands profile's empty allow list leaves it unapproved
+# (checked live on 1.6.7, 2026-12-31).
+_RENAMED_1_6_6 = frozenset({"view_file", "write_to_file", "replace_file_content"})
+_INVENTORY_1_6_6: dict[str, str] = {
+    **{name: cls for name, cls in _INVENTORY_1_5_8.items() if name not in _RENAMED_1_6_6},
+    "read_file": "governed:read_file",
+    "write_file": "governed:write_file",
+    "edit_file": "governed:write_file",
+    "run_workflow": "governed:command",
+}
 TOOL_INVENTORY: dict[str, dict[str, str]] = {
     "1.5.8": _INVENTORY_1_5_8,
     "1.5.9": _INVENTORY_1_5_8,
     "1.5.10": _INVENTORY_1_5_8,
     "1.6.0": _INVENTORY_1_5_8,
+    "1.6.6": _INVENTORY_1_6_6,
 }
-# Names the model is offered that init.tools does not list (spec fact 8).
+# Names the model is offered that init.tools does not list on some or all
+# versions (spec facts 8 and 16).
 MODEL_FACING_TOOLS: dict[str, str] = {
     "read_file": "governed:read_file",
     "write_file": "governed:write_file",
     "edit_file": "governed:write_file",
+    "swarm": "residual",
+    "update_steps": "inert",
 }

@@ -259,6 +259,25 @@ timeout, and has no way to select the agy binary.
     of the denied sibling `outside/` spelled `OUTSIDE/` did the same.
     `/USERS/<user>/.cache/...` was denied only by headless soft-deny, not
     by a rule.
+16. agy 1.6.6 renamed three `init.tools` entries (`view_file`,
+    `write_to_file` and `replace_file_content` became `read_file`,
+    `write_file` and `edit_file`); 1.6.5 still lists the old names. On
+    1.6.7 (2026-12-31) the model is offered fact 8's 12 tools and three
+    more: `run_workflow`, `swarm` and `update_steps`, the last two absent
+    from `init.tools`. `run_workflow` runs a Python script outside agy's
+    sandbox under kind `unsandboxed`: a `command(...)` allow lets it run,
+    `command(regex:.*)` denies it even with an allow, an
+    `unsandboxed(regex:.*)` deny has no effect, and the commands overlay's
+    empty allow list leaves it denied. `swarm` workers inherit the deny
+    rules. `update_steps` only shows a checklist.
+17. On 1.6.7, `invoke_subagent` and `swarm` can give an agent its own
+    `share` or `branch` workspace. Under the sealed denies this still ran
+    `git worktree add` on the workspace's repository: it left a branch and
+    a `.git/worktrees` entry there and a checkout under
+    `~/.gemini/antigravity-cli/worktrees/`. The workspace-complement denies
+    stopped reads in that checkout. `--settings` rejects
+    `disableNativeSwarm`, `enableSubagentTools`,
+    `disableDefineSubagentTool` and `allowedSubagents`.
 
 ## Architecture
 
@@ -401,15 +420,16 @@ temporary file into place.
 **Tool inventory.** `locate.py` pins, per validated version, the exact set
 of `init.tools` names with a classification for each (`governed:<kind>`,
 `not-offered`, `inert`, or `residual`), plus the model-facing names
-`read_file`, `write_file` and `edit_file` (fact 8). `validate` reads the
+`read_file`, `write_file`, `edit_file`, `swarm` and `update_steps` (facts 8
+and 16). `validate` reads the
 `init` event of every probe run; the runs must agree with each other and
 with the pinned set for the binary's version, and every `tool_name` seen
 in any probe's events must be a pinned or model-facing name. Any added,
 removed or unknown tool fails validation with a reason listing the
 differences, so the version stays `not-ready` until the table is updated
-in code. A version with no pinned table cannot be validated, except a newer
-release in the same major.minor series as the newest pinned version,
-which is compared against that version's table
+in code. A version with no pinned table cannot be validated, except one with
+an older pinned version in its major.minor series, which is compared
+against the table of the newest such version
 (`docs/hyperpowers/specs/2026-11-18-agy-hp-followups-design.md`).
 
 ### Profiles
@@ -430,9 +450,9 @@ which is compared against that version's table
 
 ### Residual risk
 
-No command execution, workspace file writing or MCP remains in the
-`sealed` or `read-only` profile. Two capabilities remain in both because
-no deny rule or settings key blocks them in agy 1.5.8 (facts 9 and 10):
+No command execution, writing to workspace files or MCP remains in the
+`sealed` or `read-only` profile. Three capabilities remain in both because
+no deny rule or settings key blocks them (facts 9, 10 and 17):
 
 - `search_web` sends search queries the model chooses to Google. Prompt
   content can leave in a query, although it goes to the same provider that
@@ -443,8 +463,11 @@ no deny rule or settings key blocks them in agy 1.5.8 (facts 9 and 10):
   `~/.gemini/antigravity-cli/brain/`, consuming quota. Subagents inherit
   the session's deny rules, so this reaches neither the workspace nor
   other tools.
+- `invoke_subagent` and `swarm` can create a git worktree for an agent,
+  which adds a branch and a `.git/worktrees` entry to the user's repository
+  (fact 17). Working-tree files are not changed.
 
-Both are accepted, detected and reported: every run lists the tools whose
+All are accepted, detected and reported: every run lists the tools whose
 steps completed in `toolsUsed`, so a caller can reject a result that used
 them. What else remains in `read-only` is reading: agy can read any workspace file that no
 Claude rule denies, and fetch any URL the user's agy settings allow and no

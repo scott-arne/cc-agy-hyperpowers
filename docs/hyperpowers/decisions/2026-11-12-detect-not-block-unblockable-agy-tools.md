@@ -19,3 +19,5 @@ in agy 1.5.8 (eleven candidate keys were rejected as unknown settings).
 ## What implementation changed
 
 No change. The `locate` tool classification marks `search_web` and image generation as `residual`, and `contract` reports their use in `toolsUsed`. The inventory check runs in `probes.inventory_outcome`.
+
+Amended 2026-12-31 for agy 1.6.7: `swarm` is also `residual`. It and `invoke_subagent` can create a git worktree for an agent, which adds a branch and a `.git/worktrees` entry to the user's repository despite the write deny (v1 spec fact 17). No settings key disables either, so they stay detected through `toolsUsed`, not blocked.

@@ -90,11 +90,11 @@ against:
 
 - If `locate.TOOL_INVENTORY` has a table for `version`, that table, as
   today.
-- Otherwise, let `newest` be the pinned version that sorts highest under
-  `locate.parse_version`. The table of `newest` is used when
-  `parse_version(version) > parse_version(newest)` and the first two
-  components of both are equal.
-- Otherwise the check fails. A version older than or equal to `newest`
+- Otherwise, the table of the newest pinned version (under
+  `locate.parse_version`) that is older than `version` and has the same
+  first two components.
+- Otherwise the check fails. Let `newest` be the pinned version that sorts
+  highest. A version older than or equal to `newest`
   keeps today's reason, `no pinned tool inventory for agy <version>`. A
   newer version outside the series fails with `agy <version> has no
   pinned tool inventory and is outside the <major>.<minor> series of agy
@@ -104,7 +104,7 @@ The comparison itself is unchanged: every probe run reports an `init`
 event, the runs agree, the agreed set equals the chosen table's names, and
 every `tool_name` seen is in the table or model-facing. A pass against a
 borrowed table reports the detail `matches the pinned inventory of agy
-<newest>` in place of `passed`; a mismatch reports the existing `tool
+<pinned version>` in place of `passed`; a mismatch reports the existing `tool
 inventory changed; ...` reason.
 
 Nothing else changes. `validate` records the binary in
